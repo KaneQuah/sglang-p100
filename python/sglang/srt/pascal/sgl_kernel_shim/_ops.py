@@ -24,6 +24,7 @@ __all__ = [
     "gelu_tanh_and_mul",
     "moe_sum",
     "moe_sum_reduce",
+    "weak_ref_tensor",
 ]
 
 
@@ -206,3 +207,23 @@ def moe_sum_reduce(input_tensor, output_tensor, routed_scaling_factor=0) -> None
     acc = input_tensor.float().sum(dim=1)
     acc.mul_(float(routed_scaling_factor))
     output_tensor.copy_(acc)
+
+
+# ------------------------------------------------------------ CUDA graph util
+
+
+def weak_ref_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Non-owning view of ``tensor``'s memory (same as sgl_kernel's from_blob).
+
+    The caller must keep the allocation alive; CUDA-graph runners use this so
+    captured outputs do not pin the graph pool.
+    """
+    if tensor.layout != torch.strided:
+        raise ValueError(f"weak_ref_tensor expects a strided tensor, got {tensor.layout}")
+    storage = tensor.untyped_storage()
+    weak_storage = torch._C._construct_storage_from_data_pointer(
+        storage.data_ptr(), tensor.device, storage.nbytes()
+    )
+    out = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+    out.set_(weak_storage, tensor.storage_offset(), tensor.shape, tensor.stride())
+    return out
