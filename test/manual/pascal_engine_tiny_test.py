@@ -5,9 +5,11 @@ Usage: python pascal_engine_tiny_test.py MODEL_DIR [--tp N] [--cuda-graph]
 import argparse, sys, time, torch
 
 def hf_reference(model_dir, prompts, max_new):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import transformers
+    from transformers import AutoConfig, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_dir)
-    m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32).eval()
+    arch = AutoConfig.from_pretrained(model_dir).architectures[0]
+    m = getattr(transformers, arch).from_pretrained(model_dir, dtype=torch.float32).eval()
     tf_top1, greedy = [], []
     for p in prompts:
         ids = tok(p, return_tensors="pt").input_ids
@@ -22,6 +24,7 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument("model"); ap.add_argument("--tp", type=int, default=1)
     ap.add_argument("--cuda-graph", action="store_true"); ap.add_argument("--max-new", type=int, default=24)
     ap.add_argument("--mem", type=float, default=0.5)
+    ap.add_argument("--engine-kw", default="{}", help="extra sgl.Engine kwargs as JSON")
     a = ap.parse_args()
     prompts = ["The capital of France is", "def fibonacci(n):\n    ", "Pascal GPUs have no tensor cores, so",
                "1, 2, 3, 4, 5, 6,", "In a distant galaxy"]
@@ -31,6 +34,7 @@ def main():
               disable_custom_all_reduce=True, mem_fraction_static=a.mem, sampling_backend="pytorch",
               log_level="warning", max_running_requests=16)
     if not a.cuda_graph: kw["disable_cuda_graph"] = True
+    import json; kw.update(json.loads(a.engine_kw))
     t0 = time.time(); eng = sgl.Engine(**kw); print(f"engine up in {time.time()-t0:.1f}s", flush=True)
     sp = {"temperature": 0.0, "max_new_tokens": a.max_new, "ignore_eos": True}
     outs = eng.generate(prompts, sp, return_logprob=True, logprob_start_len=0, top_logprobs_num=1)

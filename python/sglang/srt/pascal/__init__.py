@@ -53,10 +53,18 @@ def min_visible_compute_capability() -> tuple[int, int] | None:
             return None  # CUDA_VISIBLE_DEVICES="" -> no GPU
         else:
             indices = list(range(count))
-        caps = [
+        all_caps = [
             pynvml.nvmlDeviceGetCudaComputeCapability(pynvml.nvmlDeviceGetHandleByIndex(i))
-            for i in indices
+            for i in range(count)
         ]
+        # NVML numbers devices in PCI order; CUDA_VISIBLE_DEVICES indices follow
+        # CUDA_DEVICE_ORDER (FASTEST_FIRST by default). On a mixed box they can
+        # name different cards, so only trust the indices in PCI order and
+        # otherwise decide over every device (Pascal mode on a newer GPU only
+        # costs speed, never correctness).
+        if len(set(all_caps)) > 1 and os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+            indices = list(range(count))
+        caps = [all_caps[i] for i in indices]
         return min(caps) if caps else None
     except Exception:
         return None
