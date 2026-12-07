@@ -121,6 +121,26 @@ def _untile_quant_cols(
     return _untile(q, 1, num_k, v_per_k, head_bytes).reshape(rows, -1)
 
 
+def _dequantize_dense(packed: torch.Tensor, qtype: int) -> torch.Tensor:
+    """Packed GGUF rows -> fp16 [rows, cols] (on the current GPU when there is one)."""
+    import gguf
+
+    qt = gguf.GGMLQuantizationType(qtype)
+    block, type_size = gguf.GGML_QUANT_SIZES[qt]
+    rows = packed.shape[0]
+    cols = packed.shape[1] // type_size * block
+    if torch.cuda.is_available():
+        from sgl_kernel.quantization import ggml_dequantize
+
+        out = torch.empty((rows, cols), dtype=torch.float16, device="cuda")
+        step = 16384
+        for r in range(0, rows, step):
+            chunk = packed[r : r + step].cuda()
+            out[r : r + step] = ggml_dequantize(chunk, qtype, chunk.shape[0], cols, torch.float16)
+        return out
+    return torch.from_numpy(gguf.quants.dequantize(packed.numpy(), qt)).to(torch.float16)
+
+
 def _is_gemma_norm(name: str) -> bool:
     return name.endswith(
         (
@@ -150,6 +170,12 @@ def qwen35_gguf_weights(
     qtypes: Dict[str, int] = {}
 
     for name, t in weights:
+        if name == "model.embed_tokens.qweight_type":
+            qtypes["model.embed_tokens"] = int(t)
+            continue  # Qwen3.5 builds embed_tokens unquantized: dequantize below
+        if name == "model.embed_tokens.qweight":
+            yield "model.embed_tokens.weight", _dequantize_dense(t, qtypes["model.embed_tokens"])
+            continue
         if name.endswith(".qweight_type"):
             base = name[: -len(".qweight_type")]
             qtypes[base] = int(t)

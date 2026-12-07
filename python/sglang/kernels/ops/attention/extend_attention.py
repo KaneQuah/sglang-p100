@@ -155,9 +155,18 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
                     BLOCK_M, BLOCK_N = (64, 64)
                 else:
                     BLOCK_M, BLOCK_N = (32, 64)
-        else:
+        elif arch.is_sm_at_least(7):
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
+        else:
+            # Pascal (sm_60/61): 48 KB shared memory per block and no tensor
+            # cores; (32, 32) at head_dim 256 needs 64 KB.
+            if Lq <= 64:
+                BLOCK_M, BLOCK_N = (64, 32)
+            elif Lq <= 128:
+                BLOCK_M, BLOCK_N = (32, 32)
+            else:
+                BLOCK_M, BLOCK_N = (16, 16)
 
         num_warps = 4 if Lq <= 64 else 8
 
