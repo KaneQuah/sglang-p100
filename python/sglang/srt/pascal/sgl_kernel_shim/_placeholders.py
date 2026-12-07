@@ -32,4 +32,6 @@ PLACEHOLDERS: frozenset[str] = frozenset(
 )
 
 # Submodules synthesised on import (their names resolve through PLACEHOLDERS).
-PLACEHOLDER_MODULES: frozenset[str] = frozenset({"quantization", "kvcacheio", "allreduce"})
+# Not "allreduce": its ImportError is how custom_all_reduce_ops detects that the
+# custom all-reduce library is missing, and NCCL must be used instead.
+PLACEHOLDER_MODULES: frozenset[str] = frozenset({"quantization", "kvcacheio"})
