@@ -144,6 +144,8 @@ def _fix_jit_toolchain() -> None:
     )
     if candidates:
         os.environ["CUDA_HOME"] = candidates[-1]
+        # Builders that call `nvcc` from PATH must find the same toolkit.
+        os.environ["PATH"] = os.path.join(candidates[-1], "bin") + os.pathsep + os.environ.get("PATH", "")
         logger.warning("Pascal: CUDA %s cannot target sm_60; JIT uses CUDA_HOME=%s", major, candidates[-1])
 
 

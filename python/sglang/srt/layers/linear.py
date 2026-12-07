@@ -711,6 +711,14 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         loaded_weight: torch.Tensor,
         loaded_shard_id: tuple[int, ...] | int | None = None,
     ):
+        if isinstance(loaded_shard_id, tuple) and getattr(
+            param, "is_gguf_weight_type", False
+        ):
+            # One GGUF tensor feeding several logical shards (e.g. GDN
+            # in_proj_qkv -> q, k, v): every shard shares its quant type.
+            for shard in loaded_shard_id:
+                self.weight_loader(param, loaded_weight, shard)
+            return
         if isinstance(loaded_shard_id, tuple):
             if hasattr(param, "load_merged_column_weight"):
                 return self.weight_loader_v2(param, loaded_weight, loaded_shard_id)

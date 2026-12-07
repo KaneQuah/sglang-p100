@@ -3311,6 +3311,11 @@ class GGUFModelLoader(BaseModelLoader):
                 model_config.hf_config.update({"tie_word_embeddings": True})
             quant_config = self.model_quant_config(model_config)
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
+            from sglang.srt.model_loader.gguf_name_maps import GGUF_WEIGHT_TRANSFORMS
+
+            transform = GGUF_WEIGHT_TRANSFORMS.get(model_config.hf_config.model_type)
+            if transform is not None:
+                weights = transform(model_config.hf_config, weights)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
             quant_config = None
