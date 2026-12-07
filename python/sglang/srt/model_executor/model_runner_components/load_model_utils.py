@@ -139,7 +139,9 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
         # the per-runner truth is model_config.dtype, this is the record.
         get_context().override("ModelRunner._sm80_dtype_fallback", dtype="float16")
         model_config.dtype = torch.float16
-        if torch.cuda.get_device_capability()[1] < 5:
+        from sglang.srt.pascal import is_pascal
+
+        if torch.cuda.get_device_capability()[1] < 5 and not is_pascal():
             raise RuntimeError("SGLang only supports sm75 and above.")
 
 

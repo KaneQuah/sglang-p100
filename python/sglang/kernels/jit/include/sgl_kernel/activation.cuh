@@ -59,7 +59,11 @@ SGL_DEVICE float rcp_approx_ftz(float x) {
 SGL_DEVICE float tanh_approx(float x) {
 #ifndef USE_ROCM
   float y;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 750)
+  y = tanhf(x);  // Pascal/Volta: no MUFU.TANH (tanh.approx needs sm_75)
+#else
   asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
   return y;
 #else
   return tanhf(x);

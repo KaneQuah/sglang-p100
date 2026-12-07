@@ -95,6 +95,50 @@ def _install_torch_compile_passthrough() -> None:
     torch.compile = compile_passthrough
 
 
+def _cuda_major(home: str) -> int | None:
+    import json
+    import re
+
+    try:
+        with open(os.path.join(home, "version.json")) as f:
+            return int(json.load(f)["cuda"]["version"].split(".")[0])
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(home, "version.txt")) as f:
+            m = re.search(r"(\d+)\.\d+", f.read())
+            return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _fix_jit_toolchain() -> None:
+    """JIT kernels build with nvcc + ninja. CUDA 13 cannot target sm_60, and
+    ninja lives next to the interpreter when the venv is not activated."""
+    import glob
+    import shutil
+    import sys
+
+    if shutil.which("ninja") is None:
+        bindir = os.path.dirname(sys.executable)
+        if os.path.exists(os.path.join(bindir, "ninja")):
+            os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+    if os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH"):
+        return
+    nvcc = shutil.which("nvcc")
+    home = os.path.dirname(os.path.dirname(os.path.realpath(nvcc))) if nvcc else "/usr/local/cuda"
+    major = _cuda_major(home)
+    if major is not None and major < 13:
+        return
+    candidates = sorted(
+        (h for h in glob.glob("/usr/local/cuda-12.*") if _cuda_major(h) == 12),
+        key=lambda h: [int(x) for x in h.rsplit("-", 1)[1].split(".") if x.isdigit()],
+    )
+    if candidates:
+        os.environ["CUDA_HOME"] = candidates[-1]
+        logger.warning("Pascal: CUDA %s cannot target sm_60; JIT uses CUDA_HOME=%s", major, candidates[-1])
+
+
 def install() -> bool:
     """Apply the Pascal fix-ups if running on Pascal. Returns True if applied."""
     global _installed
@@ -105,6 +149,10 @@ def install() -> bool:
     from sglang.srt.pascal import sgl_kernel_shim
 
     sgl_kernel_shim.install_alias()
+    # The shim is not the sglang-kernel wheel; skip its version gate (inherited
+    # by the scheduler / detokenizer subprocesses).
+    os.environ.setdefault("SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK", "1")
+    _fix_jit_toolchain()
     _install_torch_compile_passthrough()
     try:
         from sglang.srt.pascal import triton_ptx

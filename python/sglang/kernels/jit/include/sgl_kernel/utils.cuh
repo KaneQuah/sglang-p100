@@ -32,6 +32,12 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+// Pascal (sm_60/61): __grid_constant__ needs compute_70. It only lets the
+// kernel read a const parameter in place, so dropping it keeps semantics.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+#undef __grid_constant__
+#define __grid_constant__
+#endif
 #else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
