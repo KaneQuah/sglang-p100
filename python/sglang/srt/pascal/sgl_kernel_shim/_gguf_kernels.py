@@ -241,6 +241,13 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
     if M == 0:
         return y
+    if quant_type == Q8_0R and M <= 8:
+        # CUDA batched GEMV: ~1.2-2.6x the Triton kernels at M<=8 on P100; slower above
+        from . import _q8r_cuda
+
+        out = _q8r_cuda.gemv(weight, x, rows)
+        if out is not None:
+            return out
     if quant_type == Q8_0R and M > 2:
         # measured on P100 (8704x5120 shard): (8,32) best at M<=4, (16,16) above
         BM, BN = (8, 32) if M <= 4 else (16, 16)
