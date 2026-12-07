@@ -14,6 +14,12 @@ from sglang.srt.environ import (
 
 _redirect_third_party_caches()
 
+# Pascal (sm_60/61): alias sgl_kernel to a Triton/torch shim, make Triton's PTX
+# assemble for sm_60 and keep torch.compile eager. No-op on other GPUs.
+from sglang.srt.pascal import install as _install_pascal
+
+_install_pascal()
+
 from sglang._logging_once import install_logging_once as _install_logging_once
 
 _install_logging_once()
