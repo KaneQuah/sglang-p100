@@ -3,6 +3,7 @@
 # Adapted from: https://github.com/vllm-project/vllm/blob/ab3e80042eac24dd362408e6d63ad98768046359/vllm/model_executor/layers/quantization/gguf.py
 from __future__ import annotations
 
+import functools
 import logging
 import warnings
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -206,6 +207,15 @@ def dequantize_gguf_weight(
     return ggml_dequantize(qweight, qweight_type, *shape, dtype)
 
 
+@functools.lru_cache(maxsize=1)
+def _is_pascal_gguf() -> bool:
+    if not _is_cuda:
+        return False
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal()
+
+
 def fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
@@ -220,6 +230,10 @@ def fused_mul_mat_gguf(
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
         return x @ qweight.T
+    if _is_pascal_gguf():
+        # Pascal Triton kernels choose fused vs dequant+cuBLAS by batch size
+        # and also take the load-time repacked Q8_0 layout (sglang.srt.pascal.gguf).
+        return ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
     # enable MMVQ in contiguous batching with batch_size=1
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
@@ -464,6 +478,13 @@ class GGUFLinearMethod(LinearMethodBase):
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        if _is_cuda:
+            from sglang.srt.pascal import is_pascal
+
+            if is_pascal():
+                from sglang.srt.pascal.gguf import repack_linear_weights
+
+                repack_linear_weights(layer)
 
     def _create_padded_weight_param(self, layer: torch.nn.Module):
         """Create padded weight parameter for GGUF MergedLinear layer."""

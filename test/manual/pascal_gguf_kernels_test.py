@@ -118,3 +118,24 @@ def test_unsupported_type_raises():
     x = torch.zeros(1, 64, dtype=torch.float16, device=DEV)
     with pytest.raises((NotImplementedError, ValueError)):
         ggml_mul_mat_a8(qw, x, int(T.IQ1_S), 4)
+
+
+@pytest.mark.parametrize("m", [0, 1, 2, 16, 17, 200])
+def test_q8_0_repacked(m):
+    """Q8_0R (load-time repack, [int8 | fp16 scales] per row) gives the same results as Q8_0."""
+    from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as k
+
+    qw = torch.from_numpy(_q8_0_rows(96, 1024, seed=5)).to(DEV)
+    ref = torch.from_numpy(gguf.quants.dequantize(qw.cpu().numpy(), T.Q8_0).astype(np.float32))
+    rp = k.repack_q8_0(qw)
+    assert rp.shape == qw.shape
+    torch.testing.assert_close(k.dequantize(rp, k.Q8_0R, 96, 1024, torch.float32).cpu(), ref, rtol=0, atol=1e-6)
+    x = (torch.randn(m, 1024) * 0.5).to(torch.float16)
+    y = k.matmul(rp, x.to(DEV), k.Q8_0R, 96)
+    assert y.shape == (m, 96)
+    if m:
+        expect = x.float() @ ref.T
+        assert (y.float().cpu() - expect).norm() / expect.norm() < 2e-3
+    # row slices of a repacked tensor stay valid (merged-shard layout)
+    y2 = k.matmul(rp[32:64], x.to(DEV), k.Q8_0R, 32)
+    torch.testing.assert_close(y2, y[:, 32:64], rtol=1e-3, atol=1e-3)

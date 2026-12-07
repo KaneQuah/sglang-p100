@@ -15,9 +15,16 @@ import triton
 import triton.language as tl
 
 Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL = 8, 12, 13, 14, 20
+# Internal: Q8_0 repacked per row as [N int8 values | N/32 fp16 scales] (same
+# bytes per row as Q8_0, so row slicing still works). Contiguous int8 runs load
+# coalesced; see repack_q8_0.
+Q8_0R = 1008
 
 # (block_size, type_size)
-QUANT_SIZES = {Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ4_NL: (32, 18)}
+QUANT_SIZES = {
+    Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ4_NL: (32, 18),
+    Q8_0R: (32, 34),
+}
 SUPPORTED = frozenset(QUANT_SIZES)
 
 _IQ4NL_VALUES = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -50,9 +57,11 @@ def _i8(p, mask):
 
 
 @triton.jit
-def _dequant_tile(w_ptr, row_base, k, mask, lut_ptr, QTYPE: tl.constexpr):
+def _dequant_tile(w_ptr, row_base, k, mask, lut_ptr, QTYPE: tl.constexpr, NCOLS=0):
     """fp32 values at (rows, k); row_base: int64 byte offset per row, broadcastable."""
-    if QTYPE == 8:  # Q8_0: d f16 | q int8[32]
+    if QTYPE == 1008:  # Q8_0R: q int8[N] | d f16[N/32]   (row_base points at q)
+        val = _i8(w_ptr + row_base + k, mask) * _f16(w_ptr + row_base + NCOLS + 2 * (k // 32), mask)
+    elif QTYPE == 8:  # Q8_0: d f16 | q int8[32]
         blk = row_base + (k // 32) * 34
         val = _f16(w_ptr + blk, mask) * _i8(w_ptr + blk + 2 + (k % 32), mask)
     elif QTYPE == 20:  # IQ4_NL: d f16 | qs[16] nibbles -> LUT
@@ -112,7 +121,7 @@ def _dequant_kernel(
     k = tl.program_id(1) * BK + tl.arange(0, BK)
     mask = (rows[:, None] < M) & (k[None, :] < N)
     row_base = rows[:, None].to(tl.int64) * row_bytes
-    val = _dequant_tile(w_ptr, row_base, k[None, :], mask, lut_ptr, QTYPE)
+    val = _dequant_tile(w_ptr, row_base, k[None, :], mask, lut_ptr, QTYPE, N)
     tl.store(
         out_ptr + rows[:, None].to(tl.int64) * stride_out + k[None, :],
         val.to(out_ptr.dtype.element_ty),
@@ -134,13 +143,24 @@ def _matmul_kernel(
         k = k0 + tl.arange(0, BK)
         kmask = k < N
         wmask = (rn[:, None] < ROWS) & kmask[None, :]
-        w = _dequant_tile(w_ptr, row_base, k[None, :], wmask, lut_ptr, QTYPE)  # [BN, BK]
-        x = tl.load(
-            x_ptr + rm[:, None].to(tl.int64) * stride_x + k[None, :],
-            mask=(rm[:, None] < M) & kmask[None, :],
-            other=0.0,
-        ).to(tl.float32)  # [BM, BK]
-        acc += tl.dot(x, tl.trans(w), input_precision="ieee")
+        if QTYPE == 1008:
+            q = _i8(w_ptr + row_base + k[None, :], wmask)
+            kb = k0 // 32 + tl.arange(0, BK // 32)
+            smask = (rn[:, None] < ROWS) & (kb[None, :] < N // 32)
+            sc = _f16(w_ptr + row_base + N + 2 * kb[None, :], smask)  # [BN, BK/32]
+            w = tl.reshape(tl.reshape(q, (BN, BK // 32, 32)) * sc[:, :, None], (BN, BK))
+        else:
+            w = _dequant_tile(w_ptr, row_base, k[None, :], wmask, lut_ptr, QTYPE, N)  # [BN, BK]
+        if BM == 1:
+            x = tl.load(x_ptr + k, mask=kmask, other=0.0).to(tl.float32)  # [BK]
+            acc += tl.sum(w * x[None, :], axis=1)[None, :]
+        else:
+            x = tl.load(
+                x_ptr + rm[:, None].to(tl.int64) * stride_x + k[None, :],
+                mask=(rm[:, None] < M) & kmask[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [BM, BK]
+            acc += tl.dot(x, tl.trans(w), input_precision="ieee")
     tl.store(
         y_ptr + rm[:, None].to(tl.int64) * stride_y + rn[None, :],
         acc.to(y_ptr.dtype.element_ty),
@@ -190,7 +210,7 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
     if M == 0:
         return y
-    BM = 16
+    BM = 1 if M == 1 else 16
     BN = 32
     BK = 256 if QUANT_SIZES[quant_type][0] == 256 else 128
     grid = (triton.cdiv(rows, BN), triton.cdiv(M, BM))
@@ -200,3 +220,11 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         QTYPE=quant_type, BM=BM, BN=BN, BK=BK, num_warps=4,
     )
     return y
+
+
+def repack_q8_0(packed: torch.Tensor) -> torch.Tensor:
+    """Q8_0 rows [rows, nblk*34] -> Q8_0R rows [rows, nblk*34] (= [q int8 | d fp16])."""
+    rows, nbytes = packed.shape
+    assert nbytes % 34 == 0, nbytes
+    blk = packed.reshape(rows, nbytes // 34, 34)
+    return torch.cat([blk[:, :, 2:].reshape(rows, -1), blk[:, :, :2].reshape(rows, -1)], dim=1).contiguous()
