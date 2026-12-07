@@ -534,18 +534,26 @@ class GGUFLinearMethod(LinearMethodBase):
 
         if shard_id:
             # dequantize shard weights respectively
-            shard_id = _ordered_gguf_shard_ids(shard_id)
             qweight = layer.qweight
-            result = []
-            for idx in shard_id:
-                start, end, offset = layer.qweight.shard_offset_map[idx]
-                qweight_type = layer.qweight_type.shard_weight_type[idx]
-                result.append(
-                    fused_mul_mat_gguf(
-                        x, qweight[start:end, :offset].contiguous(), qweight_type
-                    )
-                )
-            out = torch.cat(result, axis=1)
+            groups = getattr(layer, "_gguf_shard_groups", None)
+            if groups is None:
+                # adjacent shards (rows are concatenated in this order) with the
+                # same type and width run as one matmul
+                groups = []
+                for idx in _ordered_gguf_shard_ids(shard_id):
+                    start, end, offset = qweight.shard_offset_map[idx]
+                    qtype = layer.qweight_type.shard_weight_type[idx]
+                    g = groups[-1] if groups else None
+                    if g and g[1] == start and g[2] == offset and g[3] == qtype:
+                        g[1] = end
+                    else:
+                        groups.append([start, end, offset, qtype])
+                layer._gguf_shard_groups = groups
+            result = [
+                fused_mul_mat_gguf(x, qweight[start:end, :offset].contiguous(), qtype)
+                for start, end, offset, qtype in groups
+            ]
+            out = result[0] if len(result) == 1 else torch.cat(result, axis=1)
         else:
             qweight = layer.qweight
             qweight_type = layer.qweight_type.weight_type
