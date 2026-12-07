@@ -151,20 +151,50 @@ def _matmul_kernel(
             w = tl.reshape(tl.reshape(q, (BN, BK // 32, 32)) * sc[:, :, None], (BN, BK))
         else:
             w = _dequant_tile(w_ptr, row_base, k[None, :], wmask, lut_ptr, QTYPE, N)  # [BN, BK]
-        if BM == 1:
-            x = tl.load(x_ptr + k, mask=kmask, other=0.0).to(tl.float32)  # [BK]
-            acc += tl.sum(w * x[None, :], axis=1)[None, :]
-        else:
+        # tl.dot lowers to slow FMA code on sm_60; reduce per activation row,
+        # reusing the decoded weight tile for all BM rows.
+        m0 = tl.program_id(1) * BM
+        for i in tl.static_range(BM):
             x = tl.load(
-                x_ptr + rm[:, None].to(tl.int64) * stride_x + k[None, :],
-                mask=(rm[:, None] < M) & kmask[None, :],
+                x_ptr + (m0 + i).to(tl.int64) * stride_x + k,
+                mask=kmask & (m0 + i < M),
                 other=0.0,
-            ).to(tl.float32)  # [BM, BK]
-            acc += tl.dot(x, tl.trans(w), input_precision="ieee")
+            ).to(tl.float32)  # [BK]
+            part = tl.sum(w * x[None, :], axis=1)  # [BN]
+            acc += tl.where(tl.arange(0, BM)[:, None] == i, part[None, :], 0.0)
     tl.store(
         y_ptr + rm[:, None].to(tl.int64) * stride_y + rn[None, :],
         acc.to(y_ptr.dtype.element_ty),
         mask=(rm[:, None] < M) & (rn[None, :] < ROWS),
+    )
+
+
+@triton.jit
+def _matmul_q8r_kernel(
+    x_ptr, w_ptr, y_ptr, M, ROWS, N, row_bytes, stride_x, stride_y,
+    BM: tl.constexpr, BN: tl.constexpr,
+):
+    """Q8_0R: y = x @ W.T with a [BM, BN, 32] FMA accumulator, one Q8_0 block per step."""
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    rm = tl.program_id(1) * BM + tl.arange(0, BM)
+    nmask = rn < ROWS
+    mmask = rm < M
+    row_base = rn.to(tl.int64) * row_bytes
+    kk = tl.arange(0, 32)
+    acc = tl.zeros((BM, BN, 32), dtype=tl.float32)
+    for b in range(0, N // 32):
+        q = _i8(w_ptr + row_base[:, None] + b * 32 + kk[None, :], nmask[:, None])  # [BN, 32]
+        d = _f16(w_ptr + row_base + N + 2 * b, nmask)  # [BN]
+        x = tl.load(
+            x_ptr + rm[:, None].to(tl.int64) * stride_x + b * 32 + kk[None, :],
+            mask=mmask[:, None], other=0.0,
+        ).to(tl.float32)  # [BM, 32]
+        acc += x[:, None, :] * (q * d[:, None])[None, :, :]
+    y = tl.sum(acc, axis=2)
+    tl.store(
+        y_ptr + rm[:, None].to(tl.int64) * stride_y + rn[None, :],
+        y.to(y_ptr.dtype.element_ty),
+        mask=mmask[:, None] & nmask[None, :],
     )
 
 
@@ -195,7 +225,8 @@ def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: tor
 
 
 # Above this many activation rows, dequantize once and use cuBLAS hgemm.
-FUSED_MAX_M = 16
+# (P100: fused Q8_0R beats dequant+cuBLAS up to ~24 rows; other types: ~16)
+FUSED_MAX_M = 24
 
 
 def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
@@ -210,7 +241,16 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
     if M == 0:
         return y
-    BM = 1 if M == 1 else 16
+    if quant_type == Q8_0R and M > 2:
+        # measured on P100 (8704x5120 shard): (8,32) best at M<=4, (16,16) above
+        BM, BN = (8, 32) if M <= 4 else (16, 16)
+        grid = (triton.cdiv(rows, BN), triton.cdiv(M, BM))
+        _matmul_q8r_kernel[grid](
+            x, weight, y, M, rows, N, weight.stride(0), x.stride(0), y.stride(0),
+            BM=BM, BN=BN, num_warps=4,
+        )
+        return y
+    BM = min(triton.next_power_of_2(M), 8)
     BN = 32
     BK = 256 if QUANT_SIZES[quant_type][0] == 256 else 128
     grid = (triton.cdiv(rows, BN), triton.cdiv(M, BM))
