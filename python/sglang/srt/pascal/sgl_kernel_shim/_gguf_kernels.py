@@ -266,14 +266,13 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         and weight.shape[1] == N // QUANT_SIZES[quant_type][0] * QUANT_SIZES[quant_type][1]
         and weight.is_contiguous()
     ):
-        # llama.cpp mmvq (q8_1 activations, dp4a fallback on sm_60) through the
-        # GGUF MoE kernel as a single expert: Q6_K 124160x2048 LM head 1.0 ms
-        # vs 13.3 ms for the Triton dequant kernel below at M=1.
+        # llama.cpp mmvq (q8_1 activations, dp4a fallback on sm_60), several tokens
+        # per weight pass: Q6_K 124160x2048 LM head 1.05 ms at M=1 and 6.9 ms at
+        # M=8, vs 13.3 / 20.8 ms for the Triton dequant kernel below.
         try:
-            from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec
+            from sglang.kernels.ops.gemm.gguf_mmvq import gguf_mmvq_a8
 
-            ids = torch.zeros((M, 1), dtype=torch.int32, device=x.device)
-            return gguf_moe_a8_vec(x, weight[:rows].unsqueeze(0), ids, 1, quant_type, rows, M)
+            return gguf_mmvq_a8(x, weight[:rows], quant_type, rows)
         except Exception as e:  # JIT unavailable: keep the Triton path
             _VEC_CUDA_TYPES.clear()
             import logging
