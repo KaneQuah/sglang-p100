@@ -52,6 +52,18 @@ logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=None)
+def _per_head_gqa_decode() -> bool:
+    """Pascal (sm_6x): the grouped stage-1 kernel uses tl.dot, which has no tensor-core
+    path there; the per-head kernel re-reads K/V per query head but is ~10x faster
+    (P100, 6 q heads per KV head, head_dim 256, 1-16 requests at 4k-16k tokens)."""
+    if _is_hip:
+        return False
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal()
+
+
+@functools.lru_cache(maxsize=None)
 def _device_core_count(device_index: int) -> int:
     return get_device_core_count(device_index)
 
@@ -1467,8 +1479,8 @@ def decode_attention_fwd(
         )
         return
 
-    if kv_group_num == 1:
-        # MHA
+    if kv_group_num == 1 or (not has_mla and _per_head_gqa_decode()):
+        # MHA (and GQA on Pascal, see _per_head_gqa_decode)
         decode_attention_fwd_normal(
             q,
             k_buffer,
