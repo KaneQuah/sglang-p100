@@ -270,6 +270,12 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         # per weight pass: Q6_K 124160x2048 LM head 1.05 ms at M=1 and 6.9 ms at
         # M=8, vs 13.3 / 20.8 ms for the Triton dequant kernel below.
         try:
+            if M >= 2 and N % 256 == 0:
+                # fp32 dequant + FMA reuses each decoded weight for all M rows:
+                # Q6_K LM head 2.1 / 4.3 ms at M=4 / 8 vs 3.6 / 6.6 for mmvq.
+                from sglang.kernels.ops.gemm.gguf_fma_mv import gguf_fma_dense
+
+                return gguf_fma_dense(x, weight, quant_type, rows)
             from sglang.kernels.ops.gemm.gguf_mmvq import gguf_mmvq_a8
 
             return gguf_mmvq_a8(x, weight[:rows], quant_type, rows)
