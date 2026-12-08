@@ -3187,6 +3187,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
+        if os.environ.get("SGLANG_PASCAL_HC_Q8", "1") != "0":
+            from sglang.srt.layers.hyperconnection import GatedResidual
+
+            packed = sum(
+                m.pascal_pack_q8() for m in self.modules() if isinstance(m, GatedResidual)
+            )
+            if packed:
+                logger.info("Pascal: %d hyper-connection mixes use Q8_0 weights", packed)
+
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:

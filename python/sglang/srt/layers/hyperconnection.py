@@ -268,6 +268,55 @@ class GatedResidual(nn.Module):
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
 
+    def pascal_pack_q8(self) -> bool:
+        """Pascal: swap the fp16 mix weights for Q8_0 copies (int8 + a scale per
+        32 values), read by the hc_mix_q8 kernels. Half the bytes per call; the
+        Qwen4 GGUF stores these weights as Q8_0, so nothing is lost."""
+        if not hasattr(self, "input_mix_weight_down") or _pascal_hc_mix() is None:
+            return False
+        from sglang.srt.pascal.hc_mix import q8_weights_ok, quantize_q8
+
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        if not q8_weights_ok(down, up, self.hc_count, self.hidden_size):
+            return False
+        self._pascal_q8 = (*quantize_q8(down.data), *quantize_q8(up.data))
+        # free the fp16 copies; large-batch calls dequantize on the fly
+        for lin in (self.input_mix_weight_down, self.input_mix_weight_up):
+            lin.weight.data = lin.weight.data.new_empty(0)
+        return True
+
+    def _pascal_q8_mix(self, normed: torch.Tensor, q8) -> torch.Tensor:
+        from sglang.srt.pascal.hc_mix import (
+            MAX_ROWS_Q8,
+            dequantize_q8,
+            hc_mix_q8,
+            hc_mix_q8_supported,
+        )
+
+        m = normed.shape[0]
+        if m <= 2 * MAX_ROWS_Q8 and hc_mix_q8_supported(
+            normed[: min(m, MAX_ROWS_Q8)], self.hc_count, self.hidden_size
+        ):
+            if m <= MAX_ROWS_Q8:
+                out = hc_mix_q8(normed, *q8, self.hc_count, self.hidden_size)
+            else:  # two calls of <= 8 rows beat one 16-column call
+                out = torch.cat(
+                    [
+                        hc_mix_q8(normed[:MAX_ROWS_Q8], *q8, self.hc_count, self.hidden_size),
+                        hc_mix_q8(normed[MAX_ROWS_Q8:], *q8, self.hc_count, self.hidden_size),
+                    ]
+                )
+            return out.to(self.params_dtype)
+        dq, dd, uq, ud = q8
+        return self._mix_compute(
+            normed,
+            dequantize_q8(dq, dd, normed.dtype),
+            dequantize_q8(uq, ud, normed.dtype),
+            self.hc_count,
+            self.hidden_size,
+        ).to(self.params_dtype)
+
     def _pascal_mix_ok(self, hyper_input_normed: torch.Tensor) -> bool:
         if _pascal_hc_mix() is None:
             return False
@@ -367,7 +416,10 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if _is_npu:
+        pascal_q8 = getattr(self, "_pascal_q8", None)
+        if pascal_q8 is not None:
+            mixed_input = self._pascal_q8_mix(hyper_input_normed, pascal_q8)
+        elif _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
             mixed_input = hc_mix(

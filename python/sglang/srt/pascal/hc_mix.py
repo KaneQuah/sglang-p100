@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MAX_ROWS = 8  # ties the eager chain at 16 rows
+_Q8_SLICE = 512  # kQ8Slice in hc_mix_pascal.cuh
 _LOWRANK = 256
 
 
@@ -65,7 +66,7 @@ def _tickets(device: torch.device) -> torch.Tensor:
     # Split-K arrival counters; the kernel leaves them zeroed after each call.
     t = _TICKETS.get(device)
     if t is None:
-        t = _TICKETS[device] = torch.zeros(16, dtype=torch.int32, device=device)
+        t = _TICKETS[device] = torch.zeros(64, dtype=torch.int32, device=device)
     return t
 
 
@@ -80,4 +81,83 @@ def hc_mix(
     d = torch.empty((cols, _LOWRANK), dtype=torch.float32, device=dev)
     out = torch.empty((m, hs), dtype=normed.dtype, device=dev)
     _module().run(normed, down, up, part, d, _tickets(dev), out, hc)
+    return out
+
+
+@cache_once
+def _module_q8() -> Module:
+    return load_jit(
+        "hc_mix_pascal_q8",
+        cuda_files=["gemm/hc_mix_pascal.cuh"],
+        cuda_wrappers=[("run", "hc_mix_pascal_q8_run")],
+    )
+
+
+def quantize_q8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[rows, K] -> int8 [rows, K] and fp32 scale per 32 values [rows, K/32].
+
+    The Qwen4 GGUF stores these weights as Q8_0, so requantizing the fp16
+    dequant reproduces the original int8 values."""
+    rows, k = w.shape
+    blk = w.float().view(rows, k // 32, 32)
+    d = blk.abs().amax(-1) / 127.0
+    q = torch.round(blk / d.clamp_min(1e-30).unsqueeze(-1)).clamp_(-127, 127)
+    return q.to(torch.int8).view(rows, k).contiguous(), d.contiguous()
+
+
+def dequantize_q8(q: torch.Tensor, d: torch.Tensor, dtype=torch.float16) -> torch.Tensor:
+    rows, k = q.shape
+    return (q.view(rows, k // 32, 32).float() * d.unsqueeze(-1)).view(rows, k).to(dtype)
+
+
+def q8_weights_ok(down: torch.Tensor, up: torch.Tensor, hc: int, hs: int) -> bool:
+    k = hc * hs
+    return (
+        down.is_cuda
+        and down.dtype == torch.float16
+        and up.dtype == torch.float16
+        and down.shape == (_LOWRANK, k)
+        and up.shape == (k, _LOWRANK)
+        and hc <= 4
+        and k % _Q8_SLICE == 0
+        and k <= 8192
+        and hs % 32 == 0
+    )
+
+
+def hc_mix_q8_supported(normed: torch.Tensor, hc: int, hs: int) -> bool:
+    k = hc * hs
+    return (
+        normed.is_cuda
+        and normed.dtype == torch.float16
+        and normed.dim() == 2
+        and 0 < normed.shape[0] <= MAX_ROWS_Q8
+        and normed.is_contiguous()
+        and normed.shape[1] == k
+        and hc <= 4
+        and k % _Q8_SLICE == 0
+        and hs % 32 == 0
+    )
+
+
+MAX_ROWS_Q8 = 8  # 9-16 rows: two calls (one 16-column call is slower)
+
+
+def hc_mix_q8(
+    normed: torch.Tensor,
+    down_q: torch.Tensor,
+    down_d: torch.Tensor,
+    up_q: torch.Tensor,
+    up_d: torch.Tensor,
+    hc: int,
+    hs: int,
+) -> torch.Tensor:
+    m, k = normed.shape
+    cols = 1 << (m - 1).bit_length()
+    dev = normed.device
+    part = torch.empty((k // _Q8_SLICE, m, _LOWRANK), dtype=torch.float32, device=dev)
+    d = torch.empty((cols, _LOWRANK), dtype=torch.float32, device=dev)
+    out = torch.empty((m, hs), dtype=normed.dtype, device=dev)
+    # the down kernel prefetches the up weights into L2
+    _module_q8().run(normed, down_q, down_d, up_q, up_d, part, d, _tickets(dev), out, hc, 1)
     return out
