@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -18,6 +20,16 @@ _SCORING_FUNC_MAP = {
     "sqrtsoftplus": 1,
     "softmax": 2,
 }
+
+
+@functools.lru_cache(maxsize=None)
+def _pascal_route() -> bool:
+    try:
+        from sglang.srt.pascal import is_pascal
+
+        return is_pascal()
+    except Exception:
+        return False
 
 
 @triton.jit
@@ -426,6 +438,30 @@ def moe_fused_gate(
             bias_alt_token_id=bias_alt_token_id,
             dp_real_rows=dp_real_rows,
         )
+
+    if (
+        scoring_func_int == 2
+        and bias is None
+        and num_fused_shared_experts == 0
+        and num_expert_group <= 1
+        and moe_softcapping == 0.0
+        and input_ids is None
+        and num_token_non_padded is None
+        and dp_real_rows is None
+        and renormalize_epsilon == 0.0
+        and packed_out is None
+        and _pascal_route()
+    ):
+        from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
+
+        out = _pascal_small.route_softmax_topk(
+            scores,
+            topk,
+            renormalize,
+            float(routed_scaling_factor) if apply_routed_scaling_factor_on_output else 1.0,
+        )
+        if out is not None:
+            return out
 
     M, N = scores.shape
     K = topk

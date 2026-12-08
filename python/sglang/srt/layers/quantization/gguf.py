@@ -229,6 +229,12 @@ def fused_mul_mat_gguf(
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
+        if _is_pascal_gguf() and x.dim() == 2 and x.shape[0] <= 2:
+            from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
+
+            y = _pascal_small.hmv(x, qweight)
+            if y is not None:
+                return y
         return x @ qweight.T
     if _is_pascal_gguf():
         # Pascal Triton kernels choose fused vs dequant+cuBLAS by batch size

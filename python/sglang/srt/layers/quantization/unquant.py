@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+
 import collections
 import logging
 import time
@@ -1045,6 +1047,16 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
+@functools.lru_cache(maxsize=None)
+def _pascal_small_mv() -> bool:
+    try:
+        from sglang.srt.pascal import is_pascal
+
+        return is_pascal()
+    except Exception:
+        return False
+
+
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
@@ -1107,6 +1119,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if bias is None and x.dim() == 2 and x.shape[0] <= 2 and _pascal_small_mv():
+            from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
+
+            y = _pascal_small.hmv(x, layer.weight)
+            if y is not None:
+                return y
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm

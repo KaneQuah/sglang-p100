@@ -122,6 +122,159 @@ static void launch(const torch::Tensor& w, const torch::Tensor& x, torch::Tensor
       reinterpret_cast<__half*>(y.data_ptr<at::Half>()), M, rows, N, w.stride(0), x.stride(0), y.stride(0));
 }
 
+
+// ---- M <= 2 mat-vec: thread t owns 16 columns (one uint4 of a row) for rows
+// t / TPR + RPP * p; its x slice stays in registers. int8 -> float through a
+// byte permute: bytes [0x3F][0x80][q ^ 0x80][0] = 1 + (q + 128) / 32768.
+template <int K, int RB, int MT>
+__global__ void __launch_bounds__(256) q8r_mv_small(const uint8_t* __restrict__ w, const __half* __restrict__ x,
+                                                    __half* __restrict__ y, int M, int rows, long row_bytes,
+                                                    long stride_x, long stride_y) {
+  constexpr int CPR = K / 16;                 // 16-col chunks a row
+  constexpr int TPR = CPR < 256 ? CPR : 256;  // threads a row
+  constexpr int RPP = 256 / TPR;              // rows a pass
+  constexpr int CPT = CPR / TPR;              // chunks a thread a row
+  constexpr int PASSES = RB / RPP;
+  static_assert(RB % RPP == 0, "RB");
+  const int t = threadIdx.x;
+  const int rl = t / TPR, ci = t % TPR;
+  const int row0 = blockIdx.x * RB;
+  // weight loads first
+  uint4 qv[PASSES][CPT];
+  uint32_t sv[PASSES][CPT];
+#pragma unroll
+  for (int p = 0; p < PASSES; ++p) {
+    const int row = min(row0 + rl + RPP * p, rows - 1);
+    const uint8_t* wr = w + (long)row * row_bytes;
+#pragma unroll
+    for (int c = 0; c < CPT; ++c) {
+      const int col = (ci + c * TPR) * 16;
+      qv[p][c] = __ldcg(reinterpret_cast<const uint4*>(wr + col));
+      sv[p][c] = __ldg(reinterpret_cast<const unsigned short*>(wr + K + (col >> 5) * 2));
+    }
+  }
+  float xv[MT][CPT][16], init[MT][CPT];
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+#pragma unroll
+    for (int c = 0; c < CPT; ++c) {
+      const int col = (ci + c * TPR) * 16;
+      const uint4 raw = m < M ? *reinterpret_cast<const uint4*>(x + m * stride_x + col) : make_uint4(0, 0, 0, 0);
+      const uint4 raw2 = m < M ? *reinterpret_cast<const uint4*>(x + m * stride_x + col + 8) : make_uint4(0, 0, 0, 0);
+      const uint32_t rw[8] = {raw.x, raw.y, raw.z, raw.w, raw2.x, raw2.y, raw2.z, raw2.w};
+      float s = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&rw[i]));
+        xv[m][c][2 * i] = f.x;
+        xv[m][c][2 * i + 1] = f.y;
+        s += f.x + f.y;
+      }
+      init[m][c] = -s * 1.00390625f;  // sum (1 + (q+128)/32768) x - (1 + 128/32768) sum x = sum q x / 32768
+    }
+  float acc[PASSES][MT];
+#pragma unroll
+  for (int p = 0; p < PASSES; ++p) {
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[p][m] = 0.f;
+#pragma unroll
+    for (int c = 0; c < CPT; ++c) {
+      const float d = 32768.f * __half2float(__ushort_as_half((unsigned short)sv[p][c]));
+      const uint32_t qw[4] = {qv[p][c].x ^ 0x80808080u, qv[p][c].y ^ 0x80808080u, qv[p][c].z ^ 0x80808080u,
+                              qv[p][c].w ^ 0x80808080u};
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        float f = init[m][c];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          f = fmaf(__int_as_float((int)__byte_perm(qw[i], 0x3F800000u, 0x7604)), xv[m][c][4 * i], f);
+          f = fmaf(__int_as_float((int)__byte_perm(qw[i], 0x3F800000u, 0x7614)), xv[m][c][4 * i + 1], f);
+          f = fmaf(__int_as_float((int)__byte_perm(qw[i], 0x3F800000u, 0x7624)), xv[m][c][4 * i + 2], f);
+          f = fmaf(__int_as_float((int)__byte_perm(qw[i], 0x3F800000u, 0x7634)), xv[m][c][4 * i + 3], f);
+        }
+        acc[p][m] = fmaf(d, f, acc[p][m]);
+      }
+    }
+  }
+  // reduce over the TPR threads of a row
+  __shared__ float red[256 / 32][PASSES * MT];
+#pragma unroll
+  for (int p = 0; p < PASSES; ++p)
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      float v = acc[p][m];
+#pragma unroll
+      for (int o = (TPR < 32 ? TPR : 32) / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      acc[p][m] = v;
+    }
+  if constexpr (TPR <= 32) {
+    if (ci == 0)
+#pragma unroll
+      for (int p = 0; p < PASSES; ++p) {
+        const int row = row0 + rl + RPP * p;
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+          if (row < rows && m < M) y[m * stride_y + row] = __float2half(acc[p][m]);
+      }
+  } else {
+    constexpr int WPR = TPR / 32;  // warps a row
+    const int warp = t >> 5, lane = t & 31;
+    if (lane == 0)
+#pragma unroll
+      for (int p = 0; p < PASSES; ++p)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) red[warp][p * MT + m] = acc[p][m];
+    __syncthreads();
+    if (t < RPP * PASSES * MT) {
+      const int rr = t / MT, m = t % MT;  // rr = p * RPP + local row
+      const int p = rr / RPP, r = rr % RPP;
+      float v = 0.f;
+#pragma unroll
+      for (int i = 0; i < WPR; ++i) v += red[r * WPR + i][p * MT + m];
+      const int row = row0 + r + RPP * p;
+      if (row < rows && m < M) y[m * stride_y + row] = __float2half(v);
+    }
+  }
+}
+
+template <int K, int MT>
+static void launch_small(const torch::Tensor& w, const torch::Tensor& x, torch::Tensor& y, int M, int rows) {
+  // rows a block: enough blocks to fill 56 SMs a few times over, at most 8 passes
+  constexpr int TPR = (K / 16) < 256 ? (K / 16) : 256;
+  constexpr int RPP = 256 / TPR;
+  auto go = [&](auto rb) {
+    constexpr int RB = decltype(rb)::value;
+    dim3 grid((rows + RB - 1) / RB);
+    q8r_mv_small<K, RB, MT><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        w.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(y.data_ptr<at::Half>()), M, rows, w.stride(0), x.stride(0), y.stride(0));
+  };
+  const int blocks1 = (rows + RPP - 1) / RPP;
+  if (blocks1 >= 8 * 224) go(std::integral_constant<int, RPP * 8>{});
+  else if (blocks1 >= 4 * 224) go(std::integral_constant<int, RPP * 4>{});
+  else if (blocks1 >= 2 * 224) go(std::integral_constant<int, RPP * 2>{});
+  else go(std::integral_constant<int, RPP>{});
+}
+
+bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
+  const int M = x.size(0), N = x.size(1), rows = y.size(1);
+  if (M < 1 || M > 2 || x.stride(1) != 1 || y.stride(1) != 1 || w.stride(1) != 1 || x.stride(0) % 8) return false;
+  if (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 || w.stride(0) % 16) return false;
+  auto run = [&](auto k) {
+    constexpr int K = decltype(k)::value;
+    if (M == 1) launch_small<K, 1>(w, x, y, M, rows);
+    else launch_small<K, 2>(w, x, y, M, rows);
+  };
+  switch (N) {
+    case 256: run(std::integral_constant<int, 256>{}); return true;
+    case 512: run(std::integral_constant<int, 512>{}); return true;
+    case 1024: run(std::integral_constant<int, 1024>{}); return true;
+    case 2048: run(std::integral_constant<int, 2048>{}); return true;
+    case 4096: run(std::integral_constant<int, 4096>{}); return true;
+    default: return false;
+  }
+}
+
 void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   const int M = x.size(0), N = x.size(1), rows = y.size(1);
   TORCH_CHECK(M <= 16 && M > 0, "q8r_gemv: 1 <= M <= 16");
@@ -136,7 +289,7 @@ void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
 }
 """
 
-_CPP = "void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y);"
+_CPP = "void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y);\nbool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y);"
 
 _mod = None
 _failed = False
@@ -152,10 +305,10 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_q8r_gemv_v3_sm{major}{minor}",
+            name=f"sglang_pascal_q8r_gemv_v4_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
-            functions=["q8r_gemv"],
+            functions=["q8r_gemv", "q8r_mv"],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
             verbose=False,
         )
@@ -165,9 +318,18 @@ def _load():
     return _mod
 
 
+_MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
+
+
 def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
     """Returns y or None when the CUDA kernel does not apply."""
     M, N = x.shape
+    if M <= 2 and _MV_SMALL and x.dtype == torch.float16:
+        mod = _load()
+        if mod is not None:
+            y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
+            if mod.q8r_mv(weight, x, y):
+                return y
     if not (1 <= M <= 16) or N % 512 or x.dtype != torch.float16 or x.stride(-1) != 1 or x.stride(0) % 2:
         return None
     mod = _load()
