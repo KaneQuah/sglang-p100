@@ -253,6 +253,27 @@ def fused_mul_mat_gguf(
     return y
 
 
+def _pascal_moe_by_expert(x, w1, w2, topk_weights, topk_ids, qtype1, qtype2, act, out):
+    num_tokens, top_k = topk_ids.shape
+    flat = topk_ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    sorted_ids = flat[order]
+    experts, counts = torch.unique_consecutive(sorted_ids, return_counts=True)
+    routed = torch.zeros(num_tokens * top_k, x.shape[1], dtype=x.dtype, device=x.device)
+    start = 0
+    for e, n in zip(experts.tolist(), counts.tolist()):
+        rows = order[start : start + n]
+        start += n
+        if e < 0:
+            continue
+        h = fused_mul_mat_gguf(x[rows // top_k], w1[e], qtype1)
+        routed[rows] = fused_mul_mat_gguf(act(h), w2[e], qtype2)
+    routed = routed.view(num_tokens, top_k, -1)
+    w = topk_weights.masked_fill(topk_ids < 0, 0).to(routed.dtype).unsqueeze(-1)
+    torch.sum(routed * w, dim=1, out=out)
+    return out
+
+
 def fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -289,6 +310,12 @@ def fused_moe_gguf(
     if _is_musa and not native_musa:
         inactive = topk_ids < 0
     out_hidden_states = torch.empty_like(x)
+    if _is_pascal_gguf() and x.shape[0] > 64:
+        # sm_6x has no ggml_moe_a8 (MMQ) kernel: run each routed expert as one
+        # matmul over the tokens it received
+        return _pascal_moe_by_expert(
+            x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, act, out_hidden_states
+        )
     # unless we decent expert reuse we are better off running moe_vec kernel
     if (
         qweight_type2 in MMQ_QUANT_TYPES
@@ -634,6 +661,22 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        # Per-expert GGUF blocks are collected in data_container while loading;
+        # stack them into the packed [experts, rows, bytes] tensors the kernels read.
+        if hasattr(layer, "materialize_gguf_weights"):
+            layer.materialize_gguf_weights()
+        device = torch.device("cuda", torch.cuda.current_device()) if _is_cuda else None
+        for name in ("w13_qweight", "w2_qweight"):
+            param = getattr(layer, name)
+            if isinstance(param, UninitializedParameter):
+                raise RuntimeError(f"GGUF MoE {name} of {layer} was never loaded")
+            if device is not None and param.device != device:
+                param.data = param.data.to(device)
+            param.data_container.clear() if hasattr(param, "data_container") else None
+            if hasattr(param, "expert_data_map"):
+                param.expert_data_map.clear()
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

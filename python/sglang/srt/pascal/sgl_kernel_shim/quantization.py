@@ -21,7 +21,16 @@ __all__ = ["ggml_dequantize", "ggml_mul_mat_vec_a8", "ggml_mul_mat_a8", "ggml_mo
 
 def ggml_dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: torch.dtype) -> torch.Tensor:
     """Packed GGUF rows ``weight`` (uint8 [M, bytes_per_row]) -> dense [M, N] of ``dtype``."""
-    return _k.dequantize(weight, int(quant_type), M, N, dtype)
+    qt = int(quant_type)
+    rows = weight.shape[0]
+    if qt in _k.QUANT_SIZES and rows != M:
+        # Callers differ on (m, n): sgl_kernel only uses m * n and returns [m, n].
+        # apply_gguf_embedding passes (hidden, tokens) for [tokens, bytes] rows.
+        bs, ts = _k.QUANT_SIZES[qt]
+        cols = weight.shape[1] // ts * bs
+        if rows * cols == M * N:
+            return _k.dequantize(weight, qt, rows, cols, dtype).view(M, N)
+    return _k.dequantize(weight, qt, M, N, dtype)
 
 
 def ggml_mul_mat_vec_a8(weight: torch.Tensor, x: torch.Tensor, quant_type: int, row: int) -> torch.Tensor:

@@ -2,6 +2,17 @@
 
 #include "ggml-common.h"
 
+// Pascal sm_60 (P100) has no dp4a instruction (sm_61+). The vec-dot bodies below are
+// guarded >= 600 and use this exact integer fallback there, as llama.cpp does.
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ < 610 && !defined USE_ROCM && !defined USE_MUSA
+static __device__ __forceinline__ int sgl_dp4a_sm60(const int a, const int b, const int c) {
+  const char4 va = reinterpret_cast<const char4&>(a);
+  const char4 vb = reinterpret_cast<const char4&>(b);
+  return c + va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+}
+#define __dp4a sgl_dp4a_sm60
+#endif
+
 // copied from
 // https://github.com/vllm-project/vllm/blob/4492e3a55428e161ca8db381edc28263e5da4c8d/csrc/quantization/gguf/vecdotq.cuh
 // copied and adapted from https://github.com/ggerganov/llama.cpp/blob/b2899/ggml-cuda/vecdotq.cuh
@@ -52,7 +63,7 @@ static __device__ __forceinline__ int get_int_from_uint8_aligned(const uint8_t* 
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q4_0_q8_1_impl(const int* v, const int* u, const float& d4, const half2& ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi = 0;
 
 #pragma unroll
@@ -78,7 +89,7 @@ vec_dot_q4_0_q8_1_impl(const int* v, const int* u, const float& d4, const half2&
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q4_1_q8_1_impl(const int* v, const int* u, const half2& dm4, const half2& ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi = 0;
 
 #pragma unroll
@@ -106,7 +117,7 @@ vec_dot_q4_1_q8_1_impl(const int* v, const int* u, const half2& dm4, const half2
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q5_0_q8_1_impl(const int* vl, const int* vh, const int* u, const float& d5, const half2& ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi = 0;
 
 #pragma unroll
@@ -139,7 +150,7 @@ vec_dot_q5_0_q8_1_impl(const int* vl, const int* vh, const int* u, const float& 
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q5_1_q8_1_impl(const int* vl, const int* vh, const int* u, const half2& dm5, const half2& ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi = 0;
 
 #pragma unroll
@@ -174,7 +185,7 @@ vec_dot_q5_1_q8_1_impl(const int* vl, const int* vh, const int* u, const half2& 
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q8_0_q8_1_impl(const int* v, const int* u, const float& d8_0, const float& d8_1) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi = 0;
 
 #pragma unroll
@@ -189,7 +200,7 @@ vec_dot_q8_0_q8_1_impl(const int* v, const int* u, const float& d8_0, const floa
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q8_1_q8_1_impl(const int* v, const int* u, const half2& dm8, const half2& ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
 
   int sumi = 0;
 
@@ -218,7 +229,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
     const uint8_t* __restrict__ scales,
     const half2& dm2,
     const float* __restrict__ d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
 
@@ -249,7 +260,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
     const uint8_t* __restrict__ scales,
     const half2& dm2,
     const float& d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi_d = 0;
   int sumi_m = 0;
 
@@ -291,7 +302,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
     const int& scale_offset,
     const float& d3,
     const float* __restrict__ d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
 
   float sumf = 0.0f;
 
@@ -328,7 +339,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
     const int8_t* __restrict__ scales,
     const float& d3,
     const float& d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   int sumi = 0;
 
 #pragma unroll
@@ -357,7 +368,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const uint8_t* __restrict__ m,
     const half2& dm4,
     const float* __restrict__ d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
 
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
@@ -386,7 +397,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
     const uint8_t* __restrict__ m,
     const half2& dm4,
     const half2* __restrict__ ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
 
@@ -422,7 +433,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const uint8_t* __restrict__ m,
     const half2& dm5,
     const float* __restrict__ d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
 
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
@@ -457,7 +468,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
     const uint8_t* __restrict__ m,
     const half2& dm4,
     const half2* __restrict__ ds8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
 
@@ -493,7 +504,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int8_t* __restrict__ scales,
     const float& d,
     const float* __restrict__ d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   float sumf = 0.0f;
 
 #pragma unroll
@@ -516,7 +527,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
     const int8_t* __restrict__ sc,
     const float& d6,
     const float* __restrict__ d8) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   float sumf_d = 0.0f;
 
 #pragma unroll
@@ -1811,7 +1822,7 @@ vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__
 
 static __device__ __forceinline__ float
 vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   const block_iq2_s* bq2 = (const block_iq2_s*)vbq;
 
   const int ib32 = iqs;
@@ -1850,7 +1861,7 @@ vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ 
 
 static __device__ __forceinline__ float
 vec_dot_iq3_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   const block_iq3_xxs* bq2 = (const block_iq3_xxs*)vbq;
 
   const int ib32 = iqs;
@@ -1877,7 +1888,7 @@ vec_dot_iq3_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict_
 
 static __device__ __forceinline__ float
 vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   const block_iq3_s* bq2 = (const block_iq3_s*)vbq;
 
   const int ib32 = iqs;
@@ -1903,7 +1914,7 @@ vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ 
 
 static __device__ __forceinline__ float
 vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   const block_iq1_s* bq1 = (const block_iq1_s*)vbq;
 
   const int qs_packed = get_int_b2(bq1->qs, iqs);
@@ -1935,7 +1946,7 @@ vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ 
 
 static __device__ __forceinline__ float
 vec_dot_iq1_m_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
 
   const block_iq1_m* bq1 = (const block_iq1_m*)vbq;
 
@@ -1995,7 +2006,7 @@ get_int_from_table_16(const uint32_t& q4, const uint8_t* values, int& val1, int&
 
 static __device__ __forceinline__ float
 vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
 
   const block_iq4_nl* bq = (const block_iq4_nl*)vbq;
 
@@ -2019,7 +2030,7 @@ vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__
 
 static __device__ __forceinline__ float
 vec_dot_iq4_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
-#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM || defined USE_MUSA
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 600 || defined USE_ROCM || defined USE_MUSA
   const block_iq4_xs* bq4 = (const block_iq4_xs*)vbq;
   const uint8_t* values = (const uint8_t*)kvalues_iq4nl;
 

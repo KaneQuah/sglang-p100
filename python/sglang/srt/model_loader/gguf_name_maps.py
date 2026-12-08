@@ -30,6 +30,7 @@ import torch
 from transformers import PretrainedConfig
 
 from sglang.srt.model_loader.qwen35_gguf import build_qwen35_name_map, qwen35_gguf_weights
+from sglang.srt.model_loader.qwen4exp_gguf import build_qwen4exp_name_map, qwen4exp_gguf_weights
 
 # Sandwich naming: ffn_norm is the pre-FFN norm.
 _MUSE_GLIMMER_LAYER_TENSORS = {
@@ -73,6 +74,7 @@ def build_muse_glimmer_name_map(config: PretrainedConfig) -> Dict[str, str]:
 GGUF_HF_NAME_MAP_BUILDERS: Dict[str, Callable[[PretrainedConfig], Dict[str, str]]] = {
     "muse_glimmer": build_muse_glimmer_name_map,
     "qwen3_5_text": build_qwen35_name_map,
+    "qwen4_exp": build_qwen4exp_name_map,
 }
 
 # Per-model_type rewrite of the (hf_name, tensor) stream, for converters that
@@ -82,4 +84,5 @@ GGUF_WEIGHT_TRANSFORMS: Dict[
     Callable[[PretrainedConfig, Iterable[Tuple[str, torch.Tensor]]], Iterator[Tuple[str, torch.Tensor]]],
 ] = {
     "qwen3_5_text": qwen35_gguf_weights,
+    "qwen4_exp": qwen4exp_gguf_weights,
 }

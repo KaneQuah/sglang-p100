@@ -31,6 +31,12 @@ except ImportError:
     T = None
     HAS_TILELANG = False
 
+from sglang.srt.pascal import is_pascal as _is_pascal
+
+if HAS_TILELANG and _is_pascal():
+    # The TileLang scoring kernels target sm_80+; Pascal uses the torch paths.
+    HAS_TILELANG = False
+
 
 def _validate_q(q: torch.Tensor) -> None:
     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:

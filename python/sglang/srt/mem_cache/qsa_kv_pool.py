@@ -39,10 +39,23 @@ def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
 QSA_INDEXER_DTYPE_CHOICES = ("auto", "bfloat16", "fp8_e4m3")
 
 
+def _pascal_fp16() -> bool:
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal()
+
+
 def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     """Storage dtype of the compressed QSA indexer cache for a CLI value."""
-    if name in ("auto", "bfloat16"):
+    if name == "auto":
+        from sglang.srt.pascal import is_pascal
+
+        # Pascal (sm_6x) has neither bf16 nor fp8 math
+        return torch.float16 if is_pascal() else torch.bfloat16
+    if name == "bfloat16":
         return torch.bfloat16
+    if name == "float16":
+        return torch.float16
     if name == "fp8_e4m3":
         return torch.float8_e4m3fn
     raise ValueError(
@@ -75,7 +88,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
     # lifecycle rides the full-KV allocator and radix tree.
     # Full slot 0 is the reserved padding slot; compressed slot 0 is the inert dump.
     # Pending-ring dtype: the raw keys are averaged from here, so it stays bf16.
-    index_state_dtype = torch.bfloat16
+    index_state_dtype = torch.float16 if _pascal_fp16() else torch.bfloat16
 
     @classmethod
     def qsa_bytes_per_token(
@@ -166,7 +179,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_index_kv_heads = int(qsa_index_kv_heads)
         self.qsa_token_topk = int(qsa_token_topk)
         self.qsa_block_topk = self.qsa_token_topk // self.qsa_compress_ratio
-        if qsa_indexer_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if qsa_indexer_dtype not in (torch.bfloat16, torch.float16, torch.float8_e4m3fn):
             raise ValueError(
                 "QSA compressed indexer cache dtype must be bfloat16 or "
                 f"float8_e4m3fn, got {qsa_indexer_dtype}"

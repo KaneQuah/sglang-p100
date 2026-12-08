@@ -169,6 +169,12 @@ def _resolve_flydsl_sparse_decode():
 
 
 @lru_cache(maxsize=1)
+def _is_pascal() -> bool:
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal()
+
+
 def _resolve_flash_attn_varlen_func():
     from sglang.srt.utils import is_hip, is_sm121
 
@@ -2352,7 +2358,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if is_hip() or _is_pascal():
+            # Pascal: no FA2/FA4 build for sm_6x; use the packed Triton kernel too
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)

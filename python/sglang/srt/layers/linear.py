@@ -1360,6 +1360,10 @@ class QKVParallelLinear(ColumnParallelLinear):
                 if loaded_shard_id in ("k", "v")
                 else (tp_rank, tp_size)
             )
+            if loaded_shard_id in ("k", "v") and self.num_kv_head_replicas > 1:
+                # fewer KV heads than ranks: each head is replicated, not split
+                shard_tp_size = shard_tp_size // self.num_kv_head_replicas
+                shard_tp_rank = shard_tp_rank // self.num_kv_head_replicas
             shard_size = loaded_weight.size(output_dim) // shard_tp_size
             start_idx = shard_tp_rank * shard_size
 

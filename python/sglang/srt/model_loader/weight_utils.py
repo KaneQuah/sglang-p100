@@ -1731,11 +1731,36 @@ def get_gguf_extra_tensor_names(
 ) -> List[str]:
     import gguf
 
-    reader = gguf.GGUFReader(gguf_file)
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
-    exact_gguf_keys = set([tensor.name for tensor in reader.tensors])
+    exact_gguf_keys = {
+        t.name for f in _gguf_split_files(gguf_file) for t in gguf.GGUFReader(f).tensors
+    }
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
+
+
+def _gguf_suffix(name: str, new: str) -> str:
+    """``x.weight`` -> ``x.<new>``; only the suffix, so names that contain
+    "weight" elsewhere (``input_mix_weight_up.weight``) stay intact."""
+    if name.endswith("weight"):
+        return name[: -len("weight")] + new
+    return name.replace("weight", new)
+
+
+def _gguf_split_files(gguf_file: str) -> List[str]:
+    """All parts of a llama.cpp split GGUF (``*-00001-of-0000N.gguf``), in order;
+    just ``[gguf_file]`` for a single-file model."""
+    import re
+
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", gguf_file)
+    if not m:
+        return [gguf_file]
+    stem, _, total = m.groups()
+    files = [f"{stem}-{i:05d}-of-{total}.gguf" for i in range(1, int(total) + 1)]
+    missing = [f for f in files if not os.path.exists(f)]
+    if missing:
+        raise FileNotFoundError(f"split GGUF parts missing: {missing}")
+    return files
 
 
 def gguf_quant_weights_iterator(
@@ -1748,7 +1773,7 @@ def gguf_quant_weights_iterator(
 
     import gguf
 
-    reader = gguf.GGUFReader(gguf_file)
+    tensors = [t for f in _gguf_split_files(gguf_file) for t in gguf.GGUFReader(f).tensors]
 
     # MoE expert weight name patterns
     MOE_WEIGHT_PATTERNS = {
@@ -1758,7 +1783,7 @@ def gguf_quant_weights_iterator(
     }
 
     # First pass: yield weight types
-    for tensor in reader.tensors:
+    for tensor in tensors:
         weight_type = tensor.tensor_type
         tensor_name = tensor.name
 
@@ -1790,11 +1815,11 @@ def gguf_quant_weights_iterator(
             name = gguf_to_hf_name_map[tensor_name]
 
             if weight_type.name != "F32":
-                weight_type_name = name.replace("weight", "qweight_type")
+                weight_type_name = _gguf_suffix(name, "qweight_type")
                 yield weight_type_name, torch.tensor(weight_type)
 
     # Second pass: yield actual weights
-    for tensor in reader.tensors:
+    for tensor in tensors:
         weight = tensor.data
         weight_type = tensor.tensor_type
         tensor_name = tensor.name
@@ -1831,7 +1856,7 @@ def gguf_quant_weights_iterator(
             name = gguf_to_hf_name_map[tensor_name]
 
             if weight_type.name != "F32":
-                name = name.replace("weight", "qweight")
+                name = _gguf_suffix(name, "qweight")
             param = torch.tensor(weight)
             yield name, param
 

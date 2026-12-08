@@ -708,6 +708,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embedding_cls = VocabParallelEmbedding
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
+        # A GGUF table stays block-quantized on the device (IQ4_NL: ~1/3.5 of bf16)
+        # and is dequantized per looked-up row; Pascal has no bf16 math.
+        gguf_table = quant_config is not None and quant_config.get_name() == "gguf"
+        table_dtype = torch.float16 if gguf_table else torch.bfloat16
         with torch.device("meta") if offload_embedding else nullcontext():
             ngram_embedding = embedding_cls(
                 padded_vocab_size,
@@ -715,14 +719,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 params_dtype=(
                     torch.float8_e4m3fn
                     if _ple_table_is_fp8(config, quant_config, ngram_prefix)
-                    else torch.bfloat16
+                    else table_dtype
                 ),
-                output_dtype=torch.bfloat16,
+                output_dtype=table_dtype,
                 use_attn_tp_group=self.use_attn_tp_ngram,
+                **(
+                    {"quant_config": quant_config, "prefix": ngram_prefix}
+                    if gguf_table
+                    else {}
+                ),
             )
         # weight_scale stays a real device tensor.
         ngram_embedding.register_buffer(
-            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
+            "weight_scale", torch.ones(1, dtype=table_dtype), persistent=True
         )
         if offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
@@ -1817,7 +1826,8 @@ class Qwen4ExpLayerExtensionMixin:
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            # the model dtype (fp16 on Pascal, which has no bf16 math)
+            params_dtype=torch.get_default_dtype(),
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -2313,7 +2323,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            # the model dtype (fp16 on Pascal, which has no bf16 math)
+            params_dtype=torch.get_default_dtype(),
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
