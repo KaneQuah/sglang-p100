@@ -14,6 +14,11 @@ from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_h
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import use_gfx115_kernels
 
+# Pascal (no tensor cores): tl.dot lowers to FMA and 128x64 tiles spill ~15 KB of
+# stack per thread, which reserves ~1.7 GB of local memory at launch and runs 11x
+# slower than 32x32 tiles.
+_PASCAL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 7
+_O_BK, _O_BV, _O_STAGES = (32, 32, 1) if _PASCAL else (128, 64, 2)
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
 
@@ -317,13 +322,13 @@ def chunk_fwd_o(
             K=K,
             V=V,
             BT=BT,
-            BK=128,
-            BV=64,
+            BK=_O_BK,
+            BV=_O_BV,
             USE_G=g is not None,
             IS_VARLEN=cu_seqlens is not None,
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
             num_warps=4,
-            num_stages=2,
+            num_stages=_O_STAGES,
         )
     return o

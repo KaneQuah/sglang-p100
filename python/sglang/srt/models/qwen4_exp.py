@@ -758,7 +758,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_embedding.register_buffer(
             "weight_scale", torch.ones(1, dtype=table_dtype), persistent=True
         )
-        if offload_embedding and not get_memory().enable_hi_engram:
+        if offload_embedding and gguf_table:
+            ngram_embedding = Qwen4ExpGGUFHostEmbedding(ngram_embedding)
+        elif offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
@@ -1218,6 +1220,132 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return self.reduce(self.gather(input_ids))
 
 
+# IQ4_NL code book (ggml kvalues_iq4nl).
+_IQ4NL_VALUES = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+_GGUF_HOST_ROW_BYTES = {8: 34, 20: 18}  # bytes per 32-value block: Q8_0, IQ4_NL
+
+
+@triton.jit
+def _gather_gguf_rows_from_host_kernel(
+    table_ptr,
+    ids_ptr,
+    codebook_ptr,
+    output_ptr,
+    row_bytes,
+    tp_vocab_start,
+    tp_vocab_end,
+    EMBED_DIM: tl.constexpr,
+    IS_IQ4NL: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0).to(tl.int64)
+    table = table_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    row = table + local_idx * row_bytes
+    d = tl.arange(0, EMBED_DIM)
+    blk = d // 32
+    j = d % 32
+    if IS_IQ4NL:
+        base = blk * 18
+        byte = tl.load(row + base + 2 + (j % 16)).to(tl.int32)
+        nib = tl.where(j < 16, byte & 0xF, byte >> 4)
+        q = tl.load(codebook_ptr + nib).to(tl.float32)
+    else:
+        base = blk * 34
+        q = tl.load(row + base + 2 + j).to(tl.int8, bitcast=True).to(tl.float32)
+    lo = tl.load(row + base).to(tl.uint16)
+    hi = tl.load(row + base + 1).to(tl.uint16)
+    scale = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    vals = tl.where(in_range, q * scale, 0.0)
+    tl.store(output_ptr + row_id.to(tl.int64) * EMBED_DIM + d, vals.to(tl.float16))
+
+
+class Qwen4ExpGGUFHostEmbedding(nn.Module):
+    """GGUF PLE table kept block-quantized in pinned host memory (CUDA).
+
+    The n-gram table is ~10.7 GiB at IQ4_NL: on two 16 GB cards it does not fit
+    beside the experts. Each TP rank pins its vocabulary shard on the host; a
+    Triton kernel reads the looked-up rows through UVA and dequantizes them.
+    Decode reads ~16 rows of 72 bytes per token, so PCIe cost is negligible.
+    """
+
+    def __init__(self, embedding: VocabParallelEmbedding) -> None:
+        super().__init__()
+        for name in Qwen4ExpPinnedHostEmbedding._COPIED_ATTRIBUTES:
+            setattr(self, name, getattr(embedding, name))
+        self.quant_method = None
+        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+        self.host_table: Optional[torch.Tensor] = None
+        self.table_type: Optional[int] = None
+        qweight = nn.Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
+        qweight.weight_loader = self._load_qweight
+        self.register_parameter("qweight", qweight)
+        qweight_type = nn.Parameter(torch.zeros(1, dtype=torch.uint8), requires_grad=False)
+        qweight_type.weight_loader = self._load_qweight_type
+        self.register_parameter("qweight_type", qweight_type)
+        self.register_buffer(
+            "codebook",
+            torch.tensor(_IQ4NL_VALUES, dtype=torch.int8),
+            persistent=False,
+        )
+
+    def _load_qweight_type(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        self.table_type = int(loaded_weight.reshape(-1)[0].item())
+        param.data.fill_(self.table_type)
+
+    def _load_qweight(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        start = self.shard_indices.org_vocab_start_index
+        end = self.shard_indices.org_vocab_end_index
+        rows_total, row_bytes = loaded_weight.shape
+        table = torch.zeros(
+            (end - start, row_bytes), dtype=torch.uint8, pin_memory=True
+        )
+        n = max(0, min(end, rows_total) - start)
+        step = 1 << 20
+        for s in range(0, n, step):
+            e = min(n, s + step)
+            table[s:e].copy_(loaded_weight[start + s : start + e])
+        self.host_table = table
+        logger.info(
+            "PLE GGUF table pinned on host: rows %d-%d, %.2f GiB",
+            start,
+            end,
+            table.numel() / 2**30,
+        )
+
+    def allocate_output(self, shape, device) -> torch.Tensor:
+        return torch.empty(shape, dtype=torch.float16, device=device)
+
+    def gather(self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None):
+        if self.host_table is None or self.table_type not in _GGUF_HOST_ROW_BYTES:
+            raise RuntimeError(
+                f"GGUF PLE host table not loaded or type {self.table_type} unsupported"
+            )
+        out = out if out is not None else self.allocate_output(
+            (*input_ids.shape, self.embedding_dim), input_ids.device
+        )
+        flat_ids = input_ids.reshape(-1)
+        if flat_ids.numel():
+            _gather_gguf_rows_from_host_kernel[(flat_ids.numel(),)](
+                self.host_table.data_ptr(),
+                flat_ids,
+                self.codebook,
+                out,
+                self.host_table.shape[1],
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+                EMBED_DIM=self.embedding_dim,
+                IS_IQ4NL=self.table_type == 20,
+            )
+        return out
+
+    reduce = Qwen4ExpPinnedHostEmbedding.reduce
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.reduce(self.gather(input_ids))
+
+
 class Qwen4ExpPLELayer(nn.Module):
     def __init__(
         self,
@@ -1288,7 +1416,10 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         nn.init.zeros_(self.conv1d.weight)
         self._prefetch_stream = (
-            torch.get_device_module().Stream() if config.ple_offload_embedding else None
+            torch.get_device_module().Stream()
+            if config.ple_offload_embedding
+            and not (quant_config is not None and quant_config.get_name() == "gguf")
+            else None
         )
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None

@@ -227,6 +227,8 @@ def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: tor
 # Above this many activation rows, dequantize once and use cuBLAS hgemm.
 # (P100: fused Q8_0R beats dequant+cuBLAS up to ~24 rows; other types: ~16)
 FUSED_MAX_M = 24
+# Q4_K, Q5_K, Q6_K, IQ4_NL: dense M<=16 mat-vec through the CUDA vecdot kernel.
+_VEC_CUDA_TYPES = {12, 13, 14, 20}
 
 
 def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
@@ -257,6 +259,26 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
             BM=BM, BN=BN, num_warps=4,
         )
         return y
+    if (
+        quant_type in _VEC_CUDA_TYPES
+        and M <= 16
+        and x.dtype == torch.float16
+        and weight.shape[1] == N // QUANT_SIZES[quant_type][0] * QUANT_SIZES[quant_type][1]
+        and weight.is_contiguous()
+    ):
+        # llama.cpp mmvq (q8_1 activations, dp4a fallback on sm_60) through the
+        # GGUF MoE kernel as a single expert: Q6_K 124160x2048 LM head 1.0 ms
+        # vs 13.3 ms for the Triton dequant kernel below at M=1.
+        try:
+            from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec
+
+            ids = torch.zeros((M, 1), dtype=torch.int32, device=x.device)
+            return gguf_moe_a8_vec(x, weight[:rows].unsqueeze(0), ids, 1, quant_type, rows, M)
+        except Exception as e:  # JIT unavailable: keep the Triton path
+            _VEC_CUDA_TYPES.clear()
+            import logging
+
+            logging.getLogger(__name__).warning("GGUF CUDA vec path disabled: %s", e)
     BM = min(triton.next_power_of_2(M), 8)
     BN = 32
     BK = 256 if QUANT_SIZES[quant_type][0] == 256 else 128

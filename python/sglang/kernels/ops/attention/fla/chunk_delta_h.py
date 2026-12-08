@@ -21,9 +21,13 @@ from sglang.kernels.ops.attention.fla.utils import (
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
-GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
+# Pascal: BV=32 spills ~1.3 KB/thread (FMA-lowered tl.dot); BV=16 is 3x faster.
+_PASCAL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 7
+GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "16" if _PASCAL else "32"))
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
-GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
+GDN_CHUNK_H_NUM_STAGES = int(
+    os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "1" if _PASCAL else "2")
+)
 
 
 @triton.autotune(
