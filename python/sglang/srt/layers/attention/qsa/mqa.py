@@ -61,13 +61,22 @@ def torch_qsa_mqa_prefill(
     _validate_k(k)
     if q.shape[-1] != k.shape[-1]:
         raise ValueError("QSA query and key head dimensions must match")
-    scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
-    logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
+    # Rows in chunks: the [m, n, heads] fp32 score tensor of a whole packed
+    # prefill does not fit beside the weights on a 16 GB card.
+    scale = score_scale or math.sqrt(q.shape[-1])
+    kf = k[:, 0].float()
+    starts = row_starts.to(q.device).reshape(-1, 1)
+    ends = row_ends.to(q.device).reshape(-1, 1)
     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
-    valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
-        columns < row_ends.to(q.device).reshape(-1, 1)
-    )
-    return logits.masked_fill(~valid, -float("inf"))
+    out = torch.empty(q.shape[0], k.shape[0], dtype=torch.float32, device=q.device)
+    step = max(1, (64 << 20) // max(1, k.shape[0] * q.shape[1] * 4))
+    for i in range(0, q.shape[0], step):
+        j = min(i + step, q.shape[0])
+        scores = torch.einsum("mhd,nd->mnh", q[i:j].float(), kf)
+        logits = torch.relu(scores).sum(dim=-1).div_(scale)
+        valid = (columns >= starts[i:j]) & (columns < ends[i:j])
+        out[i:j] = logits.masked_fill_(~valid, -float("inf"))
+    return out
 
 
 def _validate_decode_inputs(
