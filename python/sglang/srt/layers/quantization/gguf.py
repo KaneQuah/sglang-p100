@@ -267,7 +267,12 @@ def _pascal_moe_by_expert(x, w1, w2, topk_weights, topk_ids, qtype1, qtype2, act
         if e < 0:
             continue
         h = fused_mul_mat_gguf(x[rows // top_k], w1[e], qtype1)
-        routed[rows] = fused_mul_mat_gguf(act(h), w2[e], qtype2)
+        w2e = w2[e]
+        if qtype2 == 14 and w2e.shape[-1] == 432:  # Pascal Q6R repack
+            from sglang.srt.pascal.moe_gguf import unpack_q6r
+
+            w2e = unpack_q6r(w2e)
+        routed[rows] = fused_mul_mat_gguf(act(h), w2e, qtype2)
     routed = routed.view(num_tokens, top_k, -1)
     w = topk_weights.masked_fill(topk_ids < 0, 0).to(routed.dtype).unsqueeze(-1)
     torch.sum(routed * w, dim=1, out=out)
@@ -310,6 +315,18 @@ def fused_moe_gguf(
     if _is_musa and not native_musa:
         inactive = topk_ids < 0
     out_hidden_states = torch.empty_like(x)
+    if _is_pascal_gguf() and x.shape[0] <= 64:
+        from sglang.srt.pascal.moe_gguf import moe_gguf, moe_supported
+
+        if moe_supported(x, w1, w2, qweight_type, qweight_type2) and activation == "silu":
+            # fp32-dequant expert mat-vecs, SiLU and the weighted sum fused (2 launches)
+            return moe_gguf(
+                x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
+            )
+    if _is_pascal_gguf() and x.shape[0] <= 64 and w2.shape[-1] == 432 and qweight_type2 == 14:
+        from sglang.srt.pascal.moe_gguf import unpack_q6r
+
+        w2 = unpack_q6r(w2)  # Q6R rows the Pascal kernel did not take (rare)
     if _is_pascal_gguf() and x.shape[0] > 64:
         # sm_6x has no ggml_moe_a8 (MMQ) kernel: run each routed expert as one
         # matmul over the tokens it received
@@ -677,6 +694,17 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             param.data_container.clear() if hasattr(param, "data_container") else None
             if hasattr(param, "expert_data_map"):
                 param.expert_data_map.clear()
+        if (
+            _is_pascal_gguf()
+            and layer.w2_qweight_type.weight_type == 14
+            and layer.w2_qweight.dim() == 3
+            and layer.w2_qweight.shape[2] == 420
+        ):
+            from sglang.srt.pascal import moe_gguf as _pm
+
+            if _pm.enabled():
+                # 16-byte aligned Q6_K rows for the Pascal decode kernel (+12 B a row)
+                layer.w2_qweight.data = _pm.repack_q6k_down(layer.w2_qweight.data)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
