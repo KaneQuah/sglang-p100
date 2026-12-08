@@ -171,3 +171,79 @@ def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
     for s in range(0, m, 4):
         _module_mv().run(x[s : s + 4], wr, y[s : s + 4], blocks)
     return y
+
+
+# ---- prefill: experts grouped by expert, weights decoded once per token tile ----
+# fp16 tiles + HFMA2 with fp16 sums over 16 columns (folded to fp32); 0 = fp32 FMA
+_PF_F16 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "0"))
+PF_MAX_CHUNK = 2048  # tokens a launch (bounds the fp32 scratch: S x (I + N) x 4 bytes)
+
+
+def pf_enabled() -> bool:
+    return os.environ.get("SGLANG_PASCAL_MOE_PF", "1") != "0"
+
+
+@cache_once
+def _module_pf() -> Module:
+    return load_jit(
+        "gguf_moe_pf_pascal",
+        cuda_files=["moe/gguf_moe_pf_pascal.cuh"],
+        cuda_wrappers=[("run", "gguf_moe_pf_run")],
+    )
+
+
+def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
+    if not pf_enabled() or x.dtype != torch.float16 or x.dim() != 2 or w1.dim() != 3:
+        return False
+    if qtype1 not in (12, 13):
+        return False
+    t2 = _type2(w2, qtype2)
+    if t2 not in (12, 13, Q6R):
+        return False
+    K, I2, N = x.shape[1], w1.shape[1], w2.shape[1]
+    I = I2 // 2
+    b2 = 216 if t2 == Q6R else _TYPES[t2]
+    return (
+        K % 256 == 0
+        and I % 256 == 0
+        and N == K
+        and N % 256 == 0
+        and (t2 != Q6R or I == 512)
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and w1.shape[2] == K // 256 * _TYPES[qtype1]
+        and w2.shape[2] == I // 256 * b2
+        and w1.shape[0] == w2.shape[0]
+    )
+
+
+def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int, out=None):
+    """Routed experts for many tokens: x [T, K] fp16 -> out [T, K] fp16 (EP: ids < 0 skipped)."""
+    T, K = x.shape
+    topk = topk_ids.shape[1]
+    E, I = w1.shape[0], w1.shape[1] // 2
+    N = w2.shape[1]
+    if out is None:
+        out = torch.empty((T, N), dtype=x.dtype, device=x.device)
+    if x.stride(-1) != 1 or not x.is_contiguous():
+        x = x.contiguous()
+    ids = topk_ids.to(torch.int32) if topk_ids.dtype != torch.int32 else topk_ids
+    wts = topk_weights.float() if topk_weights.dtype != torch.float32 else topk_weights
+    t2 = _type2(w2, qtype2)
+    for s in range(0, T, PF_MAX_CHUNK):
+        e_ = min(T, s + PF_MAX_CHUNK)
+        n = e_ - s
+        S = n * topk
+        bt = 64 if S >= int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT64", "128")) * E else 32
+        dev = x.device
+        list_ = torch.empty(S, dtype=torch.int32, device=dev)
+        pos = torch.empty(S, dtype=torch.int32, device=dev)
+        tiles = torch.empty(((S + bt - 1) // bt + E, 4), dtype=torch.int32, device=dev)
+        nt = torch.empty(1, dtype=torch.int32, device=dev)
+        h = torch.empty((S, I), dtype=torch.float32, device=dev)
+        y = torch.empty((S, N), dtype=torch.float32, device=dev)
+        _module_pf().run(
+            x[s:e_], w1, w2, ids[s:e_].contiguous(), wts[s:e_].contiguous(),
+            list_, pos, tiles, nt, h, y, out[s:e_], qtype1, t2, bt, _PF_F16,
+        )
+    return out
