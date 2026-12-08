@@ -18,6 +18,7 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -328,7 +329,8 @@ template <int TY>
 struct WideW {
   uint4 hdr, q0, q1, h0, h1;
   uint32_t dbits;
-  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int sb, int lane) {
+  // nsb: super-blocks per row (Q6R layout offsets; 2 for the MoE down rows)
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int sb, int lane, int nsb = 2) {
     const int q = lane & 3;
     if constexpr (TY == 114) {
       // lane q = 2n + p: ql bytes 64n + 32p .. +31, qh bytes 128 + 32n .. +31
@@ -338,8 +340,8 @@ struct WideW {
       q1 = __ldcg(reinterpret_cast<const uint4*>(a + 64 * n + 32 * p + 16));
       h0 = __ldcg(reinterpret_cast<const uint4*>(a + 128 + 32 * n));
       h1 = __ldcg(reinterpret_cast<const uint4*>(a + 128 + 32 * n + 16));
-      hdr = __ldg(reinterpret_cast<const uint4*>(row + 384 + 16 * sb));
-      dbits = __ldg(reinterpret_cast<const uint16_t*>(row + 416 + 2 * sb));
+      hdr = __ldg(reinterpret_cast<const uint4*>(row + 192 * nsb + 16 * sb));
+      dbits = __ldg(reinterpret_cast<const uint16_t*>(row + 208 * nsb + 2 * sb));
     } else {
       const uint8_t* b = row + sb * Fmt<TY>::kBytes;
       constexpr int QS = TY == 12 ? 16 : 48;
@@ -536,6 +538,63 @@ __global__ void __launch_bounds__(kWarps * 32) down_wide_kernel(
   if ((lane & 7) == 0 && n_out < N) out[(long)t * N + n_out] = __float2half(acc);
 }
 
+// Dense Q6_K mat-vec over Q6R rows, K = 2048 (8 super-blocks):
+// [ql|qh sb 0..7 (8 x 192)][scales (8 x 16)][d (8 x 2)] = 1680 B, the Q6_K row
+// size. One warp per row (4 lanes per super-block), next row's weights loaded
+// while the current one is computed; x for MT <= 2 columns kept in registers.
+// Grid-strided over rows. y [M, N], M <= MT <= 4.
+constexpr int kQ6RDenseRow = 1680;
+template <int MT>
+__global__ void __launch_bounds__(kWarps * 32) q6r_mv_kernel(
+    const __half* __restrict__ x, const uint8_t* __restrict__ w, __half* __restrict__ y, int M, int N, long ldx,
+    long ldy) {
+  constexpr int NSB = 8, K = NSB * 256;
+  __shared__ __align__(16) float xs[MT * K];
+  __shared__ float s16[MT * K / 16];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sb = lane >> 2;
+  const int stride = gridDim.x * kWarps;
+  int r = blockIdx.x * kWarps + warp;
+  WideW<114> cur;
+  if (r < N) cur.load(w + (long)r * kQ6RDenseRow, sb, lane, NSB);
+  for (int i = threadIdx.x; i < MT * K / 4; i += kWarps * 32) {
+    const int m = i / (K / 4), c = i % (K / 4);
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (m < M) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + m * ldx + 4 * c);
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      v = make_float4(a.x, a.y, b.x, b.y);
+    }
+    *reinterpret_cast<float4*>(xs + m * K + swz<114>(4 * c)) = v;
+  }
+  __syncthreads();
+  sums16<114>(xs, s16, MT * K);
+  constexpr int kHold = MT <= 2 ? MT : 1;
+  WideX<114> lx[kHold];
+  if constexpr (MT <= 2) {
+#pragma unroll
+    for (int m = 0; m < MT; ++m) lx[m].load(xs + m * K, s16 + m * (K / 16), sb, lane);
+  }
+  for (; r < N; r += stride) {
+    WideW<114> nxt;
+    const int rn = r + stride;
+    if (rn < N) nxt.load(w + (long)rn * kQ6RDenseRow, sb, lane, NSB);
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      float v;
+      if constexpr (MT <= 2) {
+        v = sb_dot_q6r(cur, lane, lx[m]);
+      } else {
+        lx[0].load(xs + m * K, s16 + m * (K / 16), sb, lane);
+        v = sb_dot_q6r(cur, lane, lx[0]);
+      }
+      v = warp_sum(v);
+      if (lane == 0 && m < M) y[m * ldy + r] = __float2half(v);
+    }
+    cur = nxt;
+  }
+}
+
 template <int TY>
 inline void launch_gate_up(int nsb, const __half* x, const uint8_t* w, const int32_t* ids, float* h, int routes,
                            int topk, int I, long eb, int rb, cudaStream_t st) {
@@ -630,6 +689,32 @@ inline void gguf_moe_pascal_run(
     case 12: launch_down<12>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
     case 13: launch_down<13>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
     default: launch_down<14>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
+  }
+  CHECK_CUDA(cudaGetLastError());
+}
+
+/// y [M, N] = x [M, 2048] @ dequant(w)^T, w: Q6R dense rows [N, 1680]; M <= 4.
+inline void gguf_q6r_mv_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView y, int64_t blocks) {
+  using namespace host;
+  using namespace gguf_moe_pascal;
+  auto device = SymbolicDevice{};
+  auto M_s = SymbolicSize{"M"}, N_s = SymbolicSize{"N"};
+  auto LX = SymbolicSize{"ldx"}, LY = SymbolicSize{"ldy"};
+  TensorMatcher({M_s, 2048}).with_strides({LX, 1}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(x);
+  TensorMatcher({N_s, kQ6RDenseRow}).with_dtype<uint8_t>().with_device(device).verify(w);
+  TensorMatcher({M_s, N_s}).with_strides({LY, 1}).with_dtype<fp16_t>().with_device(device).verify(y);
+  const int M = (int)M_s.unwrap(), N = (int)N_s.unwrap();
+  CHECK_HOST(M >= 1 && M <= 4) << "gguf_q6r_mv: 1 <= M <= 4";
+  const auto st = LaunchKernel::resolve_device(device.unwrap());
+  const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks, (N + kWarps - 1) / kWarps));
+  const auto* X = static_cast<const __half*>(x.data_ptr());
+  const auto* W = static_cast<const uint8_t*>(w.data_ptr());
+  auto* Y = static_cast<__half*>(y.data_ptr());
+  const long ldx = (long)LX.unwrap(), ldy = (long)LY.unwrap();
+  switch (M) {
+    case 1: q6r_mv_kernel<1><<<g, kWarps * 32, 0, st>>>(X, W, Y, M, N, ldx, ldy); break;
+    case 2: q6r_mv_kernel<2><<<g, kWarps * 32, 0, st>>>(X, W, Y, M, N, ldx, ldy); break;
+    default: q6r_mv_kernel<4><<<g, kWarps * 32, 0, st>>>(X, W, Y, M, N, ldx, ldy); break;
   }
   CHECK_CUDA(cudaGetLastError());
 }

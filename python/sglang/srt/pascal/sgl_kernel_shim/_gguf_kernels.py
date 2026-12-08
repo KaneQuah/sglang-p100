@@ -19,11 +19,15 @@ Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL = 8, 12, 13, 14, 20
 # bytes per row as Q8_0, so row slicing still works). Contiguous int8 runs load
 # coalesced; see repack_q8_0.
 Q8_0R = 1008
+# Internal: Q6_K rows of K = 2048 with the scales and d moved to the row tail
+# ([ql|qh x 8][scales x 8][d x 8], same 1680 bytes) for 16-byte loads; see
+# sglang.srt.pascal.moe_gguf.repack_q6k_dense. Read by q6r_mv (M <= 16).
+Q6R_DENSE = 1014
 
 # (block_size, type_size)
 QUANT_SIZES = {
     Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ4_NL: (32, 18),
-    Q8_0R: (32, 34),
+    Q8_0R: (32, 34), Q6R_DENSE: (256, 210),
 }
 SUPPORTED = frozenset(QUANT_SIZES)
 
@@ -212,6 +216,10 @@ def _check(weight: torch.Tensor, quant_type: int, n_cols: int):
 
 def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: torch.dtype) -> torch.Tensor:
     _check(weight, quant_type, N)
+    if quant_type == Q6R_DENSE:
+        from sglang.srt.pascal.moe_gguf import unpack_q6r_dense
+
+        weight, quant_type = unpack_q6r_dense(weight[:M]), Q6_K
     out = torch.empty((M, N), dtype=dtype, device=weight.device)
     if M == 0 or N == 0:
         return out
@@ -237,7 +245,11 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     _check(weight, quant_type, N)
     if x.stride(-1) != 1:
         x = x.contiguous()
-    if M > FUSED_MAX_M:
+    if quant_type == Q6R_DENSE and 0 < M <= 16 and x.dtype == torch.float16:
+        from sglang.srt.pascal.moe_gguf import q6r_mv
+
+        return q6r_mv(x, weight, rows)
+    if M > FUSED_MAX_M or quant_type == Q6R_DENSE:
         w = dequantize(weight, quant_type, rows, N, x.dtype)
         return x @ w.T
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)

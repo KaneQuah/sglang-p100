@@ -119,3 +119,55 @@ def moe_gguf(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int, out=No
         out = torch.empty_like(x)
     _module().run(x, w1, w2, ids.contiguous(), wts.contiguous(), h, out, qtype1, _type2(w2, qtype2))
     return out
+
+
+# ---- dense Q6_K mat-vec (LM head) over Q6R rows, K = 2048 ----
+Q6R_DENSE_ROW = 1680  # 8 super-blocks; same bytes as the Q6_K row
+
+
+@cache_once
+def _module_mv() -> Module:
+    return load_jit(
+        "gguf_q6r_mv",
+        cuda_files=["moe/gguf_moe_pascal.cuh"],
+        cuda_wrappers=[("run", "gguf_q6r_mv_run")],
+    )
+
+
+def repack_q6k_dense(w: torch.Tensor) -> torch.Tensor:
+    """Q6_K rows [N, 1680] (8 x 210) -> Q6R [N, 1680]:
+    [ql|qh sb 0..7 (8 x 192)][scales (8 x 16)][d (8 x 2)]."""
+    n = w.shape[0]
+    v = w.view(n, 8, 210)
+    return torch.cat(
+        [v[..., :192].reshape(n, -1), v[..., 192:208].reshape(n, -1), v[..., 208:210].reshape(n, -1)],
+        dim=-1,
+    ).contiguous()
+
+
+def unpack_q6r_dense(w: torch.Tensor) -> torch.Tensor:
+    n = w.shape[0]
+    return torch.cat(
+        [w[:, :1536].reshape(n, 8, 192), w[:, 1536:1664].reshape(n, 8, 16), w[:, 1664:].reshape(n, 8, 2)],
+        dim=-1,
+    ).reshape(n, Q6R_DENSE_ROW)
+
+
+_SM_BLOCKS: dict = {}
+
+
+def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
+    """x [M, 2048] fp16 @ dequant(w[:rows]).T -> [M, rows]; 4 columns per pass."""
+    dev = x.device
+    blocks = _SM_BLOCKS.get(dev)
+    if blocks is None:
+        mult = int(os.environ.get("SGLANG_PASCAL_Q6R_MV_BLOCKS_PER_SM", "2"))
+        blocks = _SM_BLOCKS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count * mult
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    m = x.shape[0]
+    y = torch.empty((m, rows), dtype=x.dtype, device=dev)
+    wr = w[:rows]
+    for s in range(0, m, 4):
+        _module_mv().run(x[s : s + 4], wr, y[s : s + 4], blocks)
+    return y
