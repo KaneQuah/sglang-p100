@@ -340,6 +340,7 @@ def build_qwen4exp_config(gguf_path: str) -> dict:
         "dtype": "float16",
         "attention_bias": False,
         "attn_output_gate": True,
+        "output_gate_type": "sigmoid",
         "hidden_act": "silu",
         "hidden_size": hidden,
         "num_hidden_layers": n_layers,

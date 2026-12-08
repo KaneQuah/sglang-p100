@@ -26,6 +26,9 @@ _L20_CONFIGS = [
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
+    if torch.cuda.get_device_capability(0)[0] < 7:
+        # Pascal: 48 KB shared memory; head_dim 256 with 2 stages needs 80 KB.
+        return (16, 4, 1)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 

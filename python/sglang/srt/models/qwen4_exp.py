@@ -187,6 +187,31 @@ def _get_processed_token_count(
     return processed_tokens
 
 
+_QWEN4_DUMP = os.environ.get("SGLANG_QWEN4_DUMP", "") == "1"
+
+
+def _dump(name, t):
+    """Debug: per-tensor sum (as llama.cpp's eval-callback prints), TP rank 0, prefill only."""
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    if t is not None and isinstance(t, (tuple, list)):
+        t = t[0]
+    if t is not None and isinstance(t, torch.Tensor) and t.dim() >= 2 and t.shape[0] > 1:
+        d = os.environ.get("SGLANG_QWEN4_DUMP_DIR")
+        if d:
+            os.makedirs(d, exist_ok=True)
+            torch.save(t.detach().float().cpu(), f"{d}/{name.replace('/', '_')}.r{rank}.pt")
+    if rank == 0:
+        if t is None or not isinstance(t, torch.Tensor):
+            return
+        if t.dim() >= 2 and t.shape[0] > 1:
+            f = t.float()
+            print(
+                f"QDUMP {name} {tuple(t.shape)} sum={f.sum().item():.6g} "
+                f"absmax={f.abs().max().item():.4g} nan={torch.isnan(f).sum().item()}",
+                flush=True,
+            )
+
+
 class _PLEBatch(msgspec.Struct, frozen=True):
     mode: ForwardMode
     use_decode_fast_path: bool
@@ -2393,6 +2418,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 ngram_size=self.ple_ngram_size,
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
             )
+        if _QWEN4_DUMP:
+            _dump("hc_init", hidden_states)
+            if not getattr(self, "_dump_hooks", False):
+                self._dump_hooks = True
+                for li in (0, 3):
+                    for mname, mod in self.layers[li].named_modules():
+                        if not mname:
+                            continue
+
+                        def hook(m, inp, out, _n=f"L{li}.{mname}"):
+                            x = inp[0] if inp and isinstance(inp[0], torch.Tensor) else None
+                            if x is not None:
+                                _dump(_n + " <in", x)
+                            _dump(_n + " >out", out)
+
+                        mod.register_forward_hook(hook)
         aux_hidden_states = AuxHiddenStateList()
         prepared_norm = None
         for i in range(self.start_layer, self.end_layer):
@@ -2430,6 +2471,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
             prepared_norm = norms.output
+            if _QWEN4_DUMP:
+                _dump(f"l_last-{i}", hidden_states)
 
         if breakable_ple:
             _breakable_commit_ple_batch(batch=ple_batch)
