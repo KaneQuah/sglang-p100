@@ -87,10 +87,31 @@ completion tokens / wall clock, prefills included
 |---|---|---|---|---|
 | Qwen4-35B-A3B Q4_K_XL | 2 | 30.9 tok/s (23.7 before the custom all-reduce and HC mix) | 71.6 / 84.8 tok/s (66.7 / 77.9 before) | 94-95% |
 | Qwen4-35B-A3B Q4_K_XL + MTP (1 step) | 2 | 30-34 tok/s (40-50 on code) | 65.2 / 75.4 tok/s (8 running max) | 94-95% |
+
+These multi-agent rows predate the kernels below and have not been re-run.
+The 1-agent column there includes each turn's prefill.
 | Qwen3.8-27B Q8_0 | 4 | 25.4 tok/s | 20.9 / 59.4 tok/s (8-agent run included its cold 4k prefills) | 94-95% |
 
 Outputs checked against llama.cpp `llama-eval-callback` tensor sums layer by
 layer (Qwen4) and greedy text.
+
+Pure single-stream decode after the Pascal decode kernels (2026-12-08;
+streaming, 256 greedy tokens, `ignore_eos`, prefill excluded):
+
+| Qwen4-35B-A3B Q4_K_XL, 2 P100s | prose | code | 9.7k-token context |
+|---|---|---|---|
+| no drafting | 77.3 tok/s | 77.3 tok/s | |
+| MTP, 1 step | 98.0 tok/s | 114.8 tok/s | 97.0 tok/s |
+
+| Kernel (`srt/pascal/`, `kernels/jit/csrc/`) | Replaces | Effect |
+|---|---|---|
+| MoE gate_up+SiLU and down+weighted-sum, fp32 dequant (`moe_gguf.py`, `moe/gguf_moe_pascal.cuh`) | mmvq with q8_1 activations | 47 -> 52 tok/s |
+| Q8_0R / fp16 mat-vec for <= 2 rows, warp softmax top-k router (`_q8r_cuda.py`, `_pascal_small.py`) | cuBLAS gemv, Triton router | -> 62 tok/s |
+| Q8_0 hyper-connection mix weights (`hc_mix.py`) | fp16 mix weights | same speed, KV 93k -> 110k tokens |
+| Q6_K K=2048 mat-vec over repacked rows (LM head) | mmvq | 1089 -> 433 us; -> 64.7 tok/s |
+| Vocab-sharded greedy verify | logits all-gather over PCIe | MTP +1.5 tok/s |
+| QSA indexer decode scores, honours `min_scored_len` | torch reference (~10 kernels a layer) | MTP 80 -> 90 tok/s |
+| Split-K sparse-attention decode (`_pascal_small.sparse_decode`) | Triton chunk kernel, 1 CTA a row | MTP 90 -> 98 tok/s; 51 -> 97 at 9.7k context |
 
 Pascal-specific findings baked into the code:
 
@@ -102,9 +123,10 @@ Pascal-specific findings baked into the code:
 * The persistent fused hyper-connection mix kernel is 16x slower than the eager
   cuBLAS chain on Pascal (1.05 vs 0.07 ms, 81 calls per decode step); it is
   skipped below sm_70.
-* GGUF k-quant mat-vec goes through llama.cpp-style mmvq with q8_1
-  activations; sm_60 lacks `__dp4a`, and the emulation is ALU-bound (~1 ms per
-  token for a 124k x 2048 Q6_K LM head).
+* Without `__dp4a`, int8 -> float through `__byte_perm` into a float's
+  mantissa (no I2F, quarter rate on sm_60) is what makes the dequant kernels
+  bandwidth-bound; at batch 1 most remaining kernels are latency-bound
+  (~10-15 us each in-server whatever the bytes).
 * Qwen4's GDN output gate is sigmoid, not SiLU (`output_gate_type`).
 
 ## Known gaps
