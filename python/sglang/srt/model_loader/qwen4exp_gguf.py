@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from typing import Dict, Iterable, Iterator, Tuple
 
+import os
+
 import torch
 from transformers import PretrainedConfig
 
@@ -110,11 +112,23 @@ _PLUS_ONE = (
     ".ple.norm_key.weight",
     ".ple.norm_query.weight",
     ".ple.norm_conv.weight",
+    ".pre_fc_norm_embedding.weight",
+    ".pre_fc_norm_hidden.weight",
 )
 
 
 # tensors SGLang builds as plain (unquantized) modules: always load them dense fp16
-_DENSE = ("_hyper_connection.", "hyper_connection_mixer.", ".ple.conv1d.")
+_DENSE = ("_hyper_connection.", "hyper_connection_mixer.", ".ple.conv1d.", "eh_proj__gguf.")
+
+# MTP block blk.{num_hidden_layers}: one full-attention layer plus the nextn tensors
+_NEXTN = {
+    "nextn.eh_proj.weight": "mtp.eh_proj__gguf.weight",  # [fc_embedding | fc_hidden] columns
+    "nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+    "nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+    "nextn.hc_head_norm.weight": "mtp.hyper_connection_mixer.hc_norm.weight",
+    "nextn.hc_head_down.weight": "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+    "nextn.hc_head_up.weight": "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+}
 
 _F16, _BF16 = 1, 30
 
@@ -153,7 +167,14 @@ def build_qwen4exp_name_map(config: PretrainedConfig) -> Dict[str, str]:
         name_map["per_layer_token_embd.weight"] = (
             f"model.layers.{pl}.ple.ple_embedding.ngram_embedding.weight"
         )
-    # MTP (blk.{num_hidden_layers}.*) is not mapped: skipped.
+    mtp = getattr(tc, "mtp_source_layer", tc.num_hidden_layers)
+    per_layer = dict(_HC)
+    per_layer.update(_MOE)
+    per_layer.update(_ATTN)
+    for g, h in per_layer.items():
+        name_map[f"blk.{mtp}.{g}"] = f"mtp.layers.0.{h}"
+    for g, h in _NEXTN.items():
+        name_map[f"blk.{mtp}.{g}"] = h
     return name_map
 
 
@@ -172,6 +193,9 @@ def qwen4exp_gguf_weights(
     qkv_rows += num_v * dv
     lowrank = tc.hc_lowrank
     idx_q_rows = tc.indexer_n_heads * tc.indexer_head_dim
+    hidden = tc.hidden_size
+    # the GGUF iterator names split experts model.layers.{blk}.mlp.experts.*
+    mtp_experts = f"model.layers.{getattr(tc, 'mtp_source_layer', tc.num_hidden_layers)}.mlp.experts."
     qtypes: Dict[str, int] = {}
     pending_idx: Dict[str, Dict[str, torch.Tensor]] = {}
 
@@ -182,9 +206,16 @@ def qwen4exp_gguf_weights(
             ("input_mix_weight_down", t[:lowrank]),
             ("block_inject_weight", t[lowrank:]),
         ],
+        "eh_proj__gguf": lambda t: [("fc_embedding", t[:, :hidden]), ("fc_hidden", t[:, hidden:])],
     }
 
+    host_embed = os.environ.get("SGLANG_QWEN4_GGUF_HOST_EMBED", "0") == "1"
     for name, t in weights:
+        if host_embed and name.startswith("model.embed_tokens.qweight"):
+            yield name, t  # raw blocks for Qwen4ExpGGUFHostEmbedding
+            continue
+        if name.startswith(mtp_experts):
+            name = "mtp.layers.0.mlp.experts." + name[len(mtp_experts):]
         if name == "model.embed_tokens.qweight_type":
             qtypes["model.embed_tokens"] = int(t)
             continue  # built unquantized: dequantize below

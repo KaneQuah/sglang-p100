@@ -1220,6 +1220,16 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return self.reduce(self.gather(input_ids))
 
 
+def gguf_host_token_embedding_enabled(quant_config) -> bool:
+    """SGLANG_QWEN4_GGUF_HOST_EMBED=1: keep the GGUF token table on the host."""
+    return (
+        os.environ.get("SGLANG_QWEN4_GGUF_HOST_EMBED", "0") == "1"
+        and quant_config is not None
+        and quant_config.get_name() == "gguf"
+        and torch.cuda.is_available()
+    )
+
+
 # IQ4_NL code book (ggml kvalues_iq4nl).
 _IQ4NL_VALUES = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
 _GGUF_HOST_ROW_BYTES = {8: 34, 20: 18}  # bytes per 32-value block: Q8_0, IQ4_NL
@@ -1275,7 +1285,9 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
         for name in Qwen4ExpPinnedHostEmbedding._COPIED_ATTRIBUTES:
             setattr(self, name, getattr(embedding, name))
         self.quant_method = None
-        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+        weight_scale = getattr(embedding, "weight_scale", None)
+        if weight_scale is not None:
+            self.register_buffer("weight_scale", weight_scale, persistent=True)
         self.host_table: Optional[torch.Tensor] = None
         self.table_type: Optional[int] = None
         qweight = nn.Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
@@ -2464,6 +2476,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         is_nextn: bool = False,
     ) -> None:
         super().__init__(config, quant_config, prefix, is_nextn)
+        if (
+            gguf_host_token_embedding_enabled(quant_config)
+            and self.pp_group.is_first_rank
+        ):
+            # IQ4_NL token table on the host (UVA gather): frees ~0.5 GB per card.
+            # The MTP draft gets the target's module (Qwen4ExpForCausalLMMTP).
+            self.embed_tokens = Qwen4ExpGGUFHostEmbedding(self.embed_tokens)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.has_ple = any(
@@ -2749,8 +2768,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
     def get_embed_and_head(self):
-        embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
-        head = self.lm_head.weight if self.pp_group.is_last_rank else None
+        # a host-resident GGUF table has no weight: the draft shares the module
+        embed = getattr(self.model.embed_tokens, "weight", None) if self.pp_group.is_first_rank else None
+        # GGUF heads are quantized (qweight): the draft then shares the module itself
+        head = getattr(self.lm_head, "weight", None) if self.pp_group.is_last_rank else None
         return embed, head
 
     @torch.no_grad()

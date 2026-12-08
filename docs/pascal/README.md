@@ -57,7 +57,23 @@ NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
 `--ep-size` must equal `--tp` (Q5_K down rows cannot be TP-split).
 `--max-mamba-cache-size 40` allows 8 running requests (5 state slots each);
 more slots take KV memory. `NCCL_P2P_LEVEL=PHB` lets NCCL use P2P between
-cards on CPU root ports.
+cards on CPU root ports. `SGLANG_QWEN4_GGUF_HOST_EMBED=1` keeps the IQ4_NL
+token table in pinned host RAM too (UVA gather): KV grows from 48.5k to 96.6k
+tokens at the same speed.
+
+MTP drafting (the GGUF's `blk.40` NextN layer) adds:
+
+```bash
+SGLANG_QWEN4_GGUF_HOST_EMBED=1 ... --speculative-algorithm NEXTN \
+  --speculative-num-steps 1 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 2 --max-running-requests 8
+```
+
+The draft shares the target's host embedding module and quantized LM head.
+llama.cpp normalizes `nextn.hnorm` per hc stream; that is the default for GGUF
+(`SGLANG_QWEN4_MTP_HNORM=joint|stream`). One draft step is the sweet spot:
+8 requests x 2 verify tokens = 16 rows, the widest the GGUF mat-vec kernels
+take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 
 ## Measured (2026-12-08)
 
@@ -67,7 +83,8 @@ completion tokens / wall clock, prefills included
 
 | model | cards | decode/stream, 1 agent | aggregate, 8 / 16 agents | cache hit after turn 0 |
 |---|---|---|---|---|
-| Qwen4-35B-A3B Q4_K_XL | 2 | 23.7 tok/s | 66.5 / 81.1 tok/s | 94-95% |
+| Qwen4-35B-A3B Q4_K_XL | 2 | 23.7 tok/s | 66.7 / 77.9 tok/s | 94-95% |
+| Qwen4-35B-A3B Q4_K_XL + MTP (1 step) | 2 | 30-34 tok/s (40-50 on code) | 65.2 / 75.4 tok/s (8 running max) | 94-95% |
 | Qwen3.8-27B Q8_0 | 4 | 25.4 tok/s | 20.9 / 59.4 tok/s (8-agent run included its cold 4k prefills) | 94-95% |
 
 Outputs checked against llama.cpp `llama-eval-callback` tensor sums layer by
@@ -96,6 +113,9 @@ Pascal-specific findings baked into the code:
   150.6 tok/s at 8 streams.
 * NCCL all-reduce is ~8 ms per decode step (82 calls), mostly rank skew.
 * Cold prefill ~750 tok/s (Qwen4, 2 cards).
+* MTP accepts 80-100% of drafts (accept length 1.75-2.0 of 2), but at 8
+  streams verify costs nearly two decode steps (MoE weight reads per token), so
+  drafting only pays at low concurrency.
 
 ## Earlier tiny-model checks (2026-12-07)
 

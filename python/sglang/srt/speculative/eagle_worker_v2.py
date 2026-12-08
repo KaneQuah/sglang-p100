@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
@@ -262,7 +263,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """Under embedding replication the draft loads its own full embedding table on
         every rank. Share the target's now, so that copy is freed before the scheduler
         sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
+        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get() or os.environ.get(
+            "SGLANG_SHARE_DRAFT_EMBED_EARLY"
+        ):
             self._share_target_embed_and_head()
 
     def _share_target_embed_and_head(self):
@@ -447,6 +450,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            # Weightless (host-resident) target embeddings are shared as modules.
+            target_inner = getattr(self.target_worker.model_runner.model, "model", None)
+            if (
+                embed is None
+                and target_inner is not None
+                and hasattr(self.draft_runner.model, "set_embed_module_from_target")
+            ):
+                self.draft_runner.model.set_embed_module_from_target(
+                    target_inner.embed_tokens
+                )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -679,11 +692,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if _is_cuda:
             # FlashAttention is CUDA-only here; import lazily so MUSA and NPU
             # builds don't pull sgl_kernel in at import time.
-            from sglang.srt.layers.attention.flashattention_backend import (
-                FlashAttentionBackend,
-            )
-
-            graph_supported_backend_types.append(FlashAttentionBackend)
+            try:
+                from sglang.srt.layers.attention.flashattention_backend import (
+                    FlashAttentionBackend,
+                )
+            except ImportError:  # sgl_kernel without FA ops (e.g. Pascal shim)
+                FlashAttentionBackend = None
+            if FlashAttentionBackend is not None:
+                graph_supported_backend_types.append(FlashAttentionBackend)
             # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
             # FlashMLA at import time.
             from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend

@@ -1421,6 +1421,8 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
             text_config = self.hf_text_config
             text_config.num_nextn_predict_layers = 1
+            # GGUF stores the MTP block after the trunk as blk.{trunk depth}.
+            text_config.mtp_source_layer = text_config.num_hidden_layers
             # layers_block_type follows layer_types, not num_hidden_layers,
             # so both must shrink for the draft's full_attention_layer_ids to be [0].
             text_config.num_hidden_layers = 1

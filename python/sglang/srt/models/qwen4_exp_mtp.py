@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import os
 from contextlib import ExitStack
 from typing import Optional
 
@@ -75,6 +76,10 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         )
         self.logits_processor = LogitsProcessor(config)
 
+    def set_embed_module_from_target(self, embed_tokens: nn.Module) -> None:
+        if getattr(embed_tokens, "weight", None) is None:
+            self.model.embed_tokens = embed_tokens
+
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -87,6 +92,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self.pre_fc_norm_hidden = GemmaRMSNorm(
             hidden_norm_size, eps=config.rms_norm_eps
         )
+        # llama.cpp (GGUF) normalizes each hc stream on its own: hnorm is {n_embd, hc}.
+        # SGLANG_QWEN4_MTP_HNORM=joint|stream overrides.
+        mode = os.environ.get("SGLANG_QWEN4_MTP_HNORM")
+        if mode is None:
+            mode = "stream" if getattr(self.quant_config, "get_name", lambda: "")() == "gguf" else "joint"
+        self._hnorm_per_stream = self.hc_count > 1 and mode == "stream"
 
     def _init_linear_projections(self, config: PretrainedConfig) -> None:
         self.fc_embedding = nn.Linear(
@@ -112,10 +123,17 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     ) -> torch.Tensor:
         input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
         orig_shape = hidden_states.shape
-        hidden_states = self.pre_fc_norm_hidden(hidden_states)
-        decoder_view = hidden_states.view(
-            *hidden_states.shape[:-1], self.hc_count, self.hidden_size
-        )
+        if self._hnorm_per_stream:
+            norm = self.pre_fc_norm_hidden
+            h = hidden_states.view(*orig_shape[:-1], self.hc_count, self.hidden_size).float()
+            h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + norm.variance_epsilon)
+            w = 1.0 + norm.weight.float().view(self.hc_count, self.hidden_size)
+            decoder_view = (h * w).to(hidden_states.dtype)
+        else:
+            hidden_states = self.pre_fc_norm_hidden(hidden_states)
+            decoder_view = hidden_states.view(
+                *hidden_states.shape[:-1], self.hc_count, self.hidden_size
+            )
         encoder_inputs = self.fc_hidden(decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 

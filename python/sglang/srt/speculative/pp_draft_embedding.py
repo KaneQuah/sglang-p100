@@ -259,6 +259,9 @@ def resolve_draft_embed_and_head(
     """Embed/head to bind into a draft; a stage without the target embedding
     uses the draft's own, loading it from the checkpoint unless the draft did."""
     embed, head = resolve_target_embed_and_head(target_model, draft_model=draft_model)
+    if embed is None and hasattr(draft_model, "set_embed_module_from_target"):
+        # weightless (host-resident) target table: the worker shares the module
+        return embed, head
     if embed is None and getattr(draft_model, "loaded_input_embedding", False):
         found = find_draft_embedding_param(draft_model)
         if found is None:
