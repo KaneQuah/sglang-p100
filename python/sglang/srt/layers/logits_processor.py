@@ -133,7 +133,13 @@ _autotune_run_lm_head: Optional[bool] = None
 
 
 def _runtime_optimized_vocab_shards_enabled() -> bool:
-    return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+    if envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get():
+        return True
+    # Pascal over PCIe: the full-vocab logits all-gather costs ~0.2 ms a call;
+    # greedy verify needs only each rank's shard argmax.
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal() and os.environ.get("SGLANG_PASCAL_VOCAB_SHARDS", "1") != "0"
 
 
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.

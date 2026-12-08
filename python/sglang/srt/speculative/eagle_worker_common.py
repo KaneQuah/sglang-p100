@@ -54,6 +54,8 @@ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        # Pascal GGUF port: the logits gather over PCIe is ~0.2 ms a call
+        "Qwen4ExpForConditionalGeneration",
     }
 )
 
