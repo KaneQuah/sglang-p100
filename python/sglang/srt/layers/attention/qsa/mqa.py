@@ -905,6 +905,24 @@ def qsa_mqa_decode(
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
         )
+    if q.is_cuda and q.dtype == torch.float16:
+        from sglang.srt.pascal import is_pascal
+
+        if is_pascal():
+            from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
+
+            _validate_decode_inputs(q, k_cache, page_table, context_lens)
+            out = _pascal_small.qsa_mqa_decode(
+                q,
+                k_cache,
+                page_table,
+                context_lens,
+                max_model_len,
+                score_scale,
+                min_scored_len=min_scored_len,
+            )
+            if out is not None:
+                return out
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
