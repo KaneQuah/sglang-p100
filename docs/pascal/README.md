@@ -42,7 +42,62 @@ No Pascal-specific flags are needed. Useful ones for agent serving:
 `--enable-cache-report` (returns `cached_tokens`), `--schedule-policy lpm`
 (longest-prefix-match first), `--chunked-prefill-size 4096`.
 
-## Verified on 4x Tesla P100-PCIE-16GB (2026-12-07)
+## GGUF models (llama.cpp files)
+
+```bash
+# Qwen4-35B-A3B UD-Q4_K_XL on 2 cards (36 GB file; the 10.7 GiB PLE n-gram table
+# stays block-quantized in pinned host RAM, gathered over UVA)
+NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
+  --model-path model-00001-of-00002.gguf --tokenizer-path <dir with tokenizer + config.json> \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 2 \
+  --language-model-only --ple-offload-embedding --mem-fraction-static 0.90 \
+  --chunked-prefill-size 1024 --max-mamba-cache-size 40 --cuda-graph-max-bs-decode 16
+```
+
+`--ep-size` must equal `--tp` (Q5_K down rows cannot be TP-split).
+`--max-mamba-cache-size 40` allows 8 running requests (5 state slots each);
+more slots take KV memory. `NCCL_P2P_LEVEL=PHB` lets NCCL use P2P between
+cards on CPU root ports.
+
+## Measured (2026-12-08)
+
+4k-token shared prefix per agent, 3 turns, 128 new tokens, greedy; aggregate =
+completion tokens / wall clock, prefills included
+(`test/manual/pascal_multiagent_bench.py`):
+
+| model | cards | decode/stream, 1 agent | aggregate, 8 / 16 agents | cache hit after turn 0 |
+|---|---|---|---|---|
+| Qwen4-35B-A3B Q4_K_XL | 2 | 23.7 tok/s | 66.5 / 81.1 tok/s | 94-95% |
+| Qwen3.8-27B Q8_0 | 4 | 25.4 tok/s | 20.9 / 59.4 tok/s (8-agent run included its cold 4k prefills) | 94-95% |
+
+Outputs checked against llama.cpp `llama-eval-callback` tensor sums layer by
+layer (Qwen4) and greedy text.
+
+Pascal-specific findings baked into the code:
+
+* `tl.dot` has no tensor cores on sm_60 and big tiles spill: the FLA
+  `chunk_o` 128x64 tile spilled 15 KB/thread, reserving 1.7 GB of local
+  memory at launch (CUDA OOM on 16 GB) and running 11x slower than 32x32.
+  `chunk_delta_h` BV=16 is 3x faster than 32. Check new Triton kernels with
+  `ptxas -arch=sm_60 -v`.
+* The persistent fused hyper-connection mix kernel is 16x slower than the eager
+  cuBLAS chain on Pascal (1.05 vs 0.07 ms, 81 calls per decode step); it is
+  skipped below sm_70.
+* GGUF k-quant mat-vec goes through llama.cpp-style mmvq with q8_1
+  activations; sm_60 lacks `__dp4a`, and the emulation is ALU-bound (~1 ms per
+  token for a 124k x 2048 Q6_K LM head).
+* Qwen4's GDN output gate is sigmoid, not SiLU (`output_gate_type`).
+
+## Known gaps
+
+* Batched decode: GGUF MoE expert and LM-head mat-vecs scale linearly with
+  batch (integer dot emulation); a dequantize-to-shared + FMA kernel would
+  amortize it. llama.cpp on the same 2 cards: 52.7 tok/s single stream,
+  150.6 tok/s at 8 streams.
+* NCCL all-reduce is ~8 ms per decode step (82 calls), mostly rank skew.
+* Cold prefill ~750 tok/s (Qwen4, 2 cards).
+
+## Earlier tiny-model checks (2026-12-07)
 
 All with a GPU shared with another server (~0.4 GB free), so only tiny models:
 
@@ -58,11 +113,3 @@ All with a GPU shared with another server (~0.4 GB free), so only tiny models:
 * RadixAttention with 8 simultaneous agents x 3 turns on a shared ~2k prefix:
   62% of prompt tokens reused on the first (simultaneous) turn, 96% after
   (`test/manual/pascal_multiagent_bench.py`).
-
-## Not yet verified
-
-* Any real model (needs free GPUs): Qwen3-8B fp16 TP1/2/4 accuracy + throughput,
-  Qwen3.8-27B (hybrid GDN) — the engine starts for a tiny hybrid replica, but
-  its forward could not be run in the memory left beside the other server.
-* TP4, CUDA graphs with TP, long context, fp16 overflow on Qwen-scale activations.
-* Quantized weights (GPTQ/AWQ via Triton W4A16, GGUF dp4a kernels) — placeholders today.
