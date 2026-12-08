@@ -30,7 +30,7 @@ Their input tensors therefore do not require a VMM-backed caching allocator.
 
 import logging
 from contextlib import contextmanager
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -572,6 +572,8 @@ class CustomAllReduceV2:
         # custom allreduce requires input byte size to be multiples of 16
         if inp_size % 16 != 0:
             return False
+        if inp_size > _pascal_max_bytes():
+            return False
         if not is_weak_contiguous(inp):
             return False
         if self.forced_algo is not None:
@@ -854,6 +856,8 @@ def can_use_custom_all_reduce_v2(
             # clique can host a multi-node workspace
             return probe_fabric_clique(group, device)
         return is_one_nvlink_clique(group, device)
+    if _pascal_pcie_p2p(group):
+        return True
     full_nvlink = can_use_custom_all_reduce_with_nvlink(
         group=group,
         device=device,
@@ -861,3 +865,38 @@ def can_use_custom_all_reduce_v2(
         cls_name="CustomAllReduceV2",
     )
     return full_nvlink is True
+
+
+@lru_cache(None)
+def _pascal_max_bytes() -> int:
+    """On Pascal over PCIe the push kernels beat NCCL only for decode-sized
+    messages (4-64 KB: 5-25 us vs 28-53 us); 1 MB runs at ~2 GB/s and 4 MB
+    hangs, so larger all-reduces stay on NCCL. SGLANG_PASCAL_CUSTOM_AR_MAX_KB."""
+    import os
+
+    from sglang.srt.pascal import is_pascal
+
+    if not is_pascal():
+        return 1 << 62
+    return int(os.environ.get("SGLANG_PASCAL_CUSTOM_AR_MAX_KB", "64")) * 1024
+
+
+def _pascal_pcie_p2p(group: ProcessGroup) -> bool:
+    """Pascal over PCIe: two ranks whose GPUs have P2P access. NCCL's ring adds
+    ~50 us per decode all-reduce on P100s; the push kernel's peer stores do not.
+    SGLANG_PASCAL_CUSTOM_AR=0 keeps NCCL."""
+    import os
+
+    from sglang.srt.pascal import is_pascal
+
+    if not is_pascal() or os.environ.get("SGLANG_PASCAL_CUSTOM_AR", "1") == "0":
+        return False
+    if dist.get_world_size(group=group) != 2:
+        return False
+    n = torch.cuda.device_count()
+    return all(
+        torch.cuda.can_device_access_peer(a, b)
+        for a in range(n)
+        for b in range(n)
+        if a != b
+    )

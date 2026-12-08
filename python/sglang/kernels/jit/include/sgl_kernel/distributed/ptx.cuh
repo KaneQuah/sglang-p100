@@ -31,6 +31,15 @@
 
 namespace sglang {
 
+// sm_6x has no PTX memory-model qualifiers (.relaxed/.acquire/.release, fence):
+// volatile accesses are relaxed at system scope, scoped atom/red exist from
+// sm_60, and membar.sys / membar.gl give the ordering.
+#if !defined(USE_ROCM) && defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH < 700
+#define SGL_PTX_PRE_VOLTA 1
+#else
+#define SGL_PTX_PRE_VOLTA 0
+#endif
+
 namespace device::ptx {
 
 #ifndef USE_ROCM
@@ -76,9 +85,15 @@ SGL_DEVICE void ld_relaxed_16B(V& x, const void* addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
   addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(V);
   uint4 val;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+               : "l"(addr));
+#else
   asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
                : "l"(addr));
+#endif
   x = *reinterpret_cast<const V*>(&val);
 }
 
@@ -104,9 +119,15 @@ SGL_DEVICE void st_relaxed_16B(const V& x, void* addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
   const uint4 val = *reinterpret_cast<const uint4*>(&x);
   addr = static_cast<uint8_t*>(addr) + vec_offset * sizeof(V);
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("st.volatile.global.v4.b32 [%4], {%0, %1, %2, %3};"
+               :  //
+               : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr));
+#else
   asm volatile("st.relaxed.sys.global.v4.b32 [%4], {%0, %1, %2, %3};"
                :  //
                : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr));
+#endif
 }
 
 /// One load that sums the corresponding vector across every rank in the
@@ -152,7 +173,11 @@ SGL_DEVICE void ld_relaxed_8B(V& x, const void* addr, int64_t vec_offset) {
   static_assert(alignof(V) == 8 && sizeof(V) == 8);
   addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(V);
   uint2 val;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("ld.volatile.global.v2.b32 {%0, %1}, [%2];" : "=r"(val.x), "=r"(val.y) : "l"(addr) : "memory");
+#else
   asm volatile("ld.relaxed.sys.global.v2.b32 {%0, %1}, [%2];" : "=r"(val.x), "=r"(val.y) : "l"(addr) : "memory");
+#endif
   x = *reinterpret_cast<const V*>(&val);
 }
 
@@ -161,7 +186,11 @@ SGL_DEVICE void st_relaxed_8B(const V& x, void* addr, int64_t vec_offset) {
   static_assert(alignof(V) == 8 && sizeof(V) == 8);
   const uint2 val = *reinterpret_cast<const uint2*>(&x);
   addr = static_cast<uint8_t*>(addr) + vec_offset * sizeof(V);
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("st.volatile.global.v2.b32 [%2], {%0, %1};" ::"r"(val.x), "r"(val.y), "l"(addr) : "memory");
+#else
   asm volatile("st.relaxed.sys.global.v2.b32 [%2], {%0, %1};" ::"r"(val.x), "r"(val.y), "l"(addr) : "memory");
+#endif
 }
 
 /// One store fanned out to every rank in the multicast team.
@@ -189,7 +218,11 @@ SGL_DEVICE void st_multimem_16B(const V& x, void* mc_addr, int64_t vec_offset) {
 
 SGL_DEVICE uint32_t load_relaxed_sys(const uint32_t* ptr) {
   uint32_t val;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+#else
   asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+#endif
   return val;
 }
 
@@ -197,48 +230,80 @@ SGL_DEVICE uint32_t load_relaxed_sys(const uint32_t* ptr) {
 /// its matching store is visible to this thread afterwards.
 SGL_DEVICE uint32_t load_acquire_sys(const uint32_t* ptr) {
   uint32_t val;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(val) : "l"(ptr) : "memory");
+#else
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+#endif
   return val;
 }
 
 /// Peer-visible flag increment. Relaxed: ordering is established by the
 /// surrounding fence, not by this store.
 SGL_DEVICE void red_add_relaxed_sys(uint32_t* ptr, uint32_t val) {
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("red.sys.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#else
   asm volatile("red.relaxed.sys.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#endif
 }
 
 /// Rank-local counter increment; nothing on another GPU reads it.
 SGL_DEVICE void red_add_relaxed_gpu(uint32_t* ptr, uint32_t val) {
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("red.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#else
   asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#endif
 }
 
 /// 64-bit form of `red_add_relaxed_gpu`.
 SGL_DEVICE void red_add_relaxed_gpu(uint64_t* ptr, uint64_t val) {
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("red.global.add.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+#else
   asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 /// Flag increment that also publishes every prior write to system scope.
 SGL_DEVICE void red_add_release_sys(uint32_t* ptr, uint32_t val) {
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("membar.sys;\n\tred.sys.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#else
   asm volatile("red.release.sys.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#endif
 }
 
 /// Publishes every prior write to system scope. Pair with a relaxed flag store
 /// so a peer's acquire load of that flag also observes the payload.
 SGL_DEVICE void fence_release_sys() {
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("membar.sys;" ::: "memory");
+#else
   asm volatile("fence.release.sys;" ::: "memory");
+#endif
 }
 
 /// Owner-side take of a peer-written flag, returning the old value.
 SGL_DEVICE uint32_t atomic_add_relaxed_sys(uint32_t* ptr, uint32_t val) {
   uint32_t old;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("atom.sys.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#else
   asm volatile("atom.relaxed.sys.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#endif
   return old;
 }
 
 /// Same, and acquires the writes peers released before their increments.
 SGL_DEVICE uint32_t atomic_add_acquire_sys(uint32_t* ptr, uint32_t val) {
   uint32_t old;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("atom.sys.global.add.u32 %0, [%1], %2;\n\tmembar.sys;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#else
   asm volatile("atom.acquire.sys.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#endif
   return old;
 }
 
@@ -246,7 +311,11 @@ SGL_DEVICE uint32_t atomic_add_acquire_sys(uint32_t* ptr, uint32_t val) {
 /// observes the losers' payload writes.
 SGL_DEVICE uint32_t atomic_add_acq_rel_gpu(uint32_t* ptr, uint32_t val) {
   uint32_t old;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("membar.gl;\n\tatom.global.add.u32 %0, [%1], %2;\n\tmembar.gl;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#else
   asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#endif
   return old;
 }
 
@@ -287,12 +356,20 @@ SGL_DEVICE void multimem_red_add_release(uint32_t* mc_ptr, uint32_t val) {
 
 SGL_DEVICE uint64_t load_relaxed_sys(const uint64_t* ptr) {
   uint64_t val;
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+#else
   asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+#endif
   return val;
 }
 
 SGL_DEVICE void store_relaxed_sys(uint64_t* ptr, uint64_t val) {
+#if SGL_PTX_PRE_VOLTA
+  asm volatile("st.volatile.global.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+#else
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 SGL_DEVICE void multimem_store_relaxed(uint64_t* mc_ptr, uint64_t val) {

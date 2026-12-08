@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Optional
 
@@ -24,6 +25,20 @@ _is_npu = is_npu()
 @lru_cache(None)
 def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
+
+
+@lru_cache(None)
+def _pascal_hc_mix():
+    """``hc_mix_supported`` of the sm_6x Triton mix, or None off Pascal."""
+    if _is_npu or not torch.cuda.is_available():
+        return None
+    from sglang.srt.pascal import is_pascal
+
+    if not is_pascal() or os.environ.get("SGLANG_PASCAL_HC_MIX", "1") == "0":
+        return None
+    from sglang.srt.pascal.hc_mix import hc_mix_supported
+
+    return hc_mix_supported
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -253,6 +268,17 @@ class GatedResidual(nn.Module):
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
 
+    def _pascal_mix_ok(self, hyper_input_normed: torch.Tensor) -> bool:
+        if _pascal_hc_mix() is None:
+            return False
+        return _pascal_hc_mix()(
+            hyper_input_normed,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            self.hc_count,
+            self.hidden_size,
+        )
+
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
             self._mix_flydsl_ok = flydsl_hc_mix_weights_supported(
@@ -391,6 +417,16 @@ class GatedResidual(nn.Module):
             self.input_mix_weight_up.weight,
         ):
             mixed_input = fused_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+        elif self._pascal_mix_ok(hyper_input_normed):
+            from sglang.srt.pascal.hc_mix import hc_mix as pascal_hc_mix
+
+            mixed_input = pascal_hc_mix(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
                 self.input_mix_weight_up.weight,

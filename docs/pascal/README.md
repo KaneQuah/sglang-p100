@@ -13,7 +13,9 @@ forces it).
 | Triton emits sm_70-only PTX: eviction hints, `.acq_rel` etc. on atomics / ld / st, `fence` | Triton stage hook rewrites PTX for cc < 70 (strip hints; relaxed op bracketed by `membar`). Folded into Triton's cache key | `python/sglang/srt/pascal/triton_ptx.py` |
 | torch Inductor refuses cc < 7 | `torch.compile` is a pass-through (eager); `SGLANG_PASCAL_TORCH_COMPILE=1` opts back in | `python/sglang/srt/pascal/__init__.py` |
 | JIT CUDA kernels: `__grid_constant__`, `tanh.approx` need sm_70 / sm_75 | dropped / `tanhf` below those archs | `kernels/jit/include/sgl_kernel/{utils,activation}.cuh` |
-| FlashInfer, HiCache device kernels, custom all-reduce | platform capabilities off on Pascal: triton attention, pytorch sampling, NCCL all-reduce | `srt/platforms/cuda.py`, shim |
+| FlashInfer, HiCache device kernels | platform capabilities off on Pascal: triton attention, pytorch sampling | `srt/platforms/cuda.py`, shim |
+| JIT custom all-reduce (v2) needs NVLink and sm_70 memory-model PTX | sm_60 forms in `ptx.cuh` (volatile ld/st, scoped atom/red, `membar.sys`); enabled for 2 ranks with PCIe P2P, messages <= 64 KB (`SGLANG_PASCAL_CUSTOM_AR_MAX_KB`; 1 MB runs at ~2 GB/s, 4 MB hangs), larger ones stay on NCCL. 5-25 us vs NCCL 28-53 us; `SGLANG_PASCAL_CUSTOM_AR=0` turns it off | `distributed/device_communicators/custom_all_reduce_v2.py`, `include/sgl_kernel/distributed/ptx.cuh` |
+| Hyper-connection mix (rank 256, 8 MB fp16 weights, 80 calls/step) is 7 eager kernels, ~60-105 us | 2-kernel CUDA mix for <= 8 rows (split-K down + fused up/sigmoid/mean): 25 us at 1 row, 58 at 8; `SGLANG_PASCAL_HC_MIX=0` turns it off | `srt/pascal/hc_mix.py`, `kernels/jit/csrc/gemm/hc_mix_pascal.cuh` |
 | `sm75` gate in the model loader | admits Pascal (fp16 fallback below sm_80 already exists upstream) | `model_runner_components/load_model_utils.py` |
 | JIT nvcc must not be CUDA 13 (no sm_60) | Pascal mode moves `CUDA_HOME` to the newest CUDA 12.x when nvcc is 13+ | `pascal/__init__.py` |
 
@@ -83,7 +85,7 @@ completion tokens / wall clock, prefills included
 
 | model | cards | decode/stream, 1 agent | aggregate, 8 / 16 agents | cache hit after turn 0 |
 |---|---|---|---|---|
-| Qwen4-35B-A3B Q4_K_XL | 2 | 23.7 tok/s | 66.7 / 77.9 tok/s | 94-95% |
+| Qwen4-35B-A3B Q4_K_XL | 2 | 30.9 tok/s (23.7 before the custom all-reduce and HC mix) | 71.6 / 84.8 tok/s (66.7 / 77.9 before) | 94-95% |
 | Qwen4-35B-A3B Q4_K_XL + MTP (1 step) | 2 | 30-34 tok/s (40-50 on code) | 65.2 / 75.4 tok/s (8 running max) | 94-95% |
 | Qwen3.8-27B Q8_0 | 4 | 25.4 tok/s | 20.9 / 59.4 tok/s (8-agent run included its cold 4k prefills) | 94-95% |
 
@@ -111,7 +113,9 @@ Pascal-specific findings baked into the code:
   batch (integer dot emulation); a dequantize-to-shared + FMA kernel would
   amortize it. llama.cpp on the same 2 cards: 52.7 tok/s single stream,
   150.6 tok/s at 8 streams.
-* NCCL all-reduce is ~8 ms per decode step (82 calls), mostly rank skew.
+* Decode step at 1 agent is 29 ms (was 41): 83 all-reduces now ~15 us each. MoE expert
+  time is equal on both ranks (EP split is balanced); the rest is many small kernels
+  (~2000 per step: Q8_0R gemv 3.8 ms, MoE 3.8, HC mix 2.4, HC combine 1.0).
 * Cold prefill ~750 tok/s (Qwen4, 2 cards).
 * MTP accepts 80-100% of drafts (accept length 1.75-2.0 of 2), but at 8
   streams verify costs nearly two decode steps (MoE weight reads per token), so
