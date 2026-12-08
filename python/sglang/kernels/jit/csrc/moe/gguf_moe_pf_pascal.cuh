@@ -86,6 +86,9 @@ __global__ void __launch_bounds__(1024) prep_kernel(
 // 16 consecutive columns 16 * ks .. 16 * ks + 15 of a packed row: load_raw issues the
 // (16-byte, L1-cached) loads, decode16 turns them into fp32 values, so the next
 // step's loads can be in flight while this step computes.
+// small int -> float without I2F (quarter rate on sm_60): 2^23 + x as a float, minus 2^23 (exact)
+__device__ __forceinline__ float i2f(int x) { return __int_as_float(0x4B000000 | x) - 8388608.f; }
+
 struct Raw {
   uint4 hdr, q, h;
   uint32_t s;
@@ -130,7 +133,7 @@ __device__ __forceinline__ void decode16(const Raw& r, int ks, float (&v)[16]) {
     for (int i = 0; i < 16; ++i) {
       int x = (qw[i >> 2] >> (8 * (i & 3) + sh)) & 15;
       if constexpr (TY == 13) x |= ((hw[i >> 2] >> (8 * (i & 3) + j)) & 1) << 4;
-      v[i] = a * (float)x - c;
+      v[i] = fmaf(a, i2f(x), -c);
     }
   } else {
     const int j = k32 & 7, n = j >> 2, q = j & 3;
@@ -144,7 +147,7 @@ __device__ __forceinline__ void decode16(const Raw& r, int ks, float (&v)[16]) {
     for (int i = 0; i < 16; ++i) {
       const int lo = (qw[i >> 2] >> (8 * (i & 3) + shl)) & 15;
       const int hi = (hw[i >> 2] >> (8 * (i & 3) + shh)) & 3;
-      v[i] = a * (float)((lo | (hi << 4)) - 32);
+      v[i] = a * (i2f(lo | (hi << 4)) - 32.f);
     }
   }
 }
