@@ -126,10 +126,21 @@ static void launch(const torch::Tensor& w, const torch::Tensor& x, torch::Tensor
 // ---- M <= 2 mat-vec: thread t owns 16 columns (one uint4 of a row) for rows
 // t / TPR + RPP * p; its x slice stays in registers. int8 -> float through a
 // byte permute: bytes [0x3F][0x80][q ^ 0x80][0] = 1 + (q + 128) / 32768.
+// Up to 4 weights of the same x (segments) in one launch: block b works on the
+// segment whose block range holds b.
+struct MvSeg { const uint8_t* w; __half* y; long row_bytes; long stride_y; int rows; };
+struct MvSegs { MvSeg s[4]; int bstart[4]; int n; };
+
 template <int K, int RB, int MT>
-__global__ void __launch_bounds__(256) q8r_mv_small(const uint8_t* __restrict__ w, const __half* __restrict__ x,
-                                                    __half* __restrict__ y, int M, int rows, long row_bytes,
-                                                    long stride_x, long stride_y) {
+__global__ void __launch_bounds__(256) q8r_mv_small(const MvSegs segs, const __half* __restrict__ x, int M,
+                                                    long stride_x) {
+  int si = 0;
+#pragma unroll
+  for (int t = 1; t < 4; ++t) si += (t < segs.n && (int)blockIdx.x >= segs.bstart[t]);
+  const uint8_t* __restrict__ w = segs.s[si].w;
+  __half* __restrict__ y = segs.s[si].y;
+  const long row_bytes = segs.s[si].row_bytes, stride_y = segs.s[si].stride_y;
+  const int rows = segs.s[si].rows;
   constexpr int CPR = K / 16;                 // 16-col chunks a row
   constexpr int TPR = CPR < 256 ? CPR : 256;  // threads a row
   constexpr int RPP = 256 / TPR;              // rows a pass
@@ -138,7 +149,7 @@ __global__ void __launch_bounds__(256) q8r_mv_small(const uint8_t* __restrict__ 
   static_assert(RB % RPP == 0, "RB");
   const int t = threadIdx.x;
   const int rl = t / TPR, ci = t % TPR;
-  const int row0 = blockIdx.x * RB;
+  const int row0 = (blockIdx.x - segs.bstart[si]) * RB;
   // weight loads first
   uint4 qv[PASSES][CPT];
   uint32_t sv[PASSES][CPT];
@@ -237,33 +248,65 @@ __global__ void __launch_bounds__(256) q8r_mv_small(const uint8_t* __restrict__ 
   }
 }
 
+static bool q8r_tune() {
+  static const int v = [] { const char* e = getenv("SGLANG_PASCAL_Q8R_TUNE"); return (e && e[0] == '0') ? 0 : 1; }();
+  return v;
+}
+
 template <int K, int MT>
-static void launch_small(const torch::Tensor& w, const torch::Tensor& x, torch::Tensor& y, int M, int rows) {
-  // rows a block: enough blocks to fill 56 SMs a few times over, at most 8 passes
+static void launch_small(MvSegs segs, const torch::Tensor& x, int M) {
   constexpr int TPR = (K / 16) < 256 ? (K / 16) : 256;
   constexpr int RPP = 256 / TPR;
+  constexpr int CPT = (K / 16) / TPR;
+  int maxrows = 0;
+  for (int i = 0; i < segs.n; ++i) maxrows = std::max(maxrows, segs.s[i].rows);
+  const int blocks1 = (maxrows + RPP - 1) / RPP;
+  // passes (rows a thread): P100 standalone, K=2048: M=1 best at 2 passes from 1024 rows (6144 rows
+  // 26.3 us vs 32.3 at 8), M=2 at 4 passes from 4096 rows (28.6 vs 34.9 at 8) and 2 from 512;
+  // 8 passes take 110 registers at M=2 (2 blocks an SM). Loads a thread: passes x CPT.
+  int passes;
+  if (q8r_tune()) {
+    const int loads = (MT == 1 ? (blocks1 >= 512 ? 2 : 1) : (blocks1 >= 2048 ? 4 : blocks1 >= 256 ? 2 : 1));
+    passes = std::max(1, loads / CPT);
+  } else {
+    passes = blocks1 >= 8 * 224 ? 8 : blocks1 >= 4 * 224 ? 4 : blocks1 >= 2 * 224 ? 2 : 1;
+  }
   auto go = [&](auto rb) {
     constexpr int RB = decltype(rb)::value;
-    dim3 grid((rows + RB - 1) / RB);
-    q8r_mv_small<K, RB, MT><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-        w.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
-        reinterpret_cast<__half*>(y.data_ptr<at::Half>()), M, rows, w.stride(0), x.stride(0), y.stride(0));
+    int nb = 0;
+    for (int i = 0; i < segs.n; ++i) {
+      segs.bstart[i] = nb;
+      nb += (segs.s[i].rows + RB - 1) / RB;
+    }
+    for (int i = segs.n; i < 4; ++i) segs.bstart[i] = nb;
+    q8r_mv_small<K, RB, MT><<<nb, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        segs, reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), M, x.stride(0));
   };
-  const int blocks1 = (rows + RPP - 1) / RPP;
-  if (blocks1 >= 8 * 224) go(std::integral_constant<int, RPP * 8>{});
-  else if (blocks1 >= 4 * 224) go(std::integral_constant<int, RPP * 4>{});
-  else if (blocks1 >= 2 * 224) go(std::integral_constant<int, RPP * 2>{});
+  if (passes >= 8) go(std::integral_constant<int, RPP * 8>{});
+  else if (passes >= 4) go(std::integral_constant<int, RPP * 4>{});
+  else if (passes >= 2) go(std::integral_constant<int, RPP * 2>{});
   else go(std::integral_constant<int, RPP>{});
 }
 
-bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
-  const int M = x.size(0), N = x.size(1), rows = y.size(1);
-  if (M < 1 || M > 2 || x.stride(1) != 1 || y.stride(1) != 1 || w.stride(1) != 1 || x.stride(0) % 8) return false;
-  if (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 || w.stride(0) % 16) return false;
+// y_i[M, rows_i] = x[M, N] @ W_i[:rows_i].T for up to 4 Q8_0R weights in one launch; false: not applicable
+bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::Tensor> ys) {
+  const int M = x.size(0), N = x.size(1), n = ws.size();
+  if (M < 1 || M > 2 || n < 1 || n > 4 || (int)ys.size() != n) return false;
+  if (x.stride(1) != 1 || x.stride(0) % 8 || reinterpret_cast<uintptr_t>(x.data_ptr()) % 16) return false;
+  MvSegs segs{};
+  segs.n = n;
+  for (int i = 0; i < n; ++i) {
+    const auto& w = ws[i];
+    const auto& y = ys[i];
+    const int rows = y.size(1);
+    if (w.stride(1) != 1 || w.stride(0) % 16 || reinterpret_cast<uintptr_t>(w.data_ptr()) % 16) return false;
+    if (w.size(1) < N + N / 16 || w.size(0) < rows || rows < 1 || y.size(0) != M || y.stride(1) != 1) return false;
+    segs.s[i] = MvSeg{w.data_ptr<uint8_t>(), reinterpret_cast<__half*>(y.data_ptr<at::Half>()), w.stride(0), y.stride(0), rows};
+  }
   auto run = [&](auto k) {
     constexpr int K = decltype(k)::value;
-    if (M == 1) launch_small<K, 1>(w, x, y, M, rows);
-    else launch_small<K, 2>(w, x, y, M, rows);
+    if (M == 1) launch_small<K, 1>(segs, x, M);
+    else launch_small<K, 2>(segs, x, M);
   };
   switch (N) {
     case 256: run(std::integral_constant<int, 256>{}); return true;
@@ -274,6 +317,8 @@ bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
     default: return false;
   }
 }
+
+bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y) { return q8r_mvg(x, {w}, {y}); }
 
 void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   const int M = x.size(0), N = x.size(1), rows = y.size(1);
@@ -289,7 +334,11 @@ void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
 }
 """
 
-_CPP = "void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y);\nbool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y);"
+_CPP = (
+    "void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y);\n"
+    "bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y);\n"
+    "bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::Tensor> ys);"
+)
 
 _mod = None
 _failed = False
@@ -305,10 +354,10 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_q8r_gemv_v4_sm{major}{minor}",
+            name=f"sglang_pascal_q8r_gemv_v5_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
-            functions=["q8r_gemv", "q8r_mv"],
+            functions=["q8r_gemv", "q8r_mv", "q8r_mvg"],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
             verbose=False,
         )
@@ -319,6 +368,20 @@ def _load():
 
 
 _MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
+
+
+def gemv_multi(x: torch.Tensor, weights, rows):
+    """[x @ W_i[:rows_i].T] for up to 4 Q8_0R weights sharing x (M <= 2), one launch; None if not applicable."""
+    M = x.shape[0]
+    if not (_MV_SMALL and 1 <= M <= 2 and x.dtype == torch.float16 and 1 <= len(weights) <= 4):
+        return None
+    mod = _load()
+    if mod is None:
+        return None
+    ys = [torch.empty((M, r), dtype=x.dtype, device=x.device) for r in rows]
+    if mod.q8r_mvg(x, list(weights), ys):
+        return ys
+    return None
 
 
 def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):

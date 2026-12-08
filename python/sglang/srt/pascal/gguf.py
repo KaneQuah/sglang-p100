@@ -40,3 +40,41 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
             chunk = qweight.data[s : s + 16384]
             chunk.copy_(repack_q6k_dense(chunk))
         qtype.weight_type = _k.Q6R_DENSE
+
+
+_GROUPED = os.environ.get("SGLANG_PASCAL_GROUPED_PROJ", "1") != "0"
+
+
+def _q8r_segment(layer: torch.nn.Module):
+    """(weight rows view, rows) when a GGUF linear is one Q8_0R matrix without bias, else None (cached)."""
+    seg = getattr(layer, "_pascal_q8r_seg", False)
+    if seg is not False:
+        return seg
+    seg = None
+    qweight = getattr(layer, "qweight", None)
+    qtype = getattr(layer, "qweight_type", None)
+    if qweight is not None and qtype is not None and getattr(layer, "bias", None) is None:
+        offsets = getattr(qweight, "shard_offset_map", None)
+        if getattr(qweight, "shard_id", None) and offsets:
+            spans = sorted(offsets.items(), key=lambda kv: kv[1][0])
+            types = {qtype.shard_weight_type.get(idx) for idx, _ in spans}
+            widths = {size for _, (_, _, size) in spans}
+            contiguous = all(a[1][1] == b[1][0] for a, b in zip(spans, spans[1:]))
+            if types == {_k.Q8_0R} and len(widths) == 1 and contiguous and spans[0][1][0] == 0:
+                seg = (qweight.data, spans[-1][1][1])
+        elif qtype.weight_type == _k.Q8_0R and qweight.dim() == 2:
+            seg = (qweight.data, qweight.shape[0])
+    layer._pascal_q8r_seg = seg
+    return seg
+
+
+def grouped_q8r_linears(x: torch.Tensor, layers):
+    """Outputs of several Q8_0R GGUF linears of the same input in one mat-vec launch (M <= 2), or None."""
+    if not _GROUPED or x.dim() != 2 or x.shape[0] > 2 or x.shape[0] == 0:
+        return None
+    segs = [_q8r_segment(layer) for layer in layers]
+    if any(s is None for s in segs):
+        return None
+    from sglang.srt.pascal.sgl_kernel_shim import _q8r_cuda
+
+    return _q8r_cuda.gemv_multi(x, [w for w, _ in segs], [r for _, r in segs])
