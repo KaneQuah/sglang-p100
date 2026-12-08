@@ -320,11 +320,193 @@ bool qsa_decode(torch::Tensor q, torch::Tensor kc, torch::Tensor pt, torch::Tens
 #undef QD
   return true;
 }
+// Sparse-attention decode over packed K/V (flash decoding). Row r attends to
+// keys cu_k[r] .. cu_k[r] + n[r] - 1 of k/v [*, 1, D]; q [R, H, D] (H query heads
+// share the one KV head). Grid (splits, R): a CTA takes kChunk keys, writes its
+// (max, sum, unnormalized acc) per head; the last CTA of a row (ticket) merges.
+template <int H, int D, int kChunk, int kMaxSplits = 128>
+__global__ void __launch_bounds__(256) sdec_kernel(const __half* __restrict__ q, long qs0, const __half* __restrict__ k,
+    const __half* __restrict__ v, long ks0, long vs0, const int* __restrict__ cu_k, const int* __restrict__ nk,
+    float* __restrict__ part, float* __restrict__ ml, unsigned* __restrict__ tickets, __half* __restrict__ out, long os0,
+    float scale_log2) {
+  const int r = blockIdx.y, s = blockIdx.x, S = gridDim.x;
+  const int n = nk[r];
+  const int splits = (n + kChunk - 1) / kChunk;
+  if (s >= splits) return;
+  const int t0 = s * kChunk, cnt = min(kChunk, n - t0);
+  const long base = (long)cu_k[r] + t0;
+  __shared__ __align__(16) float qsm[H * D];
+  __shared__ float sc[H][kChunk];
+  __shared__ bool last;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  static_assert(D == 256 && H == 8 && kChunk % 8 == 0, "one thread per V dim, one warp per head");
+  // issue every K and V load first: warp w scores keys w, w + 8, ...; thread tid
+  // owns V dim tid of all keys
+  constexpr int KPW = kChunk / 8;
+  uint4 kraw[KPW];
+#pragma unroll
+  for (int c = 0; c < KPW; ++c) {
+    const int t = warp + 8 * c;
+    kraw[c] = t < cnt ? __ldg(reinterpret_cast<const uint4*>(k + (base + t) * ks0) + lane) : make_uint4(0, 0, 0, 0);
+  }
+  __half vraw[kChunk];
+#pragma unroll
+  for (int t = 0; t < kChunk; ++t) vraw[t] = t < cnt ? v[(base + t) * vs0 + tid] : __float2half(0.f);
+  for (int i = tid; i < H * D; i += 256) qsm[i] = __half2float(q[r * qs0 + i]) * scale_log2;
+  __syncthreads();
+  // all (key, head) partial dots first, then one interleaved butterfly
+  float a[KPW][H];
+#pragma unroll
+  for (int c = 0; c < KPW; ++c) {
+    const __half2* hp = reinterpret_cast<const __half2*>(&kraw[c]);
+    float kf[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __half22float2(hp[i]);
+      kf[2 * i] = f.x; kf[2 * i + 1] = f.y;
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+      const float4 qa = *reinterpret_cast<const float4*>(qsm + h * D + lane * 8);
+      const float4 qb = *reinterpret_cast<const float4*>(qsm + h * D + lane * 8 + 4);
+      float x = qa.x * kf[0];
+      x = fmaf(qa.y, kf[1], x); x = fmaf(qa.z, kf[2], x); x = fmaf(qa.w, kf[3], x);
+      x = fmaf(qb.x, kf[4], x); x = fmaf(qb.y, kf[5], x); x = fmaf(qb.z, kf[6], x); x = fmaf(qb.w, kf[7], x);
+      a[c][h] = x;
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+    for (int c = 0; c < KPW; ++c)
+#pragma unroll
+      for (int h = 0; h < H; ++h) a[c][h] += __shfl_xor_sync(0xffffffffu, a[c][h], o);
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < KPW; ++c) {
+      const int t = warp + 8 * c;
+#pragma unroll
+      for (int h = 0; h < H; ++h) sc[h][t] = t < cnt ? a[c][h] : -INFINITY;
+    }
+  }
+  __syncthreads();
+  // per-head max and exp (base 2): warp h handles head h (H == 8)
+  for (int h = warp; h < H; h += 8) {
+    float m = -INFINITY;
+    for (int t = lane; t < kChunk; t += 32) m = fmaxf(m, sc[h][t]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float l = 0.f;
+    for (int t = lane; t < kChunk; t += 32) {
+      const float p = t < cnt ? exp2f(sc[h][t] - m) : 0.f;
+      sc[h][t] = p;
+      l += p;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+    if (lane == 0) {
+      ml[(((long)r * S + s) * H + h) * 2] = m;
+      ml[(((long)r * S + s) * H + h) * 2 + 1] = l;
+    }
+  }
+  __syncthreads();
+  // P V: thread tid owns V dim tid
+  {
+    float acc[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) acc[h] = 0.f;
+#pragma unroll
+    for (int t = 0; t < kChunk; ++t) {
+      const float vv = __half2float(vraw[t]);
+#pragma unroll
+      for (int h = 0; h < H; ++h) acc[h] = fmaf(sc[h][t], vv, acc[h]);
+    }
+    if (splits == 1) {  // whole row in this CTA: normalize and write
+#pragma unroll
+      for (int h = 0; h < H; ++h) {
+        float l = 0.f;
+        for (int t = 0; t < kChunk; ++t) l += sc[h][t];
+        out[r * os0 + h * D + tid] = __float2half(acc[h] / l);
+      }
+      return;
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) part[(((long)r * S + s) * H + h) * D + tid] = acc[h];
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(&tickets[r], 1u) == (unsigned)splits - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  // merge: normalized split weights per head (warp h, lanes over splits), then
+  // each thread sums its outputs' partials with independent loads
+  __shared__ float wsm[H][kMaxSplits];
+  for (int h = warp; h < H; h += 8) {
+    float m[kMaxSplits / 32], M = -INFINITY;
+#pragma unroll
+    for (int c = 0; c < kMaxSplits / 32; ++c) {
+      const int j = lane + 32 * c;
+      m[c] = j < splits ? __ldcg(ml + (((long)r * S + j) * H + h) * 2) : -INFINITY;
+      M = fmaxf(M, m[c]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+    float den = 0.f, w[kMaxSplits / 32];
+#pragma unroll
+    for (int c = 0; c < kMaxSplits / 32; ++c) {
+      const int j = lane + 32 * c;
+      w[c] = j < splits ? exp2f(m[c] - M) : 0.f;
+      den = fmaf(w[c], j < splits ? __ldcg(ml + (((long)r * S + j) * H + h) * 2 + 1) : 0.f, den);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) den += __shfl_xor_sync(0xffffffffu, den, o);
+    const float inv = den > 0.f ? 1.f / den : 0.f;
+#pragma unroll
+    for (int c = 0; c < kMaxSplits / 32; ++c) wsm[h][lane + 32 * c] = w[c] * inv;
+  }
+  __syncthreads();
+  {
+    float num[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) num[h] = 0.f;
+    const float* pp = part + (long)r * S * H * D + tid;
+#pragma unroll 4
+    for (int j = 0; j < splits; ++j) {
+#pragma unroll
+      for (int h = 0; h < H; ++h) num[h] = fmaf(wsm[h][j], __ldcg(pp + ((long)j * H + h) * D), num[h]);
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) out[r * os0 + h * D + tid] = __float2half(num[h]);
+  }
+  if (tid == 0) tickets[r] = 0;
+}
+
+bool sparse_decode(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor cu_k, torch::Tensor nk,
+                   torch::Tensor part, torch::Tensor ml, torch::Tensor tickets, torch::Tensor out, double scale) {
+  // q [R, 8, 256] fp16 (contiguous rows); k, v [*, 1, 256] fp16; cu_k, nk int32 [>= R]
+  if (q.scalar_type() != at::kHalf || k.scalar_type() != at::kHalf || v.scalar_type() != at::kHalf) return false;
+  if (q.dim() != 3 || q.size(1) != 8 || q.size(2) != 256 || q.stride(2) != 1 || q.stride(1) != 256) return false;
+  if (k.dim() != 3 || k.size(1) != 1 || k.size(2) != 256 || k.stride(2) != 1 || v.stride(2) != 1) return false;
+  if (cu_k.scalar_type() != at::kInt || nk.scalar_type() != at::kInt) return false;
+  if (out.stride(2) != 1 || out.stride(1) != 256) return false;
+  const int R = q.size(0), S = part.size(1);
+  if (R == 0) return true;
+  if (S > 128) return false;
+  auto st = at::cuda::getCurrentCUDAStream();
+  sdec_kernel<8, 256, 32><<<dim3(S, R), 256, 0, st>>>(reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
+      reinterpret_cast<const __half*>(k.data_ptr()), reinterpret_cast<const __half*>(v.data_ptr()), k.stride(0), v.stride(0),
+      cu_k.data_ptr<int>(), nk.data_ptr<int>(), part.data_ptr<float>(), ml.data_ptr<float>(),
+      reinterpret_cast<unsigned*>(tickets.data_ptr<int>()), reinterpret_cast<__half*>(out.data_ptr()), out.stride(0),
+      (float)scale);
+  return true;
+}
 """
 
 _CPP = """bool hmv(torch::Tensor w, torch::Tensor x, torch::Tensor y);
 bool route_softmax_topk(torch::Tensor s, torch::Tensor wo, torch::Tensor io, int64_t K, bool renorm, double scale);
-bool qsa_decode(torch::Tensor q, torch::Tensor kc, torch::Tensor pt, torch::Tensor lens, torch::Tensor out, int64_t min_scored, double scale);"""
+bool qsa_decode(torch::Tensor q, torch::Tensor kc, torch::Tensor pt, torch::Tensor lens, torch::Tensor out, int64_t min_scored, double scale);
+bool sparse_decode(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor cu_k, torch::Tensor nk, torch::Tensor part, torch::Tensor ml, torch::Tensor tickets, torch::Tensor out, double scale);"""
 
 _mod = None
 _failed = False
@@ -340,10 +522,10 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_small_v2_sm{major}{minor}",
+            name=f"sglang_pascal_small_v8_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
-            functions=["hmv", "route_softmax_topk", "qsa_decode"],
+            functions=["hmv", "route_softmax_topk", "qsa_decode", "sparse_decode"],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
             verbose=False,
         )
@@ -398,5 +580,36 @@ def qsa_mqa_decode(q, k_cache, page_table, context_lens, max_model_len, score_sc
         out = torch.full((R, max_model_len), -float("inf"), dtype=torch.float32, device=q.device)
     scale = score_scale if score_scale is not None else 1.0 / math.sqrt(q.shape[-1])
     if not m.qsa_decode(q, k_cache, page_table, context_lens, out, int(min_scored_len), float(scale)):
+        return None
+    return out
+
+
+_SDEC_CHUNK = 32
+_sdec_tickets: dict = {}
+
+
+def sparse_decode(q, k, v, cu_k, n_valid, scale, max_keys):
+    """Sparse-attention decode over packed K/V: row r attends keys
+    cu_k[r] .. cu_k[r] + n_valid[r] - 1. q [R, 8, 256] fp16, k/v [*, 1, 256].
+    Split-K, 32 keys per CTA. Returns [R, 8, 256] or None if unsupported."""
+    if not ENABLED:
+        return None
+    m = _load()
+    if m is None:
+        return None
+    R = q.shape[0]
+    dev = q.device
+    S = max(1, (max_keys + _SDEC_CHUNK - 1) // _SDEC_CHUNK)
+    t = _sdec_tickets.get(dev)
+    if t is None or t.numel() < R:
+        t = _sdec_tickets[dev] = torch.zeros(max(R, 256), dtype=torch.int32, device=dev)
+    part = torch.empty((R, S, 8, 256), dtype=torch.float32, device=dev)
+    ml = torch.empty((R, S, 8, 2), dtype=torch.float32, device=dev)
+    out = torch.empty_like(q)
+    if cu_k.dtype != torch.int32:
+        cu_k = cu_k.to(torch.int32)
+    if n_valid.dtype != torch.int32:
+        n_valid = n_valid.to(torch.int32)
+    if not m.sparse_decode(q, k, v, cu_k, n_valid, part, ml, t, out, float(scale) * 1.4426950408889634):
         return None
     return out

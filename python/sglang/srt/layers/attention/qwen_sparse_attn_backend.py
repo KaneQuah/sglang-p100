@@ -2358,6 +2358,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
+        if _is_pascal() and q.dtype == torch.float16:
+            # split-K CUDA decode: the Triton kernel below runs one program per
+            # (row, KV head), i.e. 1-2 CTAs at decode batch 1
+            from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
+
+            q3 = q.contiguous().view(q.shape[0], -1, packed_k.shape[-1])
+            output = _pascal_small.sparse_decode(
+                q3, packed_k, packed_v, cu_seqlens_k, valid_counts, layer.scaling, topk
+            )
+            if output is not None:
+                return output.reshape(q.shape[0], -1)
+            if not getattr(self, "_pascal_sdec_warned", False):
+                self._pascal_sdec_warned = True
+                logger.warning(
+                    "Pascal sparse decode fallback: topk %d q %s %s k %s %s %s cu %s n %s", topk,
+                    tuple(q3.shape), q3.stride(), tuple(packed_k.shape), packed_k.stride(),
+                    packed_k.dtype, cu_seqlens_k.dtype, valid_counts.dtype,
+                )
         if is_hip() or _is_pascal():
             # Pascal: no FA2/FA4 build for sm_6x; use the packed Triton kernel too
             relative_indices = torch.arange(
