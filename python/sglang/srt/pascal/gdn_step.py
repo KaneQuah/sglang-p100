@@ -76,6 +76,7 @@ def gdn_step(
     inter: Optional[torch.Tensor] = None,  # [spec_slots, steps, HV, V, K] fp32
     inter_idx: Optional[torch.Tensor] = None,  # [N] int32
     iconv: Optional[torch.Tensor] = None,  # [spec_slots, steps, qkv_dim, 3] view
+    tuples: Optional[tuple] = None,  # lossless verify (u [s,T,HV,V], k [s,T,HV,K], g [s,T,HV]) fp32
     round_beta: bool = False,
     gate_silu: bool = False,
     cfg: Optional[tuple[int, int]] = None,
@@ -88,11 +89,14 @@ def gdn_step(
     scratch = (
         torch.empty((rows, HV * 128), dtype=torch.float32, device=dev) if vs > 1 else out
     )
-    if inter is None:
+    if inter is None and tuples is None:
         inter, inter_idx, iconv = ssm, slots, conv_state
+    if inter is None:
+        inter = ssm
+    tu, tk, tg = tuples if tuples is not None else (ssm, ssm, ssm)
     _module().step(
         qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, slots, inter, inter_idx,
-        iconv, norm_w, out, scratch, _tickets(dev),
+        iconv, norm_w, out, scratch, _tickets(dev), tu, tk, tg, int(tuples is not None),
         n, T, H, HV, nw, vs, _CONV_DTYPE[conv_state.dtype], int(round_beta),
         int(gate_silu), float(eps), float(scale),
     )
@@ -100,6 +104,17 @@ def gdn_step(
 
 
 _logged = False
+_why_seen: set = set()
+
+
+def _why(reason: str) -> None:
+    # one log line per fallback reason, so a silently skipped path is visible
+    if reason not in _why_seen:
+        _why_seen.add(reason)
+        from sglang.srt.utils.log_utils import rank0_log
+
+        rank0_log(f"Pascal fused GDN step not used: {reason}")
+    return None
 
 
 def _params(mod) -> tuple:
@@ -129,7 +144,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     if not (mode.is_decode() or is_verify):
         return None
     if not (isinstance(qkvz, torch.Tensor) and isinstance(ba, torch.Tensor)):
-        return None
+        return _why("tuple projections")
     attn = mod.attn
     if (
         mod.head_k_dim != 128
@@ -144,16 +159,16 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
         or attn.conv_weights.numel() != attn.conv_weights.shape[0] * 4
         or getattr(mod.norm, "activation", "swish") not in ("sigmoid", "swish", "silu")
     ):
-        return None
+        return _why(f"layer shape/dtype qkvz {qkvz.dtype} {tuple(qkvz.shape)} {qkvz.stride()}")
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     lab = get_attn_backend()
     lab = getattr(lab, "linear_attn_backend", lab)
     md = getattr(lab, "forward_metadata", None)
     if md is None or getattr(lab, "mis_metadata", None) is not None:
-        return None
+        return _why("no metadata / MIS")
     if getattr(md, "replayssm_write_pos", None) is not None:
-        return None
+        return _why("replayssm")
     HV = ba.shape[1] // 2
     H = (qkvz.shape[1] - 2 * HV * 128) // 256
     rows = qkvz.shape[0]
@@ -173,25 +188,44 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
         or conv.dim() != 3
         or conv.shape[2] != 3
     ):
-        return None
+        return _why(f"state pool ssm {ssm.dtype} {tuple(ssm.shape)} conv {conv.dtype} {tuple(conv.shape)}")
     cache_indices = md.mamba_cache_indices
     T = 1
     inter = inter_idx = iconv = None
+    tuples = None
     round_beta = True
     if is_verify:
         T = forward_batch.spec_info.draft_token_num
         if T > 4 or rows % T:
-            return None
+            return _why(f"verify rows {rows} T {T}")
         if md.retrieve_parent_token is not None:
-            return None
+            return _why("tree verify (retrieve_parent_token)")
+        tu = getattr(cache, "intermediate_ssm_u", None)
+        if tu is not None:
+            tk, tg = cache.intermediate_ssm_k, cache.intermediate_ssm_g
+            if not (
+                tu.dtype == tk.dtype == tg.dtype == torch.float32
+                and tu.dim() == 4 and tk.dim() == 4 and tg.dim() == 3
+                and tu.shape[2:] == (HV, 128) and tk.shape[2:] == (HV, 128)
+                and tu.stride()[2:] == (128, 1) and tk.stride()[2:] == (128, 1)
+                and tg.stride(2) == 1
+            ):
+                return _why(f"lossless tuple layout u {tuple(tu.shape)} k {tuple(tk.shape)} g {tuple(tg.shape)}")
+            tuples = (tu, tk, tg)
+        elif getattr(cache, "intermediate_ssm", None) is None:
+            return _why("verify state layout (no intermediate_ssm)")
+        pool = lab.state_pool
         if (
-            getattr(cache, "intermediate_ssm", None) is None
-            or getattr(cache, "intermediate_ssm_u", None) is not None
-            or getattr(cache, "replayssm_rawv", None) is not None
-            or getattr(cache, "replayssm_d", None) is not None
+            getattr(cache, "replayssm_rawv", None) is not None
+            and getattr(pool, "replayssm_spec_fold", False)
+            and not getattr(pool, "replayssm_is_kda", False)
+        ) or (
+            getattr(cache, "replayssm_d", None) is not None
+            and getattr(pool, "replayssm_cache_base", None) is not None
+            and not getattr(pool, "replayssm_is_kda", False)
         ):
-            return None
-        inter = cache.intermediate_ssm
+            return _why("replayssm verify")
+        inter = cache.intermediate_ssm if tuples is None else ssm.unsqueeze(1)
         iconv = cache.intermediate_conv_window[0]
         if (
             inter.dtype != torch.float32
@@ -200,7 +234,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
             or iconv.dim() != 4
             or iconv.dtype != conv.dtype
         ):
-            return None
+            return _why(f"verify buffers inter {inter.dtype} {tuple(inter.shape)} {inter.stride()} iconv {iconv.dtype} {tuple(iconv.shape)}")
         from sglang.srt.layers.attention.linear.utils import (
             select_verify_intermediate_state_indices,
         )
@@ -233,7 +267,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     out = gdn_step(
         qkvz, ba, conv, conv_w, A_log, dt_bias, ssm, slots, norm_w,
         H=H, HV=HV, T=T, eps=mod.norm.eps, scale=128**-0.5,
-        inter=inter, inter_idx=inter_idx, iconv=iconv, round_beta=round_beta,
+        inter=inter, inter_idx=inter_idx, iconv=iconv, tuples=tuples, round_beta=round_beta,
         gate_silu=getattr(mod.norm, "activation", "swish") != "sigmoid",
     )
     if not is_verify:

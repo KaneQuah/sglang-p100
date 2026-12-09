@@ -68,6 +68,10 @@ struct Params {
   int H, HV;
   int round_beta;
   int gate_silu;
+  // lossless verify: per-step (u, k, g) tuples instead of full states
+  float *tu, *tk, *tg;
+  int64_t tu_seq, tu_step, tk_seq, tk_step, tg_seq, tg_step;
+  int tuples;
 };
 
 template <typename T>
@@ -150,7 +154,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   __shared__ float vs[T][R];
   __shared__ float os[T][kV];
   __shared__ float red[2 * kMaxT][NW];
-  __shared__ float gate_g[T], gate_b[T];
+  __shared__ float gate_g[T], gate_b[T], gate_lg[T];
   __shared__ int s_last;
 
   const int qoff = kh * kK, koff = p.H * kK + kh * kK, voff = 2 * p.H * kK + hv * kV + r0;
@@ -211,7 +215,9 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
     const float bb = __half2float(bar[hv]);
     const float x = __half2float(bar[p.HV + hv]) + p.dt_bias[hv];
     const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
-    gate_g[t] = expf(-expf(p.A_log[hv]) * sp);
+    const float lg = -expf(p.A_log[hv]) * sp;
+    gate_lg[t] = lg;
+    gate_g[t] = expf(lg);
     float beta = 1.f / (1.f + expf(-bb));
     if (p.round_beta) beta = round_h(beta);
     gate_b[t] = beta;
@@ -262,8 +268,10 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
 #pragma unroll
       for (int j = 0; j < RW; ++j) kv[j] += __shfl_xor_sync(0xffffffffu, kv[j], o);
     float ov[RW];
+    float kvs[RW];
 #pragma unroll
     for (int j = 0; j < RW; ++j) {
+      kvs[j] = kv[j];
       const float u = (vs[t][warp * RW + j] - kv[j]) * beta;
       h[j].x += u * k.x; h[j].y += u * k.y; h[j].z += u * k.z; h[j].w += u * k.w;
       ov[j] = h[j].x * q.x + h[j].y * q.y + h[j].z * q.z + h[j].w * q.w;
@@ -276,7 +284,18 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
 #pragma unroll
       for (int j = 0; j < RW; ++j) os[t][warp * RW + j] = round_h(ov[j]);
     }
-    if (kVerify && icidx >= 0) {
+    if (kVerify && icidx >= 0 && p.tuples) {
+      // u for this warp's rows, normalized k and log gate once per (step, v-head)
+      if (lane == 0) {
+        float* up = p.tu + icidx * p.tu_seq + t * p.tu_step + (int64_t)hv * kV + rbase;
+#pragma unroll
+        for (int j = 0; j < RW; ++j) up[j] = (vs[t][warp * RW + j] - kvs[j]) * beta;
+      }
+      if (split == 0 && warp == 0) {
+        *reinterpret_cast<float4*>(p.tk + icidx * p.tk_seq + t * p.tk_step + (int64_t)hv * kK + lane * 4) = k;
+        if (lane == 0) p.tg[icidx * p.tg_seq + t * p.tg_step + hv] = gate_lg[t];
+      }
+    } else if (kVerify && icidx >= 0) {
       float* ip = p.inter + icidx * p.inter_seq + t * p.inter_step + (int64_t)hv * kV * kK + (int64_t)rbase * kK + lane * 4;
 #pragma unroll
       for (int j = 0; j < RW; ++j) *reinterpret_cast<float4*>(ip + j * kK) = h[j];
@@ -368,6 +387,10 @@ inline void gdn_pascal_step(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView scratch,
     tvm::ffi::TensorView tickets,
+    tvm::ffi::TensorView tu,
+    tvm::ffi::TensorView tk,
+    tvm::ffi::TensorView tg,
+    int64_t tuples,
     int64_t N,
     int64_t T,
     int64_t H,
@@ -417,6 +440,16 @@ inline void gdn_pascal_step(
   p.HV = (int)HV;
   p.round_beta = (int)round_beta;
   p.gate_silu = (int)gate_silu;
+  p.tuples = (int)tuples;
+  p.tu = static_cast<float*>(tu.data_ptr());
+  p.tk = static_cast<float*>(tk.data_ptr());
+  p.tg = static_cast<float*>(tg.data_ptr());
+  p.tu_seq = tu.stride(0);
+  p.tu_step = tu.dim() > 1 ? tu.stride(1) : 0;
+  p.tk_seq = tk.stride(0);
+  p.tk_step = tk.dim() > 1 ? tk.stride(1) : 0;
+  p.tg_seq = tg.stride(0);
+  p.tg_step = tg.dim() > 1 ? tg.stride(1) : 0;
   CHECK_HOST(N * HV <= tickets.size(0) / 2) << "too many rows for the ticket buffer";
   CHECK_HOST(T >= 1 && T <= kMaxT);
   const auto stream = LaunchKernel::resolve_device(qkvz.device());
