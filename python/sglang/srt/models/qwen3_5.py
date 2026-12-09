@@ -199,6 +199,15 @@ _gdn_use_alt_stream = _is_cuda or (
 _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
+_pascal_gdn_step = None
+if _is_cuda:
+    from sglang.srt.pascal import is_pascal as _is_pascal
+
+    if _is_pascal():
+        from sglang.srt.pascal import gdn_step as _pascal_gdn_step_mod
+
+        if _pascal_gdn_step_mod.enabled():
+            _pascal_gdn_step = _pascal_gdn_step_mod
 _gdn_decode_fused_proj_conv = (
     _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 )
@@ -1013,6 +1022,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )
+
+        if _pascal_gdn_step is not None:
+            fused_out = _pascal_gdn_step.try_forward(
+                self, projected_states_qkvz, projected_states_ba, forward_batch
+            )
+            if fused_out is not None:
+                return self.out_proj(fused_out)[0]
 
         use_strided_prefill_z = False
         packed_verify = False
