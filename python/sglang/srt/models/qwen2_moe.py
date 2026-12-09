@@ -18,6 +18,7 @@
 # https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen2_moe.py
 """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
 
+import functools
 import logging
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
@@ -324,6 +325,17 @@ def _smallm_router_topk_output(block, hidden_states):
     capture_routed_experts_if_allowed(block.topk.topk_config, block.layer_id, routed)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=routed)
     return StandardTopKOutput(out[0], out[1], None)
+
+
+@functools.lru_cache(maxsize=1)
+def _pascal_moe_block() -> bool:
+    from sglang.srt.pascal import is_pascal
+
+    if not is_pascal():
+        return False
+    from sglang.srt.pascal.moe_block import enabled
+
+    return enabled()
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
@@ -877,6 +889,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             or self.moe_a2a_backend.is_ascend_fuseep()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
+
+        if _is_cuda and not defer_finalize and 0 < num_tokens <= 4 and _pascal_moe_block():
+            # Pascal: router, routed GGUF experts and the shared expert in one launch
+            from sglang.srt.pascal.moe_block import block_forward
+
+            out = block_forward(self, hidden_states, forward_batch)
+            if out is not None:
+                if self.reduce_results:
+                    out = reduce_moe_output(out)
+                return out.view(num_tokens, hidden_dim)
 
         use_fused_gate = (
             self.shared_expert_gate is not None
