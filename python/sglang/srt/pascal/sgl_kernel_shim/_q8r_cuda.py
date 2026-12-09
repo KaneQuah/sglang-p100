@@ -332,12 +332,129 @@ void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   else if (M <= 8) launch<8>(w, x, y, M, rows, N);
   else launch<16>(w, x, y, M, rows, N);
 }
+
+// ---- 3 <= M <= 16 (lever 11): each weight decoded once, used for every row of x.
+// int8 -> float without I2F (quarter rate on sm_60): byte u = q ^ 0x80 under exponent
+// 0x4B is 2^23 + u, so q = that - (2^23 + 128) exactly (PRMT + FADD). x staged fp32, float4 chunks swizzled (i ^ (i >> 2 & 7))
+// so the 8 lanes of a 128-bit phase (16 columns apart) hit distinct banks.
+__device__ __forceinline__ int bmv_swz(int i) { return i ^ ((i >> 2) & 7); }
+template <int K>
+__device__ __forceinline__ float bmv_bf(uint32_t v) {
+  return __int_as_float((int)__byte_perm(v, 0x4B000000u, 0x7440 | K)) - 8388736.f;
+}
+
+template <int MT, int R>
+__global__ void __launch_bounds__(128)
+q8r_bmv_kernel(const uint8_t* __restrict__ w, const __half* __restrict__ x,
+               __half* __restrict__ y, int M, int rows, int N,
+               long row_bytes, long stride_x, long stride_y) {
+  constexpr int KC = MT > 4 ? 512 : 1024;  // <= 17 KB at MT <= 8: 3 blocks an SM
+  __shared__ float4 xs[MT][KC / 4];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int row0 = blockIdx.x * (4 * R) + warp * R;
+  float acc[R][MT];
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[r][m] = 0.f;
+  const uint8_t* wrow[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) wrow[r] = w + (long)min(row0 + r, rows - 1) * row_bytes;
+  for (int k0 = 0; k0 < N; k0 += KC) {
+    const int kn = min(KC, N - k0);
+    __syncthreads();
+    for (int i = threadIdx.x; i < MT * (KC / 4); i += 128) {
+      const int m = i / (KC / 4), c4 = i % (KC / 4);
+      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (m < M && 4 * c4 < kn) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(x + (long)m * stride_x + k0 + 4 * c4);
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        v = make_float4(a.x, a.y, b.x, b.y);
+      }
+      xs[m][bmv_swz(c4)] = v;
+    }
+    __syncthreads();
+    for (int c = lane * 16; c < kn; c += 512) {
+      const int k = k0 + c;
+      float f[R][16], dq[R];
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(wrow[r] + k));
+        dq[r] = __half2float(__ldg(reinterpret_cast<const __half*>(wrow[r] + N) + (k >> 5)));
+        const uint32_t v[4] = {raw.x ^ 0x80808080u, raw.y ^ 0x80808080u, raw.z ^ 0x80808080u, raw.w ^ 0x80808080u};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          f[r][4 * j] = bmv_bf<0>(v[j]);
+          f[r][4 * j + 1] = bmv_bf<1>(v[j]);
+          f[r][4 * j + 2] = bmv_bf<2>(v[j]);
+          f[r][4 * j + 3] = bmv_bf<3>(v[j]);
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        if (m >= M) break;
+        float p[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) p[r] = 0.f;
+#pragma unroll
+        for (int j4 = 0; j4 < 4; ++j4) {
+          const float4 xv = xs[m][bmv_swz((c >> 2) + j4)];
+#pragma unroll
+          for (int r = 0; r < R; ++r) {
+            p[r] = fmaf(f[r][4 * j4], xv.x, p[r]);
+            p[r] = fmaf(f[r][4 * j4 + 1], xv.y, p[r]);
+            p[r] = fmaf(f[r][4 * j4 + 2], xv.z, p[r]);
+            p[r] = fmaf(f[r][4 * j4 + 3], xv.w, p[r]);
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r][m] = fmaf(dq[r], p[r], acc[r][m]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      float v = acc[r][m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+      acc[r][m] = v;
+    }
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+      if (row0 + r < rows)
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+          if (m < M) y[(long)m * stride_y + row0 + r] = __float2half(acc[r][m]);
+  }
+}
+
+template <int MT, int R>
+static void launch_bmv(const torch::Tensor& w, const torch::Tensor& x, torch::Tensor& y, int M, int rows, int N) {
+  dim3 grid((rows + 4 * R - 1) / (4 * R));
+  q8r_bmv_kernel<MT, R><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+      w.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(y.data_ptr<at::Half>()), M, rows, N, w.stride(0), x.stride(0), y.stride(0));
+}
+
+void q8r_bmv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
+  const int M = x.size(0), N = x.size(1), rows = y.size(1);
+  TORCH_CHECK(M <= 16 && M > 0 && N % 512 == 0, "q8r_bmv: 1 <= M <= 16, N % 512 == 0");
+  TORCH_CHECK(x.stride(1) == 1 && y.stride(1) == 1 && w.stride(1) == 1 && x.stride(0) % 4 == 0, "q8r_bmv: layout");
+  if (M <= 4) launch_bmv<4, 4>(w, x, y, M, rows, N);
+  else if (M <= 8) launch_bmv<8, 4>(w, x, y, M, rows, N);
+  else launch_bmv<16, 2>(w, x, y, M, rows, N);  // slower than q8r_gemv<16>: gemv() keeps M > 8 there
+}
 """
 
 _CPP = (
     "void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y);\n"
     "bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y);\n"
-    "bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::Tensor> ys);"
+    "bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::Tensor> ys);\n"
+    "void q8r_bmv(torch::Tensor w, torch::Tensor x, torch::Tensor y);"
 )
 
 _mod = None
@@ -354,10 +471,10 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_q8r_gemv_v5_sm{major}{minor}",
+            name=f"sglang_pascal_q8r_gemv_v7_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
-            functions=["q8r_gemv", "q8r_mv", "q8r_mvg"],
+            functions=["q8r_gemv", "q8r_mv", "q8r_mvg", "q8r_bmv"],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
             verbose=False,
         )
@@ -368,6 +485,8 @@ def _load():
 
 
 _MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
+# 3..16 rows: decode-once kernel (q8r_bmv); SGLANG_PASCAL_Q8R_BATCH=0 -> q8r_gemv
+_BMV = os.environ.get("SGLANG_PASCAL_Q8R_BATCH", "1") != "0"
 
 
 def gemv_multi(x: torch.Tensor, weights, rows):
@@ -399,5 +518,8 @@ def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
     if mod is None:
         return None
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
-    mod.q8r_gemv(weight, x, y)
+    if _BMV and 3 <= M <= 8 and x.stride(0) % 4 == 0:
+        mod.q8r_bmv(weight, x, y)
+    else:
+        mod.q8r_gemv(weight, x, y)
     return y
