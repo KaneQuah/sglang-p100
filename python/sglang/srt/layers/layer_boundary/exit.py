@@ -394,6 +394,57 @@ class ExitPolicy:
         chosen: the sum the output owes, the move back to where the next layer
         reads it, then the write-back into the residual for a layer that does
         it itself."""
+        if (
+            owes_sum
+            and residual is not None
+            and steps.output.sum_impl is None
+            and steps.output.transform is None
+            and not steps.output_move_completes_sum
+            and not steps.returns_over_dp
+        ):
+            if update is None:
+                update = bind_update(steps.output.update, forward_batch)
+            if (update.applied_at_exit or steps.writes_at_handoff) and getattr(
+                update, "pascal_defers_sum", None
+            ) is not None:
+                from sglang.srt.pascal import pascal_ar
+
+                if pascal_ar.can_defer(update):
+                    # the sum runs inside the gated combine (pascal_ar.py)
+                    with pascal_ar.deferred_sum():
+                        return self._complete_now_inner(
+                            hidden_states,
+                            residual,
+                            forward_batch=forward_batch,
+                            dp_step=dp_step,
+                            steps=steps,
+                            output_move=output_move,
+                            owes_sum=owes_sum,
+                            update=update,
+                        )
+        return self._complete_now_inner(
+            hidden_states,
+            residual,
+            forward_batch=forward_batch,
+            dp_step=dp_step,
+            steps=steps,
+            output_move=output_move,
+            owes_sum=owes_sum,
+            update=update,
+        )
+
+    def _complete_now_inner(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        *,
+        forward_batch: ForwardBatch,
+        dp_step: Optional[Callable],
+        steps,
+        output_move: Optional[Callable],
+        owes_sum: bool,
+        update=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         if owes_sum and steps.output.sum_impl is not None:
             if steps.output_move_completes_sum or dp_step is not None:
                 raise NotImplementedError(

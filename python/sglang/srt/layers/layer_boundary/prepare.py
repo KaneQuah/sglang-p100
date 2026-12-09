@@ -161,14 +161,21 @@ def _reduce_update_read(
         result = fused(hidden_states, residual, forward_batch)
         if result is not None:
             return result
-    if group is SumGroup.ATTN_TP:
-        hidden_states = attn_tp_all_reduce(
-            hidden_states, forward_batch, may_quantize=update.quantized_sum
-        )
-    elif group is SumGroup.TP:
-        hidden_states = tensor_model_parallel_all_reduce(hidden_states)
-    elif group is not None:
-        hidden_states = _sum_group(group).all_reduce(hidden_states)
+    if group is not None and _pascal_can_defer(update):
+        # the sum runs inside the gated combine (srt/pascal/pascal_ar.py)
+        from sglang.srt.pascal import pascal_ar
+
+        with pascal_ar.deferred_sum():
+            hidden_states = _sum_for_update(hidden_states, forward_batch, group, update)
+            return read.update_and_read(
+                update,
+                hidden_states,
+                residual,
+                norm,
+                quant_format=quant_format,
+                post_residual_addition=post_residual_addition,
+            )
+    hidden_states = _sum_for_update(hidden_states, forward_batch, group, update)
     if _is_npu and cache is not None:
         _ = prepare_weight_cache(hidden_states, cache)
     return read.update_and_read(
@@ -179,6 +186,26 @@ def _reduce_update_read(
         quant_format=quant_format,
         post_residual_addition=post_residual_addition,
     )
+
+
+def _sum_for_update(hidden_states, forward_batch, group, update):
+    if group is SumGroup.ATTN_TP:
+        return attn_tp_all_reduce(
+            hidden_states, forward_batch, may_quantize=update.quantized_sum
+        )
+    if group is SumGroup.TP:
+        return tensor_model_parallel_all_reduce(hidden_states)
+    if group is not None:
+        return _sum_group(group).all_reduce(hidden_states)
+    return hidden_states
+
+
+def _pascal_can_defer(update) -> bool:
+    if getattr(update, "pascal_defers_sum", None) is None:
+        return False
+    from sglang.srt.pascal import pascal_ar
+
+    return pascal_ar.can_defer(update)
 
 
 def _reduce_update_read_dp_gather(

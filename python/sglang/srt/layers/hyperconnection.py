@@ -616,8 +616,17 @@ class GatedResidual(nn.Module):
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
         if isinstance(partials, tuple):  # Pascal fused mix: inject logits
+            from sglang.srt.pascal import pascal_ar
             from sglang.srt.pascal.hc_mix import hc_combine_inj
 
+            ca = pascal_ar.take_pending(block_output)
+            if ca is not None:
+                # the boundary deferred block_output's all-reduce to here
+                if hyper_input.is_contiguous() and hyper_input.dtype == block_output.dtype:
+                    return ca.all_reduce_combine(
+                        block_output, hyper_input, partials[1].contiguous(), self.hc_count
+                    )
+                block_output = ca.custom_all_reduce(block_output)
             return hc_combine_inj(
                 block_output.contiguous(), hyper_input, partials[1], self.hc_count
             ).to(self.params_dtype)

@@ -86,6 +86,12 @@ class GatedResidualState:
             hidden_states, (residual, self.normed, self.gate_partials)
         )
 
+    def pascal_defers_sum(self) -> bool:
+        # the Pascal fused mix leaves ("pascal_inj", logits); its combine can
+        # take the output's all-reduce (srt/pascal/pascal_ar.py)
+        p = self.gate_partials
+        return isinstance(p, tuple) and len(p) == 2 and p[0] == "pascal_inj"
+
     def clear_coefficients(self):
         self.normed = None
         self.gate_partials = None
@@ -184,6 +190,9 @@ class _AttnUpdate:
     def update(self, hidden_states, residual):
         return self.state.apply_attn_combine(hidden_states, residual)
 
+    def pascal_defers_sum(self):
+        return self.state.pascal_defers_sum()
+
     def slice_residual_attn_tp(self, residual):
         return self.state.slice_residual_attn_tp(residual)
 
@@ -243,6 +252,9 @@ class _FfnUpdate:
         hidden_states = self.state.apply_ffn_combine(hidden_states, residual)
         self.state.clear_coefficients()
         return hidden_states
+
+    def pascal_defers_sum(self):
+        return self.state.pascal_defers_sum()
 
     def slice_residual_attn_tp(self, residual):
         return self.state.slice_residual_attn_tp(residual)

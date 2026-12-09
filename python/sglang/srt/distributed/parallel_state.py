@@ -775,6 +775,14 @@ class GroupCoordinator:
                 torch.distributed.all_reduce(input_, group=self.device_group)
             return input_
 
+        if self.ca_comm is not None and getattr(self.ca_comm, "pascal_combine", False):
+            from sglang.srt.pascal import pascal_ar
+
+            if pascal_ar.armed():
+                deferred = pascal_ar.try_defer(self.ca_comm, input_)
+                if deferred is not None:
+                    return deferred
+
         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
             return self.hpu_communicator.all_reduce(input_)
 
