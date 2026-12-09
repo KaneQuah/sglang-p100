@@ -1,3 +1,10 @@
+# SGLang for Pascal (Tesla P100, sm_60)
+
+> **This is a fork of [SGLang](https://github.com/sgl-project/sglang)** that runs on NVIDIA Pascal GPUs, which upstream does not support (it needs sm_75 or newer).
+> Qwen4-35B-A3B UD-Q4_K_XL GGUF on two Tesla P100 16 GB cards: **97 tok/s** for one chat, **118 tok/s on prose / 132 on code** with MTP drafting, **1,146 tok/s** reading a 16k prompt, and **241-249 tok/s** across 8 chats.
+> Run recipe, measurements and the Pascal kernels are in **[docs/pascal/README.md](docs/pascal/README.md)**. Sources, components and inspiration (SGLang, llama.cpp/ggml, flash-linear-attention, Scream-P100, TK-P100) are in **[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)**.
+> Everything below this box is upstream SGLang's README.
+
 # SGLang: Fast inference for LLMs and multimodal models
 
 <p align="center" id="sglangtop">
