@@ -148,11 +148,24 @@ the read is off the critical path.
 In-server each all-reduce costs ~16 us vs ~5 us standalone: mostly one card
 waiting for the other.
 
-GGUF formats: dense layers, embeddings and expert prefill decode Q8_0, Q4_K, Q5_K, Q6_K and IQ4_NL
-on tuned kernels, and Q4_0/Q4_1/Q5_0/Q5_1, Q2_K, Q3_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S,
-IQ1_S and IQ1_M element by element (bit-exact vs gguf-py: `tools/gguf_decode_test.py`; not tuned).
-Expert decode outside Q4_K/Q5_K gate-up and Q4_K/Q5_K/Q6_K down falls back to llama.cpp's vec kernel
-with dp4a emulated (slow). Only UD-Q4_K_XL has been run end to end.
+GGUF formats: Q8_0, Q4_K, Q5_K, Q6_K and every IQ type (IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
+IQ4_XS/NL) have CUDA decode kernels for experts (fused block, per-op decode, grouped prefill) and
+for dense 1-4 row mat-vecs (`gguf_iq_lane.cuh`); legacy Q4_0/Q4_1/Q5_0/Q5_1, Q2_K and Q3_K decode
+element by element (Triton). Tests: `tools/gguf_decode_test.py`, `tools/moe_iq_test.py`,
+`tools/moe_block_synth_test.py`.
+
+ISTA-DASLab Qwen4-35B-A3B GSQ-RCO builds (mixed IQ1-IQ3 experts, IQ4_XS / BF16 dense) on 2 P100s,
+`--ep-size 1`, our IQ4_NL n-gram table as file 2:
+
+| Build | plain decode | MTP prose / code | read | 8 chats (plain) |
+|---|---|---|---|---|
+| IQ3_S | 78.5 | 91.0 / 98.6 | 950 | 181 |
+| IQ3_XXS | 77.7 | | 975 | 184 |
+| IQ2_S | 75.6 | | 1048 | 178 |
+| UD-Q4_K_XL (reference) | 102.5 | 127.2 / 131.7 | 1145 | 254 |
+
+IQ grids cost lookups: the IQ fused block takes ~1.5x the Q4_K block's time per layer even with
+fewer bytes, so these builds are slower here despite being smaller.
 
 Pascal-specific findings baked into the code:
 
