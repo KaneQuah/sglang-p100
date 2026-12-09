@@ -113,6 +113,32 @@ streaming, 256 greedy tokens, `ignore_eos`, prefill excluded):
 | QSA indexer decode scores, honours `min_scored_len` | torch reference (~10 kernels a layer) | MTP 80 -> 90 tok/s |
 | Split-K sparse-attention decode (`_pascal_small.sparse_decode`) | Triton chunk kernel, 1 CTA a row | MTP 90 -> 98 tok/s; 51 -> 97 at 9.7k context |
 
+After the 2026-12-09 kernels below (same 2 cards, `--chunked-prefill-size 4096`;
+16k cold read; chats = N concurrent 256-token greedy streams, short prompts,
+aggregate tok/s with prefill included; two-needle test at 9k passes plain and MTP):
+
+| | one chat prose / code | 16k read | 1 / 2 / 4 / 8 chats, prose | same, code |
+|---|---|---|---|---|
+| no drafting | 97.0 / 96.8 tok/s | 1146 tok/s | 93 / 148 / 183 / 241 | 92 / 146 / 180 / 238 |
+| MTP, 1 step | 118.1 / 132.1 tok/s | 1099 tok/s | 113 / 146 / 189 / 236 | 124 / 156 / 204 / 249 |
+
+| Kernel (2026-12-09) | Replaces | Effect (same-session A/B) | Off switch |
+|---|---|---|---|
+| Whole MoE block in one launch for <= 4 rows: router, routed GGUF experts, Q8_0 shared expert, 2 grid barriers (`moe_block.py`, `moe/gguf_moe_block_pascal.cuh`) | ~10 launches a layer | plain 77 -> 85, MTP code 106 -> 119 | `SGLANG_PASCAL_MOE_BLOCK=0` |
+| One-launch GDN decode/verify step: conv1d, L2 norm, gates, delta rule, gated RMSNorm (`gdn_step.py`, `attention/gdn_pascal.cuh`) | 4 Triton kernels a layer | plain 77 -> 81, MTP prose 98 -> 103 | `SGLANG_PASCAL_GDN_STEP=0` |
+| Q8_0R mat-vec pass count by batch; GDN qkvz+ba in one launch | 3.4-wave grids | MTP prose 97 -> 101 | `SGLANG_PASCAL_Q8R_TUNE=0`, `SGLANG_PASCAL_GROUPED_PROJ=0` |
+| Q8_0R decode-once mat-vec for 3-8 rows (`q8r_bmv`) | `q8r_gemv` | 8 chats +3.7% | `SGLANG_PASCAL_Q8R_BATCH=0` |
+| One-launch HC mix (norm + down + inject + grid barrier + up); all-reduce fused with the gated combine | 3 kernels + combine GEMV | ~0.3 ms a step | `SGLANG_PASCAL_HC_FUSED=0`, `SGLANG_PASCAL_AR_COMBINE=0` |
+| Grouped-by-expert GGUF MoE prefill (`moe_gguf.py`) | per-expert dequant + cuBLAS loop | read 611 -> 878 tok/s | `SGLANG_PASCAL_MOE_PF=0` |
+| CUDA QSA sparse-attention prefill (`sparse_prefill.py`); GDN chunk tiles; chunk 4096 | Triton chunk prefill (24 -> 5.5 ms a layer) | read 878 -> 1146 tok/s | `SGLANG_PASCAL_SPARSE_PREFILL=0` |
+
+Tried and dropped (measured): data-parallel attention (`--attn-dp-size 2`, plain
+-25%, read -39%); batched MoE grouped by expert (2.5-3x slower: the kernel is
+compute-bound per pick, chats share few experts); host-side gaps (GPU is >96%
+busy with MTP; the remaining cost is ~1 us a graph node over ~1430 kernels a step).
+In-server each all-reduce costs ~16 us vs ~5 us standalone: mostly one card
+waiting for the other.
+
 Pascal-specific findings baked into the code:
 
 * `tl.dot` has no tensor cores on sm_60 and big tiles spill: the FLA
