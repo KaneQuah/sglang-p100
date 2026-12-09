@@ -72,11 +72,11 @@ class _DevState:
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
         self.grid: dict = {}
 
-    def grid_for(self, t1: int, t2: int, mt: int, h2: int = 0) -> int:
-        key = (t1, t2, mt, h2)
+    def grid_for(self, t1: int, t2: int, mt: int, h2: int = 0, split: int = 0) -> int:
+        key = (t1, t2, mt, h2, split)
         g = self.grid.get(key)
         if g is None:
-            occ = int(_module().occupancy(t1, t2, mt | (h2 << 4)))
+            occ = int(_module().occupancy(t1, t2, mt | (h2 << 4) | (split << 5)))
             g = self.grid[key] = max(1, occ) * self.sms
         return g
 
@@ -111,14 +111,15 @@ def run(
     st = _state(dev)
     T = x.shape[0]
     mt = 2 if T <= 2 else 4
-    t2 = 114 if (type2 == 14 and w2.shape[2] == 432) else type2
+    t2 = 114 if (type2 == 14 and w2.shape[2] in (432, 224)) else type2
     if out is None:
         out = torch.empty_like(x)
     use_ntok = ntok is not None
     nt = ntok if use_ntok else st.ntok
     fused = _fused() if _MODE is None else _MODE
     h2 = _h2()
-    grid = st.grid_for(type1, t2, mt, h2) if fused == 1 else 2 * st.sms
+    split = int(w1.shape[1] == 512)  # experts split across 2 ranks (I = 256 here)
+    grid = st.grid_for(type1, t2, mt, h2, split) if fused == 1 else 2 * st.sms
     # fp16x2 (HFMA2) dot products: bit 4 of the mode; own barrier counter (own grid)
     ci = (_PAIRS[(type1, t2)] * 2 + (mt == 4)) * 2 + h2
     _module().run(
@@ -129,7 +130,7 @@ def run(
 
 
 def supported_types(type1: int, type2: int, w2: torch.Tensor) -> bool:
-    t2 = 114 if (type2 == 14 and w2.shape[2] == 432) else type2
+    t2 = 114 if (type2 == 14 and w2.shape[2] in (432, 224)) else type2
     return (type1, t2) in _PAIRS
 
 
@@ -165,7 +166,7 @@ def _block_plan(block):
             sgw = block.shared_expert_gate.weight
             ok = (
                 supported_types(t1, t2, w2)
-                and w1.dim() == 3 and w1.shape[1] == 1024 and w2.dim() == 3 and w2.shape[1] == 2048
+                and w1.dim() == 3 and w1.shape[1] in (1024, 512) and w2.dim() == 3 and w2.shape[1] == 2048
                 and w1.shape[0] == w2.shape[0] and w1.is_contiguous() and w2.is_contiguous()
                 and gu_types == {_k.Q8_0R}
                 and gu.qweight.shape[0] == 512 and gu.qweight.shape[1] >= 2176
@@ -184,7 +185,8 @@ def _block_plan(block):
                 ok = len(order) == 2 and order[0][:2] == (0, 256) and order[1][:2] == (256, 512)
                 ok = ok and list(offs.keys()) and sorted(offs.items(), key=lambda kv: kv[1][0])[0][0] in (0, "0", "gate")
             if ok:
-                e0 = ex._expert_storage_rank * ex._num_local_routed
+                # all 256 experts here (split across ranks by rows): no offset
+                e0 = 0 if w1.shape[0] == 256 else ex._expert_storage_rank * ex._num_local_routed
                 plan = dict(
                     rw=rw, sgw=sgw.reshape(-1).contiguous(), sgu=gu.qweight, sdn=dn.qweight,
                     w1=w1, w2=w2, t1=int(t1), t2=int(t2), e0=int(e0),

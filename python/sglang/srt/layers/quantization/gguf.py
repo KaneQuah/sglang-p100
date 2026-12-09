@@ -274,7 +274,7 @@ def _pascal_moe_by_expert(x, w1, w2, topk_weights, topk_ids, qtype1, qtype2, act
             continue
         h = fused_mul_mat_gguf(x[rows // top_k], w1[e], qtype1)
         w2e = w2[e]
-        if qtype2 == 14 and w2e.shape[-1] == 432:  # Pascal Q6R repack
+        if qtype2 == 14 and w2e.shape[-1] in (432, 224):  # Pascal Q6R repack
             from sglang.srt.pascal.moe_gguf import unpack_q6r
 
             w2e = unpack_q6r(w2e)
@@ -338,7 +338,7 @@ def fused_moe_gguf(
             return moe_gguf_prefill(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
             )
-    if _is_pascal_gguf() and x.shape[0] <= 64 and w2.shape[-1] == 432 and qweight_type2 == 14:
+    if _is_pascal_gguf() and x.shape[0] <= 64 and w2.shape[-1] in (432, 224) and qweight_type2 == 14:
         from sglang.srt.pascal.moe_gguf import unpack_q6r
 
         w2 = unpack_q6r(w2)  # Q6R rows the Pascal kernel did not take (rare)
@@ -713,7 +713,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             _is_pascal_gguf()
             and layer.w2_qweight_type.weight_type == 14
             and layer.w2_qweight.dim() == 3
-            and layer.w2_qweight.shape[2] == 420
+            and layer.w2_qweight.shape[2] in (420, 210)
         ):
             from sglang.srt.pascal import moe_gguf as _pm
 

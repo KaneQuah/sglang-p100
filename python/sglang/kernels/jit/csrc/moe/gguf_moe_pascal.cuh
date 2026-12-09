@@ -495,9 +495,9 @@ __global__ void __launch_bounds__(kWarps * 32) gate_up_wide_kernel(
   }
 }
 
-// I == 512 (2 super-blocks a row): a warp covers 4 rows, 8 lanes each.
-// grid (N / (kWarps * 4), tokens)
-template <int TY>
+// I == 256 NSB2 (NSB2 super-blocks a row: 1 when experts are split across 2 ranks, 2 for whole
+// experts): a warp covers 8 / NSB2 rows, 4 NSB2 lanes each. grid (N / (kWarps * 8 / NSB2), tokens)
+template <int TY, int NSB2>
 __global__ void __launch_bounds__(kWarps * 32) down_wide_kernel(
     const float* __restrict__ h,
     const uint8_t* __restrict__ w,
@@ -508,17 +508,21 @@ __global__ void __launch_bounds__(kWarps * 32) down_wide_kernel(
     int N,
     long expert_bytes,
     int row_bytes) {
+  constexpr int KI = 256 * NSB2, LPR = 4 * NSB2, RPW = 32 / LPR;
   const int t = blockIdx.y;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int sb = (lane >> 2) & 1;
-  const int n_out = (blockIdx.x * kWarps + warp) * 4 + (lane >> 3);
+  const int sb = NSB2 == 2 ? (lane >> 2) & 1 : 0;
+  const int n_out = (blockIdx.x * kWarps + warp) * RPW + lane / LPR;
   const int n = min(n_out, N - 1);
   __shared__ __align__(16) float hs[kMaxTopk * 512];
   __shared__ float s16[kMaxTopk * 32];
-  const float* hsrc = h + (long)t * topk * 512;
-  for (int i = threadIdx.x; i < topk * 128; i += kWarps * 32) {
-    if (ids[t * topk + (i >> 7)] < 0) continue;  // another rank's route: h not written
-    *reinterpret_cast<float4*>(hs + swz<TY>(4 * i)) = reinterpret_cast<const float4*>(hsrc)[i];
+  const float* hsrc = h + (long)t * topk * KI;
+  // routes staged at a 512-float stride whatever KI is: the swizzle and the 16-column sums
+  // depend on the position within 512 floats, and WideX reads super-block sb of a route
+  for (int i = threadIdx.x; i < topk * (KI / 4); i += kWarps * 32) {
+    const int k = i / (KI / 4), q = i % (KI / 4);
+    if (ids[t * topk + k] < 0) continue;  // another rank's route: h not written
+    *reinterpret_cast<float4*>(hs + k * 512 + swz<TY>(4 * q)) = reinterpret_cast<const float4*>(hsrc)[i];
   }
   __syncthreads();
   sums16<TY>(hs, s16, topk * 512);
@@ -528,14 +532,14 @@ __global__ void __launch_bounds__(kWarps * 32) down_wide_kernel(
     const int e = ids[t * topk + k];
     if (e < 0) continue;
     WideW<TY> wv;
-    wv.load(w + e * expert_bytes + (long)n * row_bytes, sb, lane);
+    wv.load(w + e * expert_bytes + (long)n * row_bytes, sb, lane, NSB2);
     WideX<TY> lx;
     lx.load(hs + k * 512, s16 + k * 32, sb, lane);
     acc = fmaf(wts[t * topk + k], sb_dot_wide<TY>(wv, lane, lx), acc);
   }
 #pragma unroll
-  for (int o = 4; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-  if ((lane & 7) == 0 && n_out < N) out[(long)t * N + n_out] = __float2half(acc);
+  for (int o = LPR / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+  if ((lane % LPR) == 0 && n_out < N) out[(long)t * N + n_out] = __float2half(acc);
 }
 
 // Dense Q6_K mat-vec over Q6R rows, K = 2048 (8 super-blocks):
@@ -651,10 +655,14 @@ inline void gguf_moe_pascal_run(
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap();
   CHECK_HOST(RT_s.unwrap() == (int64_t)T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pascal: shapes";
-  CHECK_HOST(N == K && K % 256 == 0 && I == 512 && topk <= kMaxTopk) << "gguf_moe_pascal: K % 256, I == 512, topk <= 8";
-  auto bytes = [](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : ty == 14 ? 210 : ty == 114 ? 216 : 0; };
-  CHECK_HOST(bytes(type1) && bytes(type2) && type1 != 114) << "gguf_moe_pascal: Q4_K / Q5_K / Q6_K (Q6R down) only";
-  CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == I / 256 * bytes(type2))
+  CHECK_HOST(N == K && K % 256 == 0 && (I == 512 || I == 256) && topk <= kMaxTopk)
+      << "gguf_moe_pascal: K % 256, I == 512 or 256, topk <= 8";
+  auto bytes = [](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : ty == 14 ? 210 : 0; };
+  // Q6R (114): 210 bytes a super-block rounded up to 16 per row (432 / 224)
+  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
+  CHECK_HOST(bytes(type1) && b2 && type1 != 114) << "gguf_moe_pascal: Q4_K / Q5_K / Q6_K (Q6R down) only";
+  CHECK_HOST(!(type2 == 14 && I != 512)) << "gguf_moe_pascal: raw Q6_K down needs I == 512";
+  CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2)
       << "gguf_moe_pascal: packed row size";
   if (T == 0) return;
   const auto st = LaunchKernel::resolve_device(device.unwrap());
@@ -681,10 +689,12 @@ inline void gguf_moe_pascal_run(
     default: launch_gate_up<14>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
   }
   if (wide2) {
-    const dim3 grid((N + kWarps * 4 - 1) / (kWarps * 4), T);
-    if (type2 == 12) down_wide_kernel<12><<<grid, kWarps * 32, 0, st>>>(H, W2, ID, WT, O, topk, N, eb2, rb2);
-    else if (type2 == 13) down_wide_kernel<13><<<grid, kWarps * 32, 0, st>>>(H, W2, ID, WT, O, topk, N, eb2, rb2);
-    else down_wide_kernel<114><<<grid, kWarps * 32, 0, st>>>(H, W2, ID, WT, O, topk, N, eb2, rb2);
+#define DW(TY, S)                                                                                      \
+  down_wide_kernel<TY, S><<<dim3((N + kWarps * (8 / S) - 1) / (kWarps * (8 / S)), T), kWarps * 32, 0, st>>>( \
+      H, W2, ID, WT, O, topk, N, eb2, rb2)
+    if (I == 512) { if (type2 == 12) DW(12, 2); else if (type2 == 13) DW(13, 2); else DW(114, 2); }
+    else { if (type2 == 12) DW(12, 1); else if (type2 == 13) DW(13, 1); else DW(114, 1); }
+#undef DW
   } else switch (type2) {
     case 12: launch_down<12>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
     case 13: launch_down<13>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;

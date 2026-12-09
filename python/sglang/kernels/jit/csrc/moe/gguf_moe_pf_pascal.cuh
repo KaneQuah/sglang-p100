@@ -95,7 +95,7 @@ struct Raw {
 };
 
 template <int TY>
-__device__ __forceinline__ void load_raw(const uint8_t* __restrict__ row, int ks, Raw& r) {
+__device__ __forceinline__ void load_raw(const uint8_t* __restrict__ row, int ks, Raw& r, int NSB) {
   const int k32 = ks >> 1, l0 = 16 * (ks & 1);
   if constexpr (TY == 12 || TY == 13) {
     constexpr int B = TY == 12 ? 144 : 176;
@@ -104,11 +104,11 @@ __device__ __forceinline__ void load_raw(const uint8_t* __restrict__ row, int ks
     r.hdr = __ldg((const uint4*)b);  // d, dmin, scales[12]
     r.q = __ldg((const uint4*)(b + (TY == 12 ? 16 : 48) + 32 * (j >> 1) + l0));
     if constexpr (TY == 13) r.h = __ldg((const uint4*)(b + 16 + l0));
-  } else {  // 114: Q6R row of 2 super-blocks (K = 512)
+  } else {  // 114: Q6R row of NSB super-blocks (K = 256 NSB: 2 whole experts, 1 split across 2 ranks)
     const int sb = k32 >> 3, j = k32 & 7, n = j >> 2, q = j & 3;
     const uint8_t* base = row + 192 * sb;
-    r.hdr = __ldg((const uint4*)(row + 384 + 16 * sb));  // int8 scales of the super-block
-    r.s = __ldg((const unsigned short*)(row + 416 + 2 * sb));  // d
+    r.hdr = __ldg((const uint4*)(row + 192 * NSB + 16 * sb));  // int8 scales of the super-block
+    r.s = __ldg((const unsigned short*)(row + 208 * NSB + 2 * sb));  // d
     r.q = __ldg((const uint4*)(base + 64 * n + 32 * (q & 1) + l0));
     r.h = __ldg((const uint4*)(base + 128 + 32 * n + l0));
   }
@@ -207,11 +207,11 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
 
   const int nks = K / KS;
   Raw raw;
-  load_raw<TY>(wr, 0, raw);
+  load_raw<TY>(wr, 0, raw, K >> 8);
   for (int ks = 0; ks < nks; ++ks) {
     float v[16];
     decode16<TY>(raw, ks, v);
-    if (ks + 1 < nks) load_raw<TY>(wr, ks + 1, raw);  // in flight during this step
+    if (ks + 1 < nks) load_raw<TY>(wr, ks + 1, raw, K >> 8);  // in flight during this step
     float av[AV];
     if (arow) {
       if constexpr (AV == 4) {
@@ -383,9 +383,11 @@ inline void gguf_moe_pf_run(
   CHECK_HOST(K % 256 == 0 && I % 256 == 0 && I % 128 == 0 && N % BN == 0) << "gguf_moe_pf: K, I % 256, N % 256";
   CHECK_HOST(BT == 32 || BT == 64) << "gguf_moe_pf: bt 32 or 64";
   CHECK_HOST(MT_s.unwrap() >= (S + BT - 1) / BT + E) << "gguf_moe_pf: tiles scratch too small";
-  auto bytes = [](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : ty == 114 ? 216 : 0; };
-  CHECK_HOST((type1 == 12 || type1 == 13) && bytes(type2)) << "gguf_moe_pf: Q4_K / Q5_K gate_up, Q4_K / Q5_K / Q6R down";
-  CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == I / 256 * bytes(type2) && (type2 != 114 || I == 512))
+  auto bytes = [](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : 0; };
+  // Q6R (114): 210 bytes a super-block, row rounded up to 16 (432 for I = 512, 224 for I = 256)
+  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
+  CHECK_HOST((type1 == 12 || type1 == 13) && b2) << "gguf_moe_pf: Q4_K / Q5_K gate_up, Q4_K / Q5_K / Q6R down";
+  CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2 && (type2 != 114 || I == 512 || I == 256))
       << "gguf_moe_pf: packed row size";
   if (T == 0) return;
   const auto st = LaunchKernel::resolve_device(device.unwrap());

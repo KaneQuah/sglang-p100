@@ -21,7 +21,14 @@ if TYPE_CHECKING:
 MAX_TOKENS = int(os.environ.get("SGLANG_PASCAL_MOE_MAX_TOKENS", "64"))
 _TYPES = {12: 144, 13: 176, 14: 210}
 Q6R = 114  # Q6_K down rows repacked for 16-byte loads (repack_q6k_down)
-Q6R_ROW = 432
+Q6R_ROW = 432  # 2 super-blocks a row (expert I = 512 on this rank)
+Q6R_ROW1 = 224  # 1 super-block a row (experts split across 2 ranks: I = 256)
+Q6R_ROWS = {2: Q6R_ROW, 1: Q6R_ROW1}
+
+
+def q6r_row_bytes(nsb: int) -> int:
+    """Q6R row bytes for nsb super-blocks: 210 nsb rounded up to 16 (16-byte loads)."""
+    return (210 * nsb + 15) // 16 * 16
 
 
 def enabled() -> bool:
@@ -29,38 +36,41 @@ def enabled() -> bool:
 
 
 def repack_q6k_down(w: torch.Tensor) -> torch.Tensor:
-    """Q6_K expert rows of 2 super-blocks [E, N, 420] -> Q6R [E, N, 432]:
-    [ql|qh sb0 (192)][ql|qh sb1][scales sb0 (16)][scales sb1][d sb0][d sb1][pad 12]."""
+    """Q6_K expert rows of nsb (1 or 2) super-blocks [E, N, 210 nsb] -> Q6R [E, N, q6r_row_bytes(nsb)]:
+    [ql|qh sb0 (192)][ql|qh sb1][scales sb0 (16)][scales sb1][d sb0][d sb1][pad] (432 / 224 B)."""
     E, N, B = w.shape
-    assert B == 420, B
-    v = w.view(E, N, 2, 210)
+    assert B in (210, 420), B
+    nsb = B // 210
+    v = w.view(E, N, nsb, 210)
+    pad = q6r_row_bytes(nsb) - 210 * nsb
     return torch.cat(
         [
-            v[..., :192].reshape(E, N, 384),
-            v[..., 192:208].reshape(E, N, 32),
-            v[..., 208:210].reshape(E, N, 4),
-            torch.zeros(E, N, 12, dtype=w.dtype, device=w.device),
+            v[..., :192].reshape(E, N, 192 * nsb),
+            v[..., 192:208].reshape(E, N, 16 * nsb),
+            v[..., 208:210].reshape(E, N, 2 * nsb),
+            torch.zeros(E, N, pad, dtype=w.dtype, device=w.device),
         ],
         dim=-1,
     ).contiguous()
 
 
 def unpack_q6r(w: torch.Tensor) -> torch.Tensor:
-    """Q6R rows [..., 432] -> Q6_K rows [..., 420] (for the prefill path)."""
-    lead = w.shape[:-1]
-    w = w.reshape(-1, Q6R_ROW)
-    qlqh = w[:, :384].reshape(-1, 2, 192)
-    sc = w[:, 384:416].reshape(-1, 2, 16)
-    d = w[:, 416:420].reshape(-1, 2, 2)
-    return torch.cat([qlqh, sc, d], dim=-1).reshape(*lead, 420)
+    """Q6R rows [..., 432 / 224] -> Q6_K rows [..., 420 / 210] (for the fallback paths)."""
+    lead, rb = w.shape[:-1], w.shape[-1]
+    nsb = 2 if rb == Q6R_ROW else 1
+    w = w.reshape(-1, rb)
+    qlqh = w[:, : 192 * nsb].reshape(-1, nsb, 192)
+    sc = w[:, 192 * nsb : 208 * nsb].reshape(-1, nsb, 16)
+    d = w[:, 208 * nsb : 210 * nsb].reshape(-1, nsb, 2)
+    return torch.cat([qlqh, sc, d], dim=-1).reshape(*lead, 210 * nsb)
 
 
 def is_q6r(w2, qtype2: int) -> bool:
-    return qtype2 == 14 and w2.shape[-1] == Q6R_ROW
+    return qtype2 == 14 and w2.shape[-1] in (Q6R_ROW, Q6R_ROW1)
 
 
 def _type2(w2, qtype2: int) -> int:
-    return Q6R if qtype2 == 14 and w2.shape[2] == Q6R_ROW else qtype2
+    return Q6R if is_q6r(w2, qtype2) else qtype2
 
 
 @cache_once
@@ -75,7 +85,9 @@ def _module() -> Module:
 def moe_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
     if not enabled():
         return False
-    if qtype2 == 14 and w2.shape[2] == Q6R_ROW:
+    if is_q6r(w2, qtype2):
+        # experts whole on this rank (I = 512) or split across 2 ranks (I = 256)
+        I = w1.shape[1] // 2
         return (
             qtype1 in (12, 13)
             and x.dtype == torch.float16
@@ -83,7 +95,8 @@ def moe_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
             and 0 < x.shape[0] <= MAX_TOKENS
             and x.is_contiguous()
             and x.shape[1] == 2048
-            and w1.shape[1] == 1024
+            and I in (256, 512)
+            and w2.shape[2] == q6r_row_bytes(I // 256)
             and w1.shape[2] == 8 * _TYPES[qtype1]
             and w2.shape[1] == 2048
         )
@@ -100,7 +113,8 @@ def moe_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
         and w2.is_contiguous()
         and K // 256 in (2, 4, 8)
         and K % 256 == 0
-        and I == 512
+        and I in (256, 512)
+        and (qtype2 != 14 or I == 512)
         and 0 < x.shape[0] and w1.dim() == 3
         and w1.shape[2] == K // 256 * _TYPES[qtype1]
         and w2.shape[1] == K
@@ -202,17 +216,16 @@ def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
         return False
     K, I2, N = x.shape[1], w1.shape[1], w2.shape[1]
     I = I2 // 2
-    b2 = 216 if t2 == Q6R else _TYPES[t2]
     return (
         K % 256 == 0
         and I % 256 == 0
         and N == K
         and N % 256 == 0
-        and (t2 != Q6R or I == 512)
+        and (t2 != Q6R or I in (256, 512))
         and w1.is_contiguous()
         and w2.is_contiguous()
         and w1.shape[2] == K // 256 * _TYPES[qtype1]
-        and w2.shape[2] == I // 256 * b2
+        and w2.shape[2] == (q6r_row_bytes(I // 256) if t2 == Q6R else I // 256 * _TYPES[t2])
         and w1.shape[0] == w2.shape[0]
     )
 

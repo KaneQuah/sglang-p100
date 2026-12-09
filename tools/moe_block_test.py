@@ -1,7 +1,10 @@
 """Pascal fused MoE block (sglang.srt.pascal.moe_block) vs an fp32 reference on
 real Qwen4 UD-Q4_K_XL weights, plus timing against the current per-op path.
 
-  gpu.sh lever-6 $PY tools/moe_block_test.py [layers] [--bench]
+  gpu.sh lever-6 $PY tools/moe_block_test.py [layers] [--bench] [--split]
+
+--split: experts split across the 2 ranks by rows (--ep-size 1: every rank holds all 256
+experts with gate/up rows and down columns rank * 256 .. + 256) instead of EP halves.
 """
 
 import os
@@ -42,15 +45,25 @@ def deq(t, arr):
     return torch.from_numpy(dequantize(arr, t.tensor_type).astype(np.float32))
 
 
+SPLIT = "--split" in sys.argv
+_TS = {12: 144, 13: 176, 14: 210}
+
+
 def load_layer(L, rank=0, ep=2):
-    E = 256 // ep
-    e0 = rank * E
+    E = 256 if SPLIT else 256 // ep
+    e0 = 0 if SPLIT else rank * E
     tg, g = raw(f"blk.{L}.ffn_gate_exps.weight")
     tu, u = raw(f"blk.{L}.ffn_up_exps.weight")
     td, dn = raw(f"blk.{L}.ffn_down_exps.weight")
-    w1 = torch.from_numpy(np.ascontiguousarray(np.concatenate([g[e0 : e0 + E], u[e0 : e0 + E]], axis=1))).to(dev)
-    w2 = torch.from_numpy(np.ascontiguousarray(dn[e0 : e0 + E])).to(dev)
     type1, type2 = int(tg.tensor_type), int(td.tensor_type)
+    if SPLIT:
+        ri = slice(rank * 256, rank * 256 + 256)
+        B2 = _TS[type2]
+        w1 = torch.from_numpy(np.ascontiguousarray(np.concatenate([g[:, ri], u[:, ri]], axis=1))).to(dev)
+        w2 = torch.from_numpy(np.ascontiguousarray(dn[:, :, rank * B2 : rank * B2 + B2])).to(dev)
+    else:
+        w1 = torch.from_numpy(np.ascontiguousarray(np.concatenate([g[e0 : e0 + E], u[e0 : e0 + E]], axis=1))).to(dev)
+        w2 = torch.from_numpy(np.ascontiguousarray(dn[e0 : e0 + E])).to(dev)
     if type2 == 14:
         w2 = repack_q6k_down(w2)
     _, rw = raw(f"blk.{L}.ffn_gate_inp.weight")
@@ -65,7 +78,7 @@ def load_layer(L, rank=0, ep=2):
     sdk = sd.reshape(2048, 16, 34)[:, rank * 8 : rank * 8 + 8].reshape(2048, -1)
     sh_dn = q8r(sdk, 8)
     W = dict(
-        w1=w1, w2=w2, type1=type1, type2=type2, e0=e0, E=E,
+        w1=w1, w2=w2, type1=type1, type2=type2, e0=e0, E=E, rank=rank,
         rw=torch.from_numpy(np.asarray(rw, dtype=np.float32)).reshape(256, 2048).to(dev).half(),
         sgw=torch.from_numpy(np.asarray(sgw, dtype=np.float32)).reshape(2048).to(dev).half(),
         sh_gu=sh_gu, sh_dn=sh_dn,
@@ -77,7 +90,7 @@ def load_layer(L, rank=0, ep=2):
     return W
 
 
-def reference(W, x, ntok=None):
+def reference(W, x, ntok=None, shared=True):
     xf = x.float()
     T = x.shape[0]
     tn = T if ntok is None else ntok
@@ -96,10 +109,16 @@ def reference(W, x, ntok=None):
                 tg, g = W["g"]
                 tu, u = W["u"]
                 td, d = W["d"]
-                cache[e] = (deq(tg, g[e]).to(dev), deq(tu, u[e]).to(dev), deq(td, d[e]).to(dev))
+                G, U, D = deq(tg, g[e]).to(dev), deq(tu, u[e]).to(dev), deq(td, d[e]).to(dev)
+                if SPLIT:  # this rank's rows of gate / up and columns of down
+                    ri = slice(W["rank"] * 256, W["rank"] * 256 + 256)
+                    G, U, D = G[ri], U[ri], D[:, ri]
+                cache[e] = (G, U, D)
             G, U, D = cache[e]
             h = torch.nn.functional.silu(G @ xf[t]) * (U @ xf[t])
             out[t] += tw[t, k] * (D @ h)
+        if not shared:
+            continue
         hs = torch.nn.functional.silu(W["sg_f"] @ xf[t]) * (W["su_f"] @ xf[t])
         out[t] += torch.sigmoid(W["sgw"].float() @ xf[t]) * (W["sd_f"] @ hs)
     return out, ti
@@ -150,6 +169,18 @@ def main():
                     err = ((got - ref).norm() / ref.norm()).item()
                     worst = max(worst, err)
                     print(f"L{L} rank{rank} T{T} fused={fused} types {W['type1']}/{W['type2']} rel err {err:.2e}")
+                # per-op routed kernel (MTP draft layer, > 4 rows) vs the routed-only reference
+                if True:
+                    lg = (x.float() @ W["rw"].float().T).half().float()
+                    tw, ti = torch.topk(torch.softmax(lg, -1), 8, -1)
+                    tw = (tw / tw.sum(-1, keepdim=True)).float().contiguous()
+                    loc = ti - W["e0"]
+                    loc = torch.where((loc >= 0) & (loc < W["E"]), loc, -1).int().contiguous()
+                    rr, _ = reference(W, x, shared=False)
+                    go = moe_gguf(x, W["w1"], W["w2"], tw, loc, W["type1"], W["type2"]).float()
+                    e2 = ((go - rr).norm() / rr.norm()).item()
+                    worst = max(worst, e2)
+                    print(f"L{L} rank{rank} T{T} per-op moe_gguf rel err {e2:.2e}")
                 # padded rows: only the first row is real
             if T == 4:
                 nt = torch.tensor([1], dtype=torch.int32, device=dev)

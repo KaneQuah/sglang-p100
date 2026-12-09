@@ -51,12 +51,14 @@ No Pascal-specific flags are needed. Useful ones for agent serving:
 # stays block-quantized in pinned host RAM, gathered over UVA)
 NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
   --model-path model-00001-of-00002.gguf --tokenizer-path <dir with tokenizer + config.json> \
-  --load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 2 \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1 \
   --language-model-only --ple-offload-embedding --mem-fraction-static 0.90 \
   --chunked-prefill-size 4096 --max-mamba-cache-size 40 --cuda-graph-max-bs-decode 16
 ```
 
-`--ep-size` must equal `--tp` (Q5_K down rows cannot be TP-split).
+`--ep-size 1` splits every expert across the cards (gate/up rows and down columns: each card's half of a
+down row is one super-block), so both cards do the same work for every token. `--ep-size 2` (128 whole
+experts a card) also works; the busier card then holds the other at each MoE all-reduce (~17 us median).
 `--max-mamba-cache-size 40` allows 8 running requests (5 state slots each);
 more slots take KV memory. `NCCL_P2P_LEVEL=PHB` lets NCCL use P2P between
 cards on CPU root ports. `SGLANG_QWEN4_GGUF_HOST_EMBED=1` keeps the IQ4_NL
@@ -133,6 +135,7 @@ aggregate tok/s with prefill included; two-needle test at 9k passes plain and MT
 | CUDA QSA sparse-attention prefill (`sparse_prefill.py`); GDN chunk tiles; chunk 4096 | Triton chunk prefill (24 -> 5.5 ms a layer) | read 878 -> 1146 tok/s | `SGLANG_PASCAL_SPARSE_PREFILL=0` |
 | fp16x2 (HFMA2) expert dot products in the MoE block: weights decoded once to half2 integers, shared by the rows, fp32 sums every 16 (rel err 2e-4 -> 1.7e-3) | fp32 dequant + FMA per row | MTP prose 118.3 -> 123.3, code 132.3 -> 139.8, plain 96.6 -> 98.4 | `SGLANG_PASCAL_MOE_BLOCK_H2=0` |
 | fp16 tiles + HFMA2 in the grouped MoE prefill, now default | fp32 FMA tiles | read 1137 -> 1192 tok/s | `SGLANG_PASCAL_MOE_PF_F16=0` |
+| Experts split across the cards (`--ep-size 1`): all MoE kernels take 256-wide expert halves (Q6_K down rows repacked to 224 B) | 128 whole experts a card (`--ep-size 2`) | plain 98.6 -> 102.5; MTP prose 124.4 -> 127.2, code 133.5 -> 131.7; MTP 4 / 8 chats (code) 205 -> 223 / 252 -> 266 | `--ep-size 2` |
 
 Tried and dropped (measured): data-parallel attention (`--attn-dp-size 2`, plain
 -25%, read -39%); batched MoE grouped by expert (2.5-3x slower: the kernel is
