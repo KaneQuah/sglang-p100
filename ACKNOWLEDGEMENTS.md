@@ -10,7 +10,7 @@ we borrowed are listed below. Results and the run recipe are in
 
 | Component | What it is here | License |
 |---|---|---|
-| [SGLang](https://github.com/sgl-project/sglang) (sgl-project) | The whole engine: server, scheduler, RadixAttention prefix cache, speculative decoding (EAGLE/NEXTN), GGUF loader, model code. Forked at upstream commit `ed38c9b`; the first commit of this history is that upstream tree, imported as one commit. | Apache-2.0, [LICENSE](LICENSE) |
+| [SGLang](https://github.com/sgl-project/sglang) (sgl-project) | The whole engine: server, scheduler, RadixAttention prefix cache, speculative decoding (EAGLE/NEXTN), GGUF loader, model code. Forked at upstream commit `ed38c9b`; the `p100` branch is upstream's history plus the port's commits on top. | Apache-2.0, [LICENSE](LICENSE) |
 
 Everything under `python/sglang/srt/pascal/`, the `*_pascal*` kernels under
 `python/sglang/kernels/jit/csrc/`, `test/manual/pascal_*`, `tools/`, `docs/pascal/` and the
