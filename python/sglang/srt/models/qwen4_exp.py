@@ -1295,7 +1295,16 @@ def _gather_gguf_rows_from_host_any_kernel(
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0).to(tl.int64)
     table = table_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
     d = tl.arange(0, EMBED_DIM)
-    vals = _pascal_dequant_tile(table, local_idx * row_bytes, d, in_range & (d < EMBED_DIM), lut_ptr, QTYPE)
+    m = in_range & (d < EMBED_DIM)
+    if QTYPE == 30 or QTYPE == 1:  # BF16 / F16 rows
+        p = table + local_idx * row_bytes + 2 * d
+        u = (tl.load(p, mask=m, other=0).to(tl.uint32) | (tl.load(p + 1, mask=m, other=0).to(tl.uint32) << 8))
+        if QTYPE == 30:
+            vals = (u << 16).to(tl.float32, bitcast=True)
+        else:
+            vals = u.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    else:
+        vals = _pascal_dequant_tile(table, local_idx * row_bytes, d, m, lut_ptr, QTYPE)
     vals = tl.where(in_range, vals, 0.0)
     tl.store(output_ptr + row_id.to(tl.int64) * EMBED_DIM + d, vals.to(tl.float16))
 
@@ -1338,6 +1347,8 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
     def _load_qweight(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         start = self.shard_indices.org_vocab_start_index
         end = self.shard_indices.org_vocab_end_index
+        if loaded_weight.dtype != torch.uint8:  # BF16 / F16 table: keep its raw bytes
+            loaded_weight = loaded_weight.contiguous().view(torch.uint8)
         rows_total, row_bytes = loaded_weight.shape
         table = torch.zeros(
             (end - start, row_bytes), dtype=torch.uint8, pin_memory=True
@@ -1362,7 +1373,9 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
         from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as _gk
 
         if self.host_table is None or (
-            self.table_type not in _GGUF_HOST_ROW_BYTES and self.table_type not in _gk.SUPPORTED
+            self.table_type not in _GGUF_HOST_ROW_BYTES
+            and self.table_type not in _gk.SUPPORTED
+            and self.table_type not in (1, 30)
         ):
             raise RuntimeError(
                 f"GGUF PLE host table not loaded or type {self.table_type} unsupported"

@@ -197,6 +197,9 @@ def qwen4exp_gguf_weights(
     # the GGUF iterator names split experts model.layers.{blk}.mlp.experts.*
     mtp_experts = f"model.layers.{getattr(tc, 'mtp_source_layer', tc.num_hidden_layers)}.mlp.experts."
     qtypes: Dict[str, int] = {}
+    # linear-attention out_proj whose quant blocks span value heads (IQ4_XS etc., block 256 >
+    # head dim 128): columns cannot be un-reordered packed, so these load as fp16
+    out_f16: set = set()
     pending_idx: Dict[str, Dict[str, torch.Tensor]] = {}
 
     splits = {
@@ -237,6 +240,13 @@ def qwen4exp_gguf_weights(
                     continue
                 if any(d in base + "." for d in _DENSE):
                     continue
+                if reorder and ".linear_attn.out_proj" in base and int(t) not in (_F16, _BF16):
+                    import gguf as _gg
+
+                    if dv % _gg.GGML_QUANT_SIZES[_gg.GGMLQuantizationType(int(t))][0]:
+                        out_f16.add(base)
+                        yield name, torch.tensor(_F16)
+                        continue
                 yield name, (torch.tensor(_F16) if int(t) == _BF16 else t)
             continue
 
@@ -269,6 +279,8 @@ def qwen4exp_gguf_weights(
             name = base + suffix
         elif quantized and qtypes.get(base) == _BF16:
             t = _to_fp16(t, _BF16)
+        elif quantized and base in out_f16:
+            t = _to_fp16(t, qtypes[base])
 
         pieces = [(None, t)]
         stem = None
@@ -297,7 +309,7 @@ def qwen4exp_gguf_weights(
                     qk = 2 * num_k * dk
                     x = torch.cat([x[:qk], _untile(x[qk:], 0, num_k, r, dv)], dim=0)
                 elif ".out_proj." in n:
-                    if quantized:
+                    if quantized and base not in out_f16 and qtypes[base] != _BF16:
                         x = _untile_quant_cols(x, qtypes[base], num_k, r, dv)
                     else:
                         x = _untile(x, 1, num_k, r, dv)

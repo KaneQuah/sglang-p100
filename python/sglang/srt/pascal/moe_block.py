@@ -27,6 +27,19 @@ logger = logging.getLogger(__name__)
 
 MAX_ROWS = 4
 _PAIRS = {(12, 13): 0, (12, 114): 1, (13, 114): 2, (13, 13): 3, (12, 12): 4}
+# lane-8 formats (IQ*, Q8_0, IQ4_NL, raw Q6_K): the kL8 kernels decode them with the type read at
+# run time, paired with each other or with Q4_K / Q5_K (/ Q6R down) on the other side (fp32 only)
+_L8 = frozenset((8, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29))
+_L8_PAIRS = {("L", "L"): 5, ("L", 12): 6, ("L", 13): 7, ("L", 114): 8, (12, "L"): 9, (13, "L"): 10}
+_L8_PAIR = 5
+
+
+def _pair(t1: int, t2: int):
+    a = "L" if t1 in _L8 else t1
+    b = "L" if t2 in _L8 else t2
+    if "L" in (a, b):
+        return _L8_PAIRS.get((a, b))
+    return _PAIRS.get((t1, t2))
 _SCR_FLOATS = 4 * 256 * 2 + 16 + 4 * 8 * 512
 
 
@@ -67,7 +80,7 @@ class _DevState:
         self.scr = torch.zeros(_SCR_FLOATS, dtype=torch.float32, device=dev)
         # one barrier counter per (type pair, row bucket): a counter's launches
         # must all use the same grid
-        self.ctr = torch.zeros(len(_PAIRS) * 4, dtype=torch.int64, device=dev)
+        self.ctr = torch.zeros((len(_PAIRS) + len(_L8_PAIRS)) * 4, dtype=torch.int64, device=dev)
         self.ntok = torch.zeros(1, dtype=torch.int32, device=dev)
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
         self.grid: dict = {}
@@ -117,11 +130,11 @@ def run(
     use_ntok = ntok is not None
     nt = ntok if use_ntok else st.ntok
     fused = _fused() if _MODE is None else _MODE
-    h2 = _h2()
+    h2 = _h2() if _pair(type1, t2) < _L8_PAIR else 0  # the lane-8 kernels are fp32 only
     split = int(w1.shape[1] == 512)  # experts split across 2 ranks (I = 256 here)
     grid = st.grid_for(type1, t2, mt, h2, split) if fused == 1 else 2 * st.sms
     # fp16x2 (HFMA2) dot products: bit 4 of the mode; own barrier counter (own grid)
-    ci = (_PAIRS[(type1, t2)] * 2 + (mt == 4)) * 2 + h2
+    ci = (_pair(type1, t2) * 2 + (mt == 4)) * 2 + h2
     _module().run(
         x, router_w, sgate_w.reshape(-1), sh_gu, sh_down, w1, w2, nt, st.scr,
         st.ctr[ci : ci + 1], out, type1, t2, e0, int(use_ntok), grid, int(fused) | (h2 << 4),
@@ -131,7 +144,7 @@ def run(
 
 def supported_types(type1: int, type2: int, w2: torch.Tensor) -> bool:
     t2 = 114 if (type2 == 14 and w2.shape[2] in (432, 224)) else type2
-    return (type1, t2) in _PAIRS
+    return _pair(type1, t2) is not None
 
 
 def _block_plan(block):

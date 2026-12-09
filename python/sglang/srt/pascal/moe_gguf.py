@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MAX_TOKENS = int(os.environ.get("SGLANG_PASCAL_MOE_MAX_TOKENS", "64"))
-_TYPES = {12: 144, 13: 176, 14: 210}
+_TYPES = {12: 144, 13: 176, 14: 210, 8: 272, 20: 144, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 22: 82, 23: 136, 29: 56}
 Q6R = 114  # Q6_K down rows repacked for 16-byte loads (repack_q6k_down)
 Q6R_ROW = 432  # 2 super-blocks a row (expert I = 512 on this rank)
 Q6R_ROW1 = 224  # 1 super-block a row (experts split across 2 ranks: I = 256)
@@ -89,7 +89,7 @@ def moe_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
         # experts whole on this rank (I = 512) or split across 2 ranks (I = 256)
         I = w1.shape[1] // 2
         return (
-            qtype1 in (12, 13)
+            qtype1 in _TYPES
             and x.dtype == torch.float16
             and x.dim() == 2
             and 0 < x.shape[0] <= MAX_TOKENS
@@ -144,7 +144,7 @@ def _module_mv() -> Module:
     return load_jit(
         "gguf_q6r_mv",
         cuda_files=["moe/gguf_moe_pascal.cuh"],
-        cuda_wrappers=[("run", "gguf_q6r_mv_run")],
+        cuda_wrappers=[("run", "gguf_q6r_mv_run"), ("l8", "gguf_l8_mv_run")],
     )
 
 
@@ -168,6 +168,33 @@ def unpack_q6r_dense(w: torch.Tensor) -> torch.Tensor:
 
 
 _SM_BLOCKS: dict = {}
+
+
+L8_TYPES = frozenset((8, 16, 17, 18, 19, 20, 21, 22, 23, 29))
+
+
+def l8_mv_supported(x: torch.Tensor, quant_type: int) -> bool:
+    M, K = x.shape
+    return (
+        quant_type in L8_TYPES and x.dtype == torch.float16 and 0 < M <= 16 and K % 256 == 0
+        and min(M, 4) * K * 9 // 2 <= 48 * 1024 and enabled()
+    )
+
+
+def l8_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
+    """x [M, K] fp16 @ dequant(w[:rows]).T for IQ / Q8_0 / IQ4_NL rows; 4 columns per pass."""
+    dev = x.device
+    blocks = _SM_BLOCKS.get(dev)
+    if blocks is None:
+        mult = int(os.environ.get("SGLANG_PASCAL_Q6R_MV_BLOCKS_PER_SM", "2"))
+        blocks = _SM_BLOCKS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count * mult
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    m = x.shape[0]
+    y = torch.empty((m, rows), dtype=x.dtype, device=dev)
+    for s in range(0, m, 4):
+        _module_mv().l8(x[s : s + 4], w, y[s : s + 4], quant_type, blocks)
+    return y
 
 
 def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
@@ -209,10 +236,10 @@ def _module_pf() -> Module:
 def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
     if not pf_enabled() or x.dtype != torch.float16 or x.dim() != 2 or w1.dim() != 3:
         return False
-    if qtype1 not in (12, 13):
+    if qtype1 not in _TYPES:
         return False
     t2 = _type2(w2, qtype2)
-    if t2 not in (12, 13, Q6R):
+    if t2 not in _TYPES and t2 != Q6R or t2 == 14:
         return False
     K, I2, N = x.shape[1], w1.shape[1], w2.shape[1]
     I = I2 // 2

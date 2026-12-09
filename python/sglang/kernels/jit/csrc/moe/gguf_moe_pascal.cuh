@@ -18,6 +18,8 @@
 
 #include <cuda_fp16.h>
 
+#include "gguf_iq_lane.cuh"
+
 #include <algorithm>
 #include <cstdint>
 
@@ -44,6 +46,37 @@ struct Fmt<14> {  // Q6_K: ql[128], qh[64], scales[16] (int8), d
   static constexpr int kSums = 4;
 };
 
+// ---- IQ, Q8_0 and IQ4_NL experts (gguf_iq_lane.cuh): lane l takes the 8 consecutive
+// columns 8l .. 8l + 7 of a 256-column super-block. Signs are applied to x (sign-bit XOR),
+// so the dot is unsigned bytes times float x, then the per-group affine map.
+using gguf_iq::is_lane8;
+#define L8FMT(TY)                                              \
+  template <>                                                  \
+  struct Fmt<TY> {                                             \
+    static constexpr int kBytes = gguf_iq::sb_bytes<TY>();     \
+    static constexpr int kSums = 1;                            \
+  };
+L8FMT(8) L8FMT(20) L8FMT(16) L8FMT(17) L8FMT(18) L8FMT(19) L8FMT(21) L8FMT(22) L8FMT(23) L8FMT(29)
+#undef L8FMT
+
+// sum_k byte_k(w) * (x_k with sign bit k of s flipped), over 4 bytes; bit 0 of s = k 0
+__device__ __forceinline__ float dot4s(uint32_t w, uint32_t s, const float* x, float a) {
+  using gguf_iq::ubyte_f;
+  a = fmaf(ubyte_f<0>(w), __int_as_float(__float_as_int(x[0]) ^ ((s << 31) & 0x80000000u)), a);
+  a = fmaf(ubyte_f<1>(w), __int_as_float(__float_as_int(x[1]) ^ ((s << 30) & 0x80000000u)), a);
+  a = fmaf(ubyte_f<2>(w), __int_as_float(__float_as_int(x[2]) ^ ((s << 29) & 0x80000000u)), a);
+  return fmaf(ubyte_f<3>(w), __int_as_float(__float_as_int(x[3]) ^ ((s << 28) & 0x80000000u)), a);
+}
+
+// dot of lane's 8 weights of super-block sb with x[0:8]; xsum = sum x[0:8]
+template <int TY>
+__device__ __forceinline__ float lane8_dot(const uint8_t* __restrict__ sb, int lane, const float (&x)[8], float xsum) {
+  const gguf_iq::L8 r = gguf_iq::lane8_raw<TY>(sb, lane >> 2, lane & 3);
+  float a = dot4s(r.w0, r.s, x, 0.f);
+  a = dot4s(r.w1, r.s >> 4, x + 4, a);
+  return fmaf(r.f, a, r.c * xsum);
+}
+
 // Column (0..255) within a super-block of this lane's i-th weight (i < 8).
 template <int TY>
 __device__ __forceinline__ int lane_col(int lane, int i) {
@@ -63,7 +96,13 @@ struct LaneX {
   float x[8];
   float s[Fmt<TY>::kSums];
   __device__ __forceinline__ void load(const float* __restrict__ xs, int lane) {
-    if constexpr (TY == 14) {
+    if constexpr (is_lane8<TY>()) {
+      const float4 a = *reinterpret_cast<const float4*>(xs + 8 * lane);
+      const float4 b = *reinterpret_cast<const float4*>(xs + 8 * lane + 4);
+      x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+      x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+      s[0] = ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w));
+    } else if constexpr (TY == 14) {
       const int n = lane >> 4, j = lane & 15;
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
@@ -113,7 +152,9 @@ __device__ __forceinline__ float dot4(uint32_t v, const float* x) {
 template <int TY>
 __device__ __forceinline__ float sb_dot(const uint8_t* __restrict__ sb, int lane, const float (&x)[8],
                                         const float (&xs)[Fmt<TY>::kSums]) {
-  if constexpr (TY == 12 || TY == 13) {
+  if constexpr (is_lane8<TY>()) {
+    return lane8_dot<TY>(sb, lane, x, xs[0]);
+  } else if constexpr (TY == 12 || TY == 13) {
     const int q = lane >> 3, s = lane & 7;
     const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(sb));
     constexpr int QS = TY == 12 ? 16 : 48;
@@ -599,6 +640,58 @@ __global__ void __launch_bounds__(kWarps * 32) q6r_mv_kernel(
   }
 }
 
+// Dense mat-vec for lane-8 formats (IQ*, Q8_0, IQ4_NL): y [M, N] = x [M, K] @ dequant(w)^T, M <= MT <= 4.
+// One warp a row (grid-strided), lane l decodes the group of 8 columns 32 sb + l of each super-block once
+// for all M rows. x staged fp32 with 4 floats of pad every 4 groups (distinct banks per warp phase).
+__device__ __forceinline__ int l8x_pos(int G) { return 8 * G + 4 * (G >> 2); }
+template <int TY, int MT>
+__global__ void __launch_bounds__(kWarps * 32) l8_mv_kernel(
+    const __half* __restrict__ x, const uint8_t* __restrict__ w, __half* __restrict__ y, int M, int N, int K,
+    long ldx, long ldy, long rb) {
+  extern __shared__ __align__(16) float xs[];
+  const int KP = l8x_pos(K / 8);  // floats a staged row
+  for (int i = threadIdx.x; i < MT * (K / 4); i += blockDim.x) {
+    const int m = i / (K / 4), c = i % (K / 4);
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (m < M) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + m * ldx + 4 * c);
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      v = make_float4(a.x, a.y, b.x, b.y);
+    }
+    *reinterpret_cast<float4*>(xs + m * KP + l8x_pos(c >> 1) + 4 * (c & 1)) = v;
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int nsb = K / 256;
+  for (int r = blockIdx.x * kWarps + warp; r < N; r += gridDim.x * kWarps) {
+    const uint8_t* row = w + (long)r * rb;
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+      const gguf_iq::L8 q = gguf_iq::lane8_raw<TY>(row + sb * gguf_iq::sb_bytes<TY>(), lane >> 2, lane & 3);
+      const int xo = l8x_pos(32 * sb + lane);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        const float4 a0 = *reinterpret_cast<const float4*>(xs + m * KP + xo);
+        const float4 a1 = *reinterpret_cast<const float4*>(xs + m * KP + xo + 4);
+        const float xv0[4] = {a0.x, a0.y, a0.z, a0.w}, xv1[4] = {a1.x, a1.y, a1.z, a1.w};
+        float d = dot4s(q.w0, q.s, xv0, 0.f);
+        d = dot4s(q.w1, q.s >> 4, xv1, d);
+        const float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
+        acc[m] += fmaf(q.f, d, q.c * xsum);
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      const float v = warp_sum(acc[m]);
+      if (lane == 0 && m < M) y[m * ldy + r] = __float2half(v);
+    }
+  }
+}
+
 template <int TY>
 inline void launch_gate_up(int nsb, const __half* x, const uint8_t* w, const int32_t* ids, float* h, int routes,
                            int topk, int I, long eb, int rb, cudaStream_t st) {
@@ -619,8 +712,9 @@ inline void launch_down(int nsb, const float* h, const uint8_t* w, const int32_t
   const dim3 grid((N + kWarps * kDownRows - 1) / (kWarps * kDownRows), tokens);
 #define DN(NSB) down_kernel<TY, NSB><<<grid, kWarps * 32, 0, st>>>(h, w, ids, wts, out, topk, N, eb, rb)
   switch (nsb) {
+    case 1: DN(1); break;
     case 2: DN(2); break;
-    default: CHECK_HOST(false) << "gguf_moe_pascal: I must be 512";
+    default: CHECK_HOST(false) << "gguf_moe_pascal: I must be 256 or 512";
   }
 #undef DN
 }
@@ -657,10 +751,18 @@ inline void gguf_moe_pascal_run(
   CHECK_HOST(RT_s.unwrap() == (int64_t)T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pascal: shapes";
   CHECK_HOST(N == K && K % 256 == 0 && (I == 512 || I == 256) && topk <= kMaxTopk)
       << "gguf_moe_pascal: K % 256, I == 512 or 256, topk <= 8";
-  auto bytes = [](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : ty == 14 ? 210 : 0; };
+  auto bytes = [](int64_t ty) -> int64_t {
+    switch (ty) {
+      case 12: return Fmt<12>::kBytes; case 13: return Fmt<13>::kBytes; case 14: return Fmt<14>::kBytes;
+      case 8: return Fmt<8>::kBytes; case 20: return Fmt<20>::kBytes; case 16: return Fmt<16>::kBytes;
+      case 17: return Fmt<17>::kBytes; case 18: return Fmt<18>::kBytes; case 19: return Fmt<19>::kBytes;
+      case 21: return Fmt<21>::kBytes; case 22: return Fmt<22>::kBytes; case 23: return Fmt<23>::kBytes;
+      case 29: return Fmt<29>::kBytes; default: return 0;
+    }
+  };
   // Q6R (114): 210 bytes a super-block rounded up to 16 per row (432 / 224)
   const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
-  CHECK_HOST(bytes(type1) && b2 && type1 != 114) << "gguf_moe_pascal: Q4_K / Q5_K / Q6_K (Q6R down) only";
+  CHECK_HOST(bytes(type1) && b2 && type1 != 114) << "gguf_moe_pascal: unsupported expert type";
   CHECK_HOST(!(type2 == 14 && I != 512)) << "gguf_moe_pascal: raw Q6_K down needs I == 512";
   CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2)
       << "gguf_moe_pascal: packed row size";
@@ -684,9 +786,10 @@ inline void gguf_moe_pascal_run(
     else { if (type1 == 12) GUW(12, 4); else GUW(13, 4); }
 #undef GUW
   } else switch (type1) {
-    case 12: launch_gate_up<12>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
-    case 13: launch_gate_up<13>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
-    default: launch_gate_up<14>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
+#define GUT(TY) case TY: launch_gate_up<TY>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
+    GUT(12) GUT(13) GUT(14) GUT(8) GUT(20) GUT(16) GUT(17) GUT(18) GUT(19) GUT(21) GUT(22) GUT(23) GUT(29)
+#undef GUT
+    default: CHECK_HOST(false) << "gguf_moe_pascal: gate/up type";
   }
   if (wide2) {
 #define DW(TY, S)                                                                                      \
@@ -696,10 +799,44 @@ inline void gguf_moe_pascal_run(
     else { if (type2 == 12) DW(12, 1); else if (type2 == 13) DW(13, 1); else DW(114, 1); }
 #undef DW
   } else switch (type2) {
-    case 12: launch_down<12>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
-    case 13: launch_down<13>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
-    default: launch_down<14>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
+#define DNT(TY) case TY: launch_down<TY>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
+    DNT(14) DNT(8) DNT(20) DNT(16) DNT(17) DNT(18) DNT(19) DNT(21) DNT(22) DNT(23) DNT(29)
+#undef DNT
+    default: CHECK_HOST(false) << "gguf_moe_pascal: down type";
   }
+  CHECK_CUDA(cudaGetLastError());
+}
+
+/// y [M, N] = x [M, K] @ dequant(w[:N])^T for a lane-8 GGUF type; M <= 4, K % 256 == 0.
+inline void gguf_l8_mv_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView y, int64_t type,
+                           int64_t blocks) {
+  using namespace host;
+  using namespace gguf_moe_pascal;
+  auto device = SymbolicDevice{};
+  auto M_s = SymbolicSize{"M"}, K_s = SymbolicSize{"K"}, N_s = SymbolicSize{"N"}, W_s = SymbolicSize{"Nw"};
+  auto RB = SymbolicSize{"rb"}, LX = SymbolicSize{"ldx"}, LY = SymbolicSize{"ldy"};
+  TensorMatcher({M_s, K_s}).with_strides({LX, 1}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(x);
+  TensorMatcher({W_s, RB}).with_dtype<uint8_t>().with_device(device).verify(w);
+  TensorMatcher({M_s, N_s}).with_strides({LY, 1}).with_dtype<fp16_t>().with_device(device).verify(y);
+  const int M = (int)M_s.unwrap(), K = (int)K_s.unwrap(), N = (int)N_s.unwrap();
+  const int sbb = gguf_iq::sb_bytes_rt((int)type);
+  CHECK_HOST(M >= 1 && M <= 4 && K % 256 == 0 && sbb && N <= (int)W_s.unwrap() && w.stride(1) == 1 &&
+             (long)RB.unwrap() >= (long)K / 256 * sbb)
+      << "gguf_l8_mv: 1 <= M <= 4, K % 256, lane-8 type, shapes";
+  const int MT = M == 1 ? 1 : M == 2 ? 2 : 4;
+  const size_t smem = (size_t)MT * (8 * (K / 8) + 4 * (K / 32)) * sizeof(float);
+  CHECK_HOST(smem <= 48 * 1024) << "gguf_l8_mv: x too large for smem";
+  const auto st = LaunchKernel::resolve_device(device.unwrap());
+  const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks, (N + kWarps - 1) / kWarps));
+  const auto* X = static_cast<const __half*>(x.data_ptr());
+  const auto* W = static_cast<const uint8_t*>(w.data_ptr());
+  auto* Y = static_cast<__half*>(y.data_ptr());
+  const long ldx = (long)LX.unwrap(), ldy = (long)LY.unwrap(), rb = (long)w.stride(0);
+#define LM(T, MM) l8_mv_kernel<T, MM><<<g, kWarps * 32, smem, st>>>(X, W, Y, M, N, K, ldx, ldy, rb)
+#define LT(T) case T: if (MT == 1) LM(T, 1); else if (MT == 2) LM(T, 2); else LM(T, 4); break;
+  switch (type) { LT(8) LT(20) LT(16) LT(17) LT(18) LT(19) LT(21) LT(22) LT(23) LT(29) }
+#undef LT
+#undef LM
   CHECK_CUDA(cudaGetLastError());
 }
 

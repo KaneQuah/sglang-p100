@@ -29,6 +29,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "gguf_iq_lane.cuh"
+
 namespace sglang {
 namespace gguf_moe_pf {
 
@@ -92,12 +94,17 @@ __device__ __forceinline__ float i2f(int x) { return __int_as_float(0x4B000000 |
 struct Raw {
   uint4 hdr, q, h;
   uint32_t s;
+  gguf_iq::L8 a, b;  // IQ / Q8_0 / IQ4_NL: the two groups of 8
 };
 
 template <int TY>
 __device__ __forceinline__ void load_raw(const uint8_t* __restrict__ row, int ks, Raw& r, int NSB) {
   const int k32 = ks >> 1, l0 = 16 * (ks & 1);
-  if constexpr (TY == 12 || TY == 13) {
+  if constexpr (gguf_iq::is_l8x<TY>()) {
+    const uint8_t* b = row + (k32 >> 3) * gguf_iq::sb_bytes<TY>();
+    r.a = gguf_iq::lane8_raw<TY>(b, k32 & 7, 2 * (ks & 1));
+    r.b = gguf_iq::lane8_raw<TY>(b, k32 & 7, 2 * (ks & 1) + 1);
+  } else if constexpr (TY == 12 || TY == 13) {
     constexpr int B = TY == 12 ? 144 : 176;
     const uint8_t* b = row + (k32 >> 3) * B;
     const int j = k32 & 7;
@@ -118,7 +125,13 @@ template <int TY>
 __device__ __forceinline__ void decode16(const Raw& r, int ks, float (&v)[16]) {
   const int k32 = ks >> 1, l0 = 16 * (ks & 1);
   const uint32_t qw[4] = {r.q.x, r.q.y, r.q.z, r.q.w};
-  if constexpr (TY == 12 || TY == 13) {
+  if constexpr (gguf_iq::is_l8x<TY>()) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      v[i] = gguf_iq::l8_val(r.a, i);
+      v[8 + i] = gguf_iq::l8_val(r.b, i);
+    }
+  } else if constexpr (TY == 12 || TY == 13) {
     const int j = k32 & 7;
     const float d = __half2float(__ushort_as_half((unsigned short)(r.hdr.x & 0xFFFF)));
     const float dmin = __half2float(__ushort_as_half((unsigned short)(r.hdr.x >> 16)));
@@ -383,10 +396,18 @@ inline void gguf_moe_pf_run(
   CHECK_HOST(K % 256 == 0 && I % 256 == 0 && I % 128 == 0 && N % BN == 0) << "gguf_moe_pf: K, I % 256, N % 256";
   CHECK_HOST(BT == 32 || BT == 64) << "gguf_moe_pf: bt 32 or 64";
   CHECK_HOST(MT_s.unwrap() >= (S + BT - 1) / BT + E) << "gguf_moe_pf: tiles scratch too small";
-  auto bytes = [](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : 0; };
+  auto bytes = [](int64_t ty) -> int64_t {
+    switch (ty) {
+      case 12: return 144; case 13: return 176; case 14: return 210;
+#define SB(T) case T: return gguf_iq::sb_bytes<T>();
+      SB(8) SB(20) SB(16) SB(17) SB(18) SB(19) SB(21) SB(22) SB(23) SB(29)
+#undef SB
+      default: return 0;
+    }
+  };
   // Q6R (114): 210 bytes a super-block, row rounded up to 16 (432 for I = 512, 224 for I = 256)
   const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
-  CHECK_HOST((type1 == 12 || type1 == 13) && b2) << "gguf_moe_pf: Q4_K / Q5_K gate_up, Q4_K / Q5_K / Q6R down";
+  CHECK_HOST(bytes(type1) && b2) << "gguf_moe_pf: unsupported expert type";
   CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2 && (type2 != 114 || I == 512 || I == 256))
       << "gguf_moe_pf: packed row size";
   if (T == 0) return;
@@ -408,16 +429,16 @@ inline void gguf_moe_pf_run(
   prep_kernel<<<1, 1024, 3 * E * sizeof(int), st>>>(ID, S, E, BT, L, P, TL, NT);
   const int maxT = (S + BT - 1) / BT + E;
   const dim3 g1(maxT, I / 128), g2(maxT, N / BN);
-  if (type1 == 12)
-    launch_gemm<12, 0, __half>(BT, h16, g1, st, X, K, W1, eb1, rb1, L, TL, NT, WT, H, I, K, I, topk);
-  else
-    launch_gemm<13, 0, __half>(BT, h16, g1, st, X, K, W1, eb1, rb1, L, TL, NT, WT, H, I, K, I, topk);
-  if (type2 == 12)
-    launch_gemm<12, 1, float>(BT, h16, g2, st, H, I, W2, eb2, rb2, L, TL, NT, WT, Y, N, I, I, topk);
-  else if (type2 == 13)
-    launch_gemm<13, 1, float>(BT, h16, g2, st, H, I, W2, eb2, rb2, L, TL, NT, WT, Y, N, I, I, topk);
-  else
-    launch_gemm<114, 1, float>(BT, h16, g2, st, H, I, W2, eb2, rb2, L, TL, NT, WT, Y, N, I, I, topk);
+  switch (type1) {
+#define G1(T) case T: launch_gemm<T, 0, __half>(BT, h16, g1, st, X, K, W1, eb1, rb1, L, TL, NT, WT, H, I, K, I, topk); break;
+    G1(12) G1(13) G1(14) G1(8) G1(20) G1(16) G1(17) G1(18) G1(19) G1(21) G1(22) G1(23) G1(29)
+#undef G1
+  }
+  switch (type2) {
+#define G2(T) case T: launch_gemm<T, 1, float>(BT, h16, g2, st, H, I, W2, eb2, rb2, L, TL, NT, WT, Y, N, I, I, topk); break;
+    G2(12) G2(13) G2(114) G2(8) G2(20) G2(16) G2(17) G2(18) G2(19) G2(21) G2(22) G2(23) G2(29)
+#undef G2
+  }
   sum_kernel<<<T, 256, 0, st>>>(Y, P, O, N, topk);
   CHECK_CUDA(cudaGetLastError());
 }

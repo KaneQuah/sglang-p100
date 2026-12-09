@@ -422,6 +422,7 @@ def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: tor
 FUSED_MAX_M = 24
 # Q4_K, Q5_K, Q6_K, IQ4_NL: dense M<=16 mat-vec through the CUDA vecdot kernel.
 _VEC_CUDA_TYPES = {12, 13, 14, 20}
+_L8_CUDA_TYPES = frozenset((16, 17, 18, 19, 21, 22, 23, 29))
 
 
 def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
@@ -434,6 +435,12 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         from sglang.srt.pascal.moe_gguf import q6r_mv
 
         return q6r_mv(x, weight, rows)
+    if quant_type in _L8_CUDA_TYPES and 0 < M <= 16 and x.dtype == torch.float16:
+        # IQ formats: CUDA mat-vec decoding each group of 8 once for all rows (gguf_iq_lane.cuh)
+        from sglang.srt.pascal.moe_gguf import l8_mv, l8_mv_supported
+
+        if l8_mv_supported(x, quant_type):
+            return l8_mv(x, weight, quant_type, rows)
     if M > FUSED_MAX_M or quant_type == Q6R_DENSE:
         w = dequantize(weight, quant_type, rows, N, x.dtype)
         return x @ w.T

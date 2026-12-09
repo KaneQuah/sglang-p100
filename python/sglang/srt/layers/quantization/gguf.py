@@ -552,6 +552,21 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
+            if len(dtype) > 1:
+                # e.g. an IQ4_XS q_proj merged with BF16 (loaded as fp16) k/v: run the
+                # quantized shards as fp16 too
+                for idx, i in shard_id_map.items():
+                    data = data_container[i]
+                    if data.dtype == torch.uint8:
+                        qt = layer.qweight_type.shard_weight_type[idx]
+                        block, type_size = gguf.GGML_QUANT_SIZES[qt]
+                        cols = data.shape[1] // type_size * block
+                        dev = data if data.is_cuda else data.cuda()
+                        data_container[i] = ggml_dequantize(
+                            dev, qt, dev.shape[0], cols, torch.float16
+                        ).to(data.device)
+                        layer.qweight_type.shard_weight_type[idx] = WeightType.F16
+                dtype = {data.dtype for data in data_container}
             assert len(dtype) == 1, ValueError(
                 f"Data container has mixed dtypes: {dtype}"
             )

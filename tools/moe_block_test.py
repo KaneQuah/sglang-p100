@@ -21,7 +21,7 @@ from gguf import GGMLQuantizationType as GT
 from sglang.srt.pascal import moe_block
 from sglang.srt.pascal.moe_gguf import moe_gguf, repack_q6k_down
 
-GGUF = "/scratch/sglang-p100/models/qwen4-35b-a3b/model-00001-of-00002.gguf"
+GGUF = os.environ.get("MOE_TEST_GGUF", "/scratch/sglang-p100/models/qwen4-35b-a3b/model-00001-of-00002.gguf")
 dev = "cuda"
 R = GGUFReader(GGUF)
 TT = {t.name: t for t in R.tensors}
@@ -46,7 +46,12 @@ def deq(t, arr):
 
 
 SPLIT = "--split" in sys.argv
-_TS = {12: 144, 13: 176, 14: 210}
+from gguf import GGML_QUANT_SIZES
+
+
+def _sb_bytes(ty):  # bytes per 256 columns
+    bs, ts = GGML_QUANT_SIZES[GT(ty)]
+    return 256 // bs * ts
 
 
 def load_layer(L, rank=0, ep=2):
@@ -58,7 +63,7 @@ def load_layer(L, rank=0, ep=2):
     type1, type2 = int(tg.tensor_type), int(td.tensor_type)
     if SPLIT:
         ri = slice(rank * 256, rank * 256 + 256)
-        B2 = _TS[type2]
+        B2 = _sb_bytes(type2)
         w1 = torch.from_numpy(np.ascontiguousarray(np.concatenate([g[:, ri], u[:, ri]], axis=1))).to(dev)
         w2 = torch.from_numpy(np.ascontiguousarray(dn[:, :, rank * B2 : rank * B2 + B2])).to(dev)
     else:

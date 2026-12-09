@@ -56,6 +56,7 @@ struct Params {
   long eb1, eb2;
   int rb1, rb2;
   int e0, nloc;           // this rank's experts: global e0 .. e0 + nloc - 1
+  int ty1, ty2;           // GGUF types (the lane-8 kernel, kL8, decodes them at run time)
   const int* ntok;        // rows not padded (may be null)
   float* scr;
   unsigned long long* ctr;
@@ -664,6 +665,229 @@ __device__ void phase_c(const Params& p, const Route<MT>& r, float* sm) {
   }
 }
 
+// ---- lane-8 formats (IQ*, Q8_0, IQ4_NL; gguf_iq_lane.cuh), types read at run time: a lane
+// decodes groups of 8 columns (fp32). x rows staged with a 4-float pad a super-block and h
+// with 4 floats every 4 groups, so the float4 reads of a warp phase hit distinct banks.
+constexpr int kL8 = 1000;     // template type of the lane-8 kernel
+constexpr int kXL8 = 8 * 260; // floats of a staged x row
+constexpr int kHL8 = 576;     // floats of a staged h vector (up to 512 columns)
+__device__ __forceinline__ int xl8_pos(int q) {  // float4 chunk q of a 2048 row -> float index
+  const int G = q >> 1;
+  return 260 * (G >> 5) + 8 * (G & 31) + 4 * (q & 1);
+}
+__device__ __forceinline__ int hl8_pos(int q) {  // float4 chunk q of an h vector -> float index
+  const int G = q >> 1;
+  return 8 * G + 4 * (G >> 2) + 4 * (q & 1);
+}
+__device__ __forceinline__ float l8_dot(const gguf_iq::L8& w, const float4& a0, const float4& a1) {
+  const float x0[4] = {a0.x, a0.y, a0.z, a0.w}, x1[4] = {a1.x, a1.y, a1.z, a1.w};
+  float a = dot4s(w.w0, w.s, x0, 0.f);
+  a = dot4s(w.w1, w.s >> 4, x1, a);
+  const float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
+  return fmaf(w.f, a, w.c * xsum);
+}
+
+template <int TY, int MT, int NSB2>
+__device__ void phase_b_l8t(const Params& p, const Route<MT>& r, float* sm) {
+  constexpr int KI = 256 * NSB2;  // expert intermediate on this rank
+  float* xs = sm;                 // [MT][kXL8]
+  for (int i = threadIdx.x; i < MT * kK / 4; i += blockDim.x) {
+    const int t = i / (kK / 4);
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (t < p.T) {
+      const uint2 raw = reinterpret_cast<const uint2*>(p.x)[i];
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      v = make_float4(a.x, a.y, b.x, b.y);
+    }
+    *reinterpret_cast<float4*>(xs + t * kXL8 + xl8_pos(i % (kK / 4))) = v;
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31, sb = lane >> 2, g4 = lane & 3;
+  const int sbb = gguf_iq::sb_bytes<TY>();
+  const int gw = blockIdx.x * kNW + (threadIdx.x >> 5), W = gridDim.x * kNW;
+  const int items = r.nu * KI;
+  float* H = p.scr + Scr<MT>::h;
+  const long up_off = (long)KI * p.rb1;
+  for (int it = gw; it < items; it += W) {
+    const int u = it / KI, j = it % KI;
+    const uint8_t* pg = p.w1 + r.uexp[u] * p.eb1 + (long)j * p.rb1 + sb * sbb;
+    const int m = r.umask[u];
+    float g[MT], uu[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) g[t] = uu[t] = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {  // sub-block k of super-block sb, group g4
+      const gguf_iq::L8 wg = gguf_iq::lane8_raw<TY>(pg, k, g4);
+      const gguf_iq::L8 wu = gguf_iq::lane8_raw<TY>(pg + up_off, k, g4);
+#pragma unroll
+      for (int t = 0; t < MT; ++t) {
+        if (!(m >> t & 1)) continue;
+        const float* xp = xs + t * kXL8 + xl8_pos(2 * (32 * sb + 4 * k + g4));
+        const float4 a0 = *reinterpret_cast<const float4*>(xp);
+        const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
+        g[t] += l8_dot(wg, a0, a1);
+        uu[t] += l8_dot(wu, a0, a1);
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+      if (!(m >> t & 1)) continue;
+      const float gs = warp_sum(g[t]), us = warp_sum(uu[t]);
+      if (lane == 0) H[(long)r.upick[u][t] * KI + j] = gs / (1.f + __expf(-gs)) * us;
+    }
+  }
+}
+
+template <int MT, int NSB2>
+__device__ void phase_b_l8(const Params& p, const Route<MT>& r, float* sm) {
+  switch (p.ty1) {  // warp-uniform: straight-line code per type
+    case 14: phase_b_l8t<14, MT, NSB2>(p, r, sm); break;
+    case 8: phase_b_l8t<8, MT, NSB2>(p, r, sm); break;
+    case 20: phase_b_l8t<20, MT, NSB2>(p, r, sm); break;
+    case 16: phase_b_l8t<16, MT, NSB2>(p, r, sm); break;
+    case 17: phase_b_l8t<17, MT, NSB2>(p, r, sm); break;
+    case 18: phase_b_l8t<18, MT, NSB2>(p, r, sm); break;
+    case 19: phase_b_l8t<19, MT, NSB2>(p, r, sm); break;
+    case 22: phase_b_l8t<22, MT, NSB2>(p, r, sm); break;
+    case 23: phase_b_l8t<23, MT, NSB2>(p, r, sm); break;
+    case 29: phase_b_l8t<29, MT, NSB2>(p, r, sm); break;
+    default: phase_b_l8t<21, MT, NSB2>(p, r, sm); break;
+  }
+}
+
+template <int TY, int MT, int NSB2>
+__device__ void phase_c_l8t(const Params& p, const Route<MT>& r, float* sm) {
+  // KI = expert intermediate on this rank (NSB2 super-blocks a down row); a warp covers RPW down
+  // rows, LPR lanes each; the shared down rows use the same mapping (CPL columns a lane)
+  constexpr int KI = 256 * NSB2, LPR = 4 * NSB2, RPW = 32 / LPR, CPL = kSI / LPR;
+  float* hs = sm;                          // [kHCh][kHL8] (hl8_pos)
+  float* hsh = sm + kHCh * kHL8;           // [MT][256]
+  const int sbb = gguf_iq::sb_bytes<TY>();
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int W = gridDim.x * kNW;
+  constexpr int kGroups = kK / RPW;        // RPW output rows a warp
+  constexpr int kTW = 2;                   // groups a warp (W >= 256)
+  const int tn = p.ntok ? min(p.T, *p.ntok) : p.T;
+  for (int i = threadIdx.x; i < MT * kSI; i += blockDim.x) hsh[i] = __ldcg(p.scr + Scr<MT>::hsh + i);
+  float acc[kTW][MT];
+#pragma unroll
+  for (int g = 0; g < kTW; ++g)
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[g][t] = 0.f;
+  const float* H = p.scr + Scr<MT>::h;
+  for (int c0 = 0; c0 < r.np; c0 += kHCh) {
+    const int nc = min(kHCh, r.np - c0);
+    __syncthreads();
+    for (int i = threadIdx.x; i < nc * (KI / 4); i += blockDim.x) {
+      const int c = i / (KI / 4), q = i % (KI / 4);
+      const int pk = r.upick[r.pu[c0 + c]][r.pt[c0 + c]];
+      const float4 v = __ldcg(reinterpret_cast<const float4*>(H + (long)pk * KI) + q);
+      *reinterpret_cast<float4*>(hs + c * kHL8 + hl8_pos(q)) = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int g = 0; g < kTW; ++g) {
+      const int grp = blockIdx.x * kNW + warp + g * W;
+      if (grp >= kGroups) break;
+      const int n = grp * RPW + lane / LPR, il = lane % LPR;
+      gguf_iq::L8 wl[8];
+      int cu = -1;
+      for (int c = 0; c < nc; ++c) {
+        const int u = r.pu[c0 + c], t = r.pt[c0 + c];
+        if (u != cu) {
+          const uint8_t* row = p.w2 + r.uexp[u] * p.eb2 + (long)n * p.rb2;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const int gi = il + LPR * k;  // group of 8 columns
+            wl[k] = gguf_iq::lane8_raw<TY>(row + (gi >> 5) * sbb, (gi >> 2) & 7, gi & 3);
+          }
+          cu = u;
+        }
+        float dot = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int gi = il + LPR * k;
+          const float* xp = hs + c * kHL8 + hl8_pos(2 * gi);
+          const float4 a0 = *reinterpret_cast<const float4*>(xp);
+          const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
+          dot += l8_dot(wl[k], a0, a1);
+        }
+        const float v = r.wt[r.upick[u][t]] * dot;
+#pragma unroll
+        for (int tt = 0; tt < MT; ++tt)
+          if (tt == t) acc[g][tt] += v;
+      }
+    }
+  }
+  __syncthreads();  // hsh staged (when np == 0 there was no barrier above)
+  float sg[MT];
+#pragma unroll
+  for (int t = 0; t < MT; ++t) sg[t] = __ldcg(p.scr + Scr<MT>::sg + t);
+#pragma unroll
+  for (int g = 0; g < kTW; ++g) {
+    const int grp = blockIdx.x * kNW + warp + g * W;
+    if (grp >= kGroups) break;
+    const int n = grp * RPW + lane / LPR, il = lane % LPR;
+    // shared down row n: lane il has columns CPL il .. CPL il + CPL - 1 (CPL / 32 Q8_0 blocks)
+    const uint8_t* row = p.sdn + (long)n * p.sdn_rb;
+    float shd[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) shd[t] = 0.f;
+#pragma unroll
+    for (int b = 0; b < CPL / 32; ++b) {
+      const int c0 = CPL * il + 32 * b;
+      const uint4 q0 = __ldcg(reinterpret_cast<const uint4*>(row + c0));
+      const uint4 q1 = __ldcg(reinterpret_cast<const uint4*>(row + c0 + 16));
+      const float d = __half2float(__ldg(reinterpret_cast<const __half*>(row + kSI + 2 * (c0 / 32))));
+      const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+      float sh[MT];
+#pragma unroll
+      for (int t = 0; t < MT; ++t) sh[t] = 0.f;
+      // straightforward order (bank conflicts are cheap at this size)
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+          const float4 xv = *reinterpret_cast<const float4*>(hsh + t * kSI + c0 + 4 * w);
+          float a = sh[t];
+          a = fmaf(s8f_i(qw[w], 0), xv.x, a);
+          a = fmaf(s8f_i(qw[w], 1), xv.y, a);
+          a = fmaf(s8f_i(qw[w], 2), xv.z, a);
+          a = fmaf(s8f_i(qw[w], 3), xv.w, a);
+          sh[t] = a;
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < MT; ++t) shd[t] = fmaf(d, sh[t], shd[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+      float v = fmaf(sg[t], shd[t], acc[g][t]);
+#pragma unroll
+      for (int o = LPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (il == 0 && t < p.T) p.out[(long)t * kK + n] = __float2half(t < tn ? v : 0.f);
+    }
+  }
+}
+
+template <int MT, int NSB2>
+__device__ void phase_c_l8(const Params& p, const Route<MT>& r, float* sm) {
+  switch (p.ty2) {  // warp-uniform: straight-line code per type
+    case 14: phase_c_l8t<14, MT, NSB2>(p, r, sm); break;
+    case 8: phase_c_l8t<8, MT, NSB2>(p, r, sm); break;
+    case 20: phase_c_l8t<20, MT, NSB2>(p, r, sm); break;
+    case 16: phase_c_l8t<16, MT, NSB2>(p, r, sm); break;
+    case 17: phase_c_l8t<17, MT, NSB2>(p, r, sm); break;
+    case 18: phase_c_l8t<18, MT, NSB2>(p, r, sm); break;
+    case 19: phase_c_l8t<19, MT, NSB2>(p, r, sm); break;
+    case 22: phase_c_l8t<22, MT, NSB2>(p, r, sm); break;
+    case 23: phase_c_l8t<23, MT, NSB2>(p, r, sm); break;
+    case 29: phase_c_l8t<29, MT, NSB2>(p, r, sm); break;
+    default: phase_c_l8t<21, MT, NSB2>(p, r, sm); break;
+  }
+}
+
 template <int TY2, int MT, int NSB2>
 __device__ void phase_c_h2(const Params& p, const Route<MT>& r, float* sm) {
   // KI = expert intermediate on this rank (NSB2 super-blocks a down row); a warp covers RPW down
@@ -775,8 +999,11 @@ template <int MT>
 constexpr int smem_floats() {
   constexpr int a = MT * kK;
   constexpr int b = MT * kK + MT * (kK / 16);
-  constexpr int c = kHCh * kI + kHCh * 32 + MT * kSI;
-  return a > b ? (a > c ? a : c) : (b > c ? b : c);
+  constexpr int c0 = kHCh * kI + kHCh * 32 + MT * kSI;
+  constexpr int c = c0 > kHCh * kHL8 + MT * kSI ? c0 : kHCh * kHL8 + MT * kSI;
+  constexpr int ab = a > b ? a : b;
+  constexpr int ab8 = ab > MT * kXL8 ? ab : MT * kXL8;
+  return ab8 > c ? ab8 : c;
 }
 
 // PH: -1 = all phases (grid barriers), 0 / 1 / 2 = one phase (separate launches)
@@ -792,13 +1019,15 @@ __global__ void __launch_bounds__(kNW * 32, 2) moe_block_kernel(Params p) {
     route_rows<MT>(p, r, tn);
   }
   if constexpr (PH < 0 || PH == 1) {
-    if constexpr (H2) phase_b_h2<TY1, MT, NSB2>(p, r, sm);
+    if constexpr (TY1 == kL8) phase_b_l8<MT, NSB2>(p, r, sm);
+    else if constexpr (H2) phase_b_h2<TY1, MT, NSB2>(p, r, sm);
     else phase_b<TY1, MT, NSB2>(p, r, sm);
   }
   if constexpr (PH < 0) grid_sync(p.ctr);
   if constexpr (PH < 0 || PH == 2) {
     __syncthreads();
-    if constexpr (H2) phase_c_h2<TY2, MT, NSB2>(p, r, sm);
+    if constexpr (TY2 == kL8) phase_c_l8<MT, NSB2>(p, r, sm);
+    else if constexpr (H2) phase_c_h2<TY2, MT, NSB2>(p, r, sm);
     else phase_c<TY2, MT, NSB2>(p, r, sm);
   }
 }
@@ -854,8 +1083,15 @@ inline void gguf_moe_block_pascal_run(
   // experts whole on this rank (I = 512, 2 super-blocks a down row) or split across 2 ranks (I = 256)
   CHECK_HOST(R1_s.unwrap() == 1024 || R1_s.unwrap() == 512) << "gguf_moe_block: expert I 512 or 256 on this rank";
   const int nsb2 = (int)R1_s.unwrap() / 512;
-  auto bytes = [&](int64_t ty) { return ty == 12 ? 144 : ty == 13 ? 176 : ty == 114 ? (nsb2 == 2 ? 216 : 224) : 0; };
-  CHECK_HOST((type1 == 12 || type1 == 13) && (type2 == 12 || type2 == 13 || type2 == 114)) << "gguf_moe_block: types";
+  // lane-8 decoded types (IQ*, Q8_0, IQ4_NL, raw Q6_K): template kL8, type read at run time
+  const bool l81 = type1 != 12 && type1 != 13 && gguf_iq::sb_bytes_rt((int)type1);
+  const bool l82 = type2 != 12 && type2 != 13 && type2 != 114 && gguf_iq::sb_bytes_rt((int)type2);
+  const bool l8 = l81 || l82;
+  auto bytes = [&](int64_t ty) {
+    return ty == 12 ? 144 : ty == 13 ? 176 : ty == 114 ? (nsb2 == 2 ? 216 : 224) : gguf_iq::sb_bytes_rt((int)ty);
+  };
+  CHECK_HOST((l81 || type1 == 12 || type1 == 13) && (l82 || type2 == 12 || type2 == 13 || type2 == 114))
+      << "gguf_moe_block: types";
   CHECK_HOST(B1_s.unwrap() == 8 * bytes(type1) && B2_s.unwrap() == (type2 == 114 ? (nsb2 == 2 ? 432 : 224) : nsb2 * bytes(type2))) << "gguf_moe_block: row size";
   CHECK_HOST(grid >= 32) << "gguf_moe_block: grid >= 32 (phase C: 2 row groups a warp)";
   Params p;
@@ -873,6 +1109,8 @@ inline void gguf_moe_block_pascal_run(
   p.eb1 = (long)R1_s.unwrap() * p.rb1;
   p.eb2 = (long)kK * p.rb2;
   p.e0 = (int)e0;
+  p.ty1 = (int)type1;
+  p.ty2 = (int)type2;
   p.nloc = (int)E_s.unwrap();
   p.ntok = use_ntok ? static_cast<const int*>(ntok.data_ptr()) : nullptr;
   p.scr = static_cast<float*>(scr.data_ptr());
@@ -910,12 +1148,22 @@ inline void gguf_moe_block_pascal_run(
     else           \
       MB(A, B, 4); \
   } while (0)
-  if (type1 == 12 && type2 == 13) MB2(12, 13);
+#define ML(A, B)                                                                                     \
+  do {                                                                                               \
+    if (T <= 2) { if (nsb2 == 2) MBH(A, B, 2, false, 2); else MBH(A, B, 2, false, 1); }              \
+    else { if (nsb2 == 2) MBH(A, B, 4, false, 2); else MBH(A, B, 4, false, 1); }                     \
+  } while (0)
+  if (l8) {  // fp32 phases only
+    if (l81 && l82) ML(kL8, kL8);
+    else if (l81) { if (type2 == 12) ML(kL8, 12); else if (type2 == 13) ML(kL8, 13); else ML(kL8, 114); }
+    else { if (type1 == 12) ML(12, kL8); else ML(13, kL8); }
+  } else if (type1 == 12 && type2 == 13) MB2(12, 13);
   else if (type1 == 12 && type2 == 114) MB2(12, 114);
   else if (type1 == 13 && type2 == 114) MB2(13, 114);
   else if (type1 == 13 && type2 == 13) MB2(13, 13);
   else if (type1 == 12 && type2 == 12) MB2(12, 12);
   else CHECK_HOST(false) << "gguf_moe_block: type pair";
+#undef ML
 #undef MB2
 #undef MB
 #undef MBH
@@ -934,11 +1182,21 @@ inline int64_t gguf_moe_block_pascal_occupancy(int64_t type1, int64_t type2, int
   (h2 ? (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1, true, S>) : occ(moe_block_kernel<A, B, 4, -1, true, S>)) \
       : (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1, false, S>) : occ(moe_block_kernel<A, B, 4, -1, false, S>)))
 #define OC(A, B) (split ? OCS(A, B, 1) : OCS(A, B, 2))
-  if (type1 == 12 && type2 == 13) OC(12, 13);
+  const bool l81 = type1 != 12 && type1 != 13 && gguf_iq::sb_bytes_rt((int)type1);
+  const bool l82 = type2 != 12 && type2 != 13 && type2 != 114 && gguf_iq::sb_bytes_rt((int)type2);
+#define OL(A, B)                                                                                                    \
+  (split ? (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1, false, 1>) : occ(moe_block_kernel<A, B, 4, -1, false, 1>)) \
+         : (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1, false, 2>) : occ(moe_block_kernel<A, B, 4, -1, false, 2>)))
+  if (l81 || l82) {
+    if (l81 && l82) OL(kL8, kL8);
+    else if (l81) { if (type2 == 12) OL(kL8, 12); else if (type2 == 13) OL(kL8, 13); else OL(kL8, 114); }
+    else { if (type1 == 12) OL(12, kL8); else OL(13, kL8); }
+  } else if (type1 == 12 && type2 == 13) OC(12, 13);
   else if (type1 == 12 && type2 == 114) OC(12, 114);
   else if (type1 == 13 && type2 == 114) OC(13, 114);
   else if (type1 == 13 && type2 == 13) OC(13, 13);
   else OC(12, 12);
+#undef OL
 #undef OC
 #undef OCS
   return n;
