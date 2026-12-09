@@ -280,7 +280,30 @@ class GatedResidual(nn.Module):
         up = self.input_mix_weight_up.weight
         if not q8_weights_ok(down, up, self.hc_count, self.hidden_size):
             return False
-        self._pascal_q8 = (*quantize_q8(down.data), *quantize_q8(up.data))
+        self._pascal_fused = None
+        if (
+            os.environ.get("SGLANG_PASCAL_HC_FUSED", "1") != "0"
+            and self.config.hc_per_branch_norm
+        ):
+            from sglang.srt.pascal.hc_mix import fused_ok, pack_fused
+
+            if fused_ok(self.hc_count, self.hidden_size, down.device):
+                inject = (
+                    self.block_inject_weight.weight.data
+                    if self.block_inject_weight is not None
+                    else down.new_zeros((self.hc_count, down.shape[1]))
+                )
+                # one launch: norm + down + inject logits + up + mix; the fp16
+                # norm / inject weights stay for the large-batch fallback
+                self._pascal_fused = pack_fused(
+                    down.data, up.data, inject, self.hc_norm.weight.data
+                )
+        if self._pascal_fused is not None:
+            dq, dd, uq, ud, _ = self._pascal_fused
+            lr = self.config.hc_lowrank
+            self._pascal_q8 = (dq[:lr], dd[:lr], uq, ud)  # views, no extra memory
+        else:
+            self._pascal_q8 = (*quantize_q8(down.data), *quantize_q8(up.data))
         # free the fp16 copies; large-batch calls dequantize on the fly
         for lin in (self.input_mix_weight_down, self.input_mix_weight_up):
             lin.weight.data = lin.weight.data.new_empty(0)
@@ -406,6 +429,33 @@ class GatedResidual(nn.Module):
         ):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
 
+        pascal_fused = getattr(self, "_pascal_fused", None)
+        if (
+            pascal_fused is not None
+            and prepared_norm is None
+            and hyper_input.dim() == 2
+            # standalone: ties / beats norm + 2-kernel mix at 1-2 and 9-16 rows, loses at 3-8
+            and (0 < hyper_input.shape[0] <= 2 or 8 < hyper_input.shape[0] <= 16)
+            and hyper_input.dtype == torch.float16
+            and hyper_input.is_contiguous()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.srt.pascal.hc_mix import hc_mix_fused
+
+            mixed_input, inj = hc_mix_fused(
+                hyper_input,
+                pascal_fused,
+                self.hc_count,
+                self.hidden_size,
+                self.hc_norm.variance_epsilon,
+            )
+            # the combine takes the inject logits instead of the normed input
+            return mixed_input.to(self.params_dtype), (
+                hyper_input,
+                None,
+                ("pascal_inj", inj),
+            )
+
         if prepared_norm is not None:
             assert self.config.hc_per_branch_norm
             assert prepared_norm.shape == hyper_input.shape
@@ -525,6 +575,8 @@ class GatedResidual(nn.Module):
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
         hyper_input, _, partials = residuals
+        if isinstance(partials, tuple):  # Pascal fused mix
+            return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -563,6 +615,12 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if isinstance(partials, tuple):  # Pascal fused mix: inject logits
+            from sglang.srt.pascal.hc_mix import hc_combine_inj
+
+            return hc_combine_inj(
+                block_output.contiguous(), hyper_input, partials[1], self.hc_count
+            ).to(self.params_dtype)
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
