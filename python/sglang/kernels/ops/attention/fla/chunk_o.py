@@ -18,7 +18,9 @@ from sglang.srt.utils import use_gfx115_kernels
 # stack per thread, which reserves ~1.7 GB of local memory at launch and runs 11x
 # slower than 32x32 tiles.
 _PASCAL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 7
-_O_BK, _O_BV, _O_STAGES = (32, 32, 1) if _PASCAL else (128, 64, 2)
+# Pascal: BK=16 is 17% faster than 32 (0.72 vs 0.87 ms, T=1024, H=16); 64-wide tiles spill.
+_O_BK, _O_BV, _O_STAGES = (16, 32, 1) if _PASCAL else (128, 64, 2)
+_O_WARPS = 4
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
 
@@ -328,7 +330,7 @@ def chunk_fwd_o(
             IS_VARLEN=cu_seqlens is not None,
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
-            num_warps=4,
+            num_warps=_O_WARPS,
             num_stages=_O_STAGES,
         )
     return o

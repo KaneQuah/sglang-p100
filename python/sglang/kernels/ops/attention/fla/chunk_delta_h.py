@@ -24,7 +24,8 @@ CHUNK_SIZE = 64
 # Pascal: BV=32 spills ~1.3 KB/thread (FMA-lowered tl.dot); BV=16 is 3x faster.
 _PASCAL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 7
 GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "16" if _PASCAL else "32"))
-GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
+# Pascal: BV=16 with 8 warps is 1.8x faster than 4 warps (0.55 vs 0.98 ms, T=1024, H=16).
+GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "8" if _PASCAL else "4"))
 GDN_CHUNK_H_NUM_STAGES = int(
     os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "1" if _PASCAL else "2")
 )

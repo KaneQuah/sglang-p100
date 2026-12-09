@@ -329,6 +329,15 @@ def fused_moe_gguf(
             return moe_gguf(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
             )
+    if _is_pascal_gguf() and x.shape[0] > 64 and activation == "silu":
+        from sglang.srt.pascal.moe_gguf import moe_gguf_prefill, moe_pf_supported
+
+        if moe_pf_supported(x, w1, w2, qweight_type, qweight_type2):
+            # experts grouped on the card, weights decoded per token tile, fp32 FMA
+            # (4 launches instead of ~10 per expert and a host sync)
+            return moe_gguf_prefill(
+                x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
+            )
     if _is_pascal_gguf() and x.shape[0] <= 64 and w2.shape[-1] == 432 and qweight_type2 == 14:
         from sglang.srt.pascal.moe_gguf import unpack_q6r
 

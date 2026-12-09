@@ -53,7 +53,7 @@ NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
   --model-path model-00001-of-00002.gguf --tokenizer-path <dir with tokenizer + config.json> \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 2 \
   --language-model-only --ple-offload-embedding --mem-fraction-static 0.90 \
-  --chunked-prefill-size 1024 --max-mamba-cache-size 40 --cuda-graph-max-bs-decode 16
+  --chunked-prefill-size 4096 --max-mamba-cache-size 40 --cuda-graph-max-bs-decode 16
 ```
 
 `--ep-size` must equal `--tp` (Q5_K down rows cannot be TP-split).
@@ -138,7 +138,7 @@ Pascal-specific findings baked into the code:
 * Decode step at 1 agent is 29 ms (was 41): 83 all-reduces now ~15 us each. MoE expert
   time is equal on both ranks (EP split is balanced); the rest is many small kernels
   (~2000 per step: Q8_0R gemv 3.8 ms, MoE 3.8, HC mix 2.4, HC combine 1.0).
-* Cold prefill ~750 tok/s (Qwen4, 2 cards).
+* Cold 16k prefill (Qwen4, 2 cards): 1040 tok/s at --chunked-prefill-size 1024, 1145 at 4096 (same KV, 109.7k tokens); 8192 OOMs in activations at --mem-fraction-static 0.90.
 * MTP accepts 80-100% of drafts (accept length 1.75-2.0 of 2), but at 8
   streams verify costs nearly two decode steps (MoE weight reads per token), so
   drafting only pays at low concurrency.
