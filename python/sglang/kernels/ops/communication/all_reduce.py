@@ -231,7 +231,10 @@ SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 @cache_once
 def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
-    wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
+    wrappers = [
+        ("all_reduce", f"AllReduceKernel<{args}>::run"),
+        ("all_reduce_combine", f"AllReduceKernel<{args}>::run_combine"),
+    ]
     flags = []
     if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
         "gfx1250"

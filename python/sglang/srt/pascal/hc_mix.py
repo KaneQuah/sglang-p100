@@ -161,3 +161,76 @@ def hc_mix_q8(
     # the down kernel prefetches the up weights into L2
     _module_q8().run(normed, down_q, down_d, up_q, up_d, part, d, _tickets(dev), out, hc, 1)
     return out
+
+
+# ---- one-launch fused mix: norm + down + inject logits + up + mix (cooperative grid) ----
+
+@cache_once
+def _module_fused() -> Module:
+    return load_jit(
+        "hc_fused_pascal_q8",
+        cuda_files=["gemm/hc_mix_pascal.cuh"],
+        cuda_wrappers=[
+            ("run", "hc_fused_pascal_q8_run"),
+            ("combine", "hc_combine_inj_pascal_run"),
+        ],
+    )
+
+
+FUSED_H = 2048  # kFH in hc_mix_pascal.cuh
+MAX_ROWS_FUSED = 16
+_BARS: dict = {}
+_GRID: dict = {}
+
+
+def _bar(device: torch.device) -> torch.Tensor:
+    # grid barrier state (arrival count, generation); the kernel leaves the count at 0
+    t = _BARS.get(device)
+    if t is None:
+        t = _BARS[device] = torch.zeros(2, dtype=torch.int32, device=device)
+    return t
+
+
+def fused_grid(device: torch.device, hc: int) -> int:
+    """2 CTAs per SM (128 regs, ~25 KB smem each), a multiple of hc."""
+    g = _GRID.get((device, hc))
+    if g is None:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        g = _GRID[(device, hc)] = (2 * sms) // hc * hc
+    return g
+
+
+def fused_ok(hc: int, hs: int, device: torch.device) -> bool:
+    if hs != FUSED_H or not 1 <= hc <= 4:
+        return False
+    g = fused_grid(device, hc)
+    rows_per_cta = -(-(256 + hc) // (g // hc))
+    return rows_per_cta <= 10 and hc * -(-hs // g) <= 80
+
+
+def pack_fused(down, up, inject, norm_weight):
+    """Q8_0 [down; inject] rows, Q8_0 up, fp32 (1 + norm weight)."""
+    dq, dd = quantize_q8(torch.cat([down, inject.to(down.dtype)], 0))
+    uq, ud = quantize_q8(up)
+    nw = (1.0 + norm_weight.float()).contiguous()
+    return dq, dd, uq, ud, nw
+
+
+def hc_mix_fused(x: torch.Tensor, pack, hc: int, hs: int, eps: float):
+    """x: raw residual [M, hc*hs] fp16 (M <= 16). Returns (mixed [M, hs] fp16,
+    inject logits [M, hc] fp32 = normed(x) . inject^T)."""
+    dq, dd, uq, ud, nw = pack
+    m = x.shape[0]
+    dev = x.device
+    part = torch.empty(hc * m * (256 + hc), dtype=torch.float32, device=dev)
+    rs = torch.empty(hc * m, dtype=torch.float32, device=dev)
+    out = torch.empty((m, hs), dtype=x.dtype, device=dev)
+    inj = torch.empty((m, hc), dtype=torch.float32, device=dev)
+    _module_fused().run(x, nw, dq, dd, uq, ud, part, rs, _bar(dev), out, inj, hc, eps, fused_grid(dev, hc))
+    return out, inj
+
+
+def hc_combine_inj(y: torch.Tensor, res: torch.Tensor, inj: torch.Tensor, hc: int) -> torch.Tensor:
+    out = torch.empty_like(res)
+    _module_fused().combine(y, res, inj, out, hc)
+    return out

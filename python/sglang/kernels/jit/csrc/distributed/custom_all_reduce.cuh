@@ -223,6 +223,96 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   epoch.commit();
 }
 
+/// 1shot_push with the gated hyper-connection combine as its epilogue (Pascal
+/// decode): res_out[m, c*H + i] = cast(fma(2 sigmoid(inj[m, c] / hc), y, res))
+/// with y = the rounded sum of in[m, i]; the same bits as the all-reduce then
+/// hc_combine_inj (hc_mix_pascal.cuh). in [M, H], res / res_out [M, hc*H].
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void all_reduce_1shot_push_combine_kernel(
+    const __grid_constant__ AllReducePushParams<kWorldSize> params,
+    const T* __restrict__ res,
+    const float* __restrict__ inj,
+    T* __restrict__ res_out,
+    uint32_t hc,
+    uint32_t H) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  const auto r = params.rank;
+  const auto num_vecs = params.num_vecs;
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto warp_in_block = threadIdx.x / kWarpThreads;
+  const auto lane_id = threadIdx.x % kWarpThreads;
+  const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
+  const auto global_tid = global_warp_id * kWarpThreads + lane_id;
+  PDLWaitPrimary<kUsePDL>();
+  const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+
+  void* push_ptrs[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    push_ptrs[i] = epoch.slot_ptr(/*dst=*/i, /*src=*/r);
+  }
+  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+    vec_t vec;
+    vec.load(params.input, vid);
+    Lamport::clear_pos_zero(vec.data());
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
+    }
+  }
+
+  void* poll_ptrs[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    poll_ptrs[i] = epoch.slot_ptr(/*dst=*/r, /*src=*/i);
+  }
+  vec_t pos_zero_vec;
+  Lamport::fill_pos_zero(pos_zero_vec.data());
+
+  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+    vec_t vec[kWorldSize];
+    do {
+      bool has_zero = false;
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        ptx::ld_relaxed_16B(vec[i], poll_ptrs[i], vid);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        has_zero |= Lamport::has_pos_zero(vec[i].data());
+      }
+      if (!has_zero) break;
+    } while (true);
+    const auto y = reduce_vec(vec);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      ptx::st_global_16B(pos_zero_vec, poll_ptrs[i], vid);
+    }
+    const uint32_t e0 = vid * kVecSize * 2;
+    const uint32_t m = e0 / H, col = e0 - m * H;
+    for (uint32_t c = 0; c < hc; ++c) {
+      const float a = 2.f / (1.f + __expf(-inj[m * hc + c] / (float)hc));
+      const auto off = (int64_t)m * hc * H + c * H + col;
+      vec_t rv, o;
+      rv.load(res + off, 0);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const auto fy = cast<fp32x2_t>(y[j]);
+        const auto fr = cast<fp32x2_t>(rv[j]);
+        o[j] = cast<packed_t<T>>(fp32x2_t{fmaf(a, fy.x, fr.x), fmaf(a, fy.y, fr.y)});
+      }
+      o.store(res_out + off, 0);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  epoch.commit();
+}
+
 /// Chunk c of the flat tensor is owned by rank c. A slot (dst, src) holds two
 /// `chunk_vecs` halves: [0, chunk) takes src's partial of chunk dst, and
 /// [chunk, 2 * chunk) takes src's reduced chunk src. The (r, r) slot is unused:
@@ -440,6 +530,41 @@ struct AllReduceKernel {
   using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
 
  public:
+  static Tensor run_combine(
+      const CommunicatorRef comm_ref, const Tensor in, const Tensor res, const Tensor inj, const int64_t hc) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    CHECK_HOST(in.IsContiguous() && res.IsContiguous() && inj.IsContiguous());
+    CHECK_HOST(is_type<T>(in.dtype()) && is_type<T>(res.dtype()) && is_type<float>(inj.dtype()));
+    const auto H = in.size(-1);
+    const auto M = in.numel() / H;
+    CHECK_HOST(H % 8 == 0 && res.numel() == M * hc * H && inj.numel() == M * hc && hc >= 1 && hc <= 8);
+    const auto nbytes = static_cast<int64_t>(in.numel() * sizeof(T));
+    CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
+    const auto num_vecs = static_cast<uint32_t>(in.numel() / (16 / sizeof(T)));
+    const auto stream = LaunchKernel::resolve_device(in.device());
+    const auto& push = comm.get_push_obj();
+    Tensor out = ffi::empty_like(res);
+    const auto params = PushParams{
+        .input = in.data_ptr(),
+        .output = nullptr,
+        .num_vecs = num_vecs,
+        .rank = push.rank,
+        .ws = push.get_workspace<kWorldSize>(nbytes),
+    };
+    LaunchKernel(push.default_blocks, choose_block_size(num_vecs), stream)  //
+        .enable_pdl(kUsePDL)(
+            all_reduce_1shot_push_combine_kernel<T, kWorldSize, kUsePDL>,
+            params,
+            static_cast<const T*>(res.data_ptr()),
+            static_cast<const float*>(inj.data_ptr()),
+            static_cast<T*>(out.data_ptr()),
+            static_cast<uint32_t>(hc),
+            static_cast<uint32_t>(H));
+    return out;
+  }
+
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,

@@ -501,6 +501,18 @@ class CustomAllReduceV2:
         self._num_registered_rows = 0
         self._in_capture = False  # inside capture()
         self.disabled = False
+        # Pascal, 2 ranks over PCIe P2P: the gated HC combine may take a
+        # layer's output sum (srt/pascal/pascal_ar.py, all_reduce_combine).
+        self.pascal_combine = _pascal_pcie_p2p(group)
+
+    def all_reduce_combine(
+        self, input: torch.Tensor, res: torch.Tensor, inj: torch.Tensor, hc: int
+    ) -> torch.Tensor:
+        """res + 2 sigmoid(inj / hc) * allreduce(input) in one 1shot_push
+        launch; input [M, H], res [M, hc*H], inj [M, hc] fp32."""
+        module = get_all_reduce_module(input.dtype, self.world_size)
+        out = module.all_reduce_combine(self.obj, input, res, inj, hc)
+        return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
 
     @cached_property
     def obj(self) -> Communicator:
