@@ -15,6 +15,8 @@ import triton
 import triton.language as tl
 
 Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL = 8, 12, 13, 14, 20
+Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K = 2, 3, 6, 7, 10, 11
+IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M = 16, 17, 18, 19, 21, 22, 23, 29
 # Internal: Q8_0 repacked per row as [N int8 values | N/32 fp16 scales] (same
 # bytes per row as Q8_0, so row slicing still works). Contiguous int8 runs load
 # coalesced; see repack_q8_0.
@@ -28,6 +30,10 @@ Q6R_DENSE = 1014
 QUANT_SIZES = {
     Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ4_NL: (32, 18),
     Q8_0R: (32, 34), Q6R_DENSE: (256, 210),
+    # decoded element by element in _dequant_tile (correct, not tuned)
+    Q4_0: (32, 18), Q4_1: (32, 20), Q5_0: (32, 22), Q5_1: (32, 24), Q2_K: (256, 84), Q3_K: (256, 110),
+    IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ3_XXS: (256, 98), IQ1_S: (256, 50), IQ3_S: (256, 110),
+    IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56),
 }
 SUPPORTED = frozenset(QUANT_SIZES)
 
@@ -35,10 +41,34 @@ _IQ4NL_VALUES = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69
 _lut_cache: dict = {}
 
 
+# One fp32 lookup table for every format: IQ4_NL values at 0, then the IQ grids
+# (llama.cpp's iq2xxs/iq2xs/iq2s/iq3xxs/iq3s/iq1s grids, decoded by gguf-py).
+OFF_IQ2XXS, OFF_IQ2XS, OFF_IQ2S = 16, 16 + 2048, 16 + 2048 + 4096
+OFF_IQ3XXS = OFF_IQ2S + 8192
+OFF_IQ3S = OFF_IQ3XXS + 1024
+OFF_IQ1S = OFF_IQ3S + 2048
+LUT_SIZE = OFF_IQ1S + 16384
+_K_IQ2XXS, _K_IQ2XS, _K_IQ2S = tl.constexpr(OFF_IQ2XXS), tl.constexpr(OFF_IQ2XS), tl.constexpr(OFF_IQ2S)
+_K_IQ3XXS, _K_IQ3S, _K_IQ1S = tl.constexpr(OFF_IQ3XXS), tl.constexpr(OFF_IQ3S), tl.constexpr(OFF_IQ1S)
+
+
+def _lut_values() -> torch.Tensor:
+    import numpy as np
+    from gguf import quants as gq
+
+    parts = [np.asarray(_IQ4NL_VALUES, dtype=np.float32)]
+    for cls in (gq.IQ2_XXS, gq.IQ2_XS, gq.IQ2_S, gq.IQ3_XXS, gq.IQ3_S, gq.IQ1_S):
+        cls.init_grid()
+        parts.append(np.asarray(cls.grid, dtype=np.float32).reshape(-1))
+    t = torch.from_numpy(np.concatenate(parts))
+    assert t.numel() == LUT_SIZE, t.numel()
+    return t
+
+
 def _iq4nl_lut(device) -> torch.Tensor:
     t = _lut_cache.get(device)
     if t is None:
-        t = torch.tensor(_IQ4NL_VALUES, dtype=torch.float32, device=device)
+        t = _lut_values().to(device)
         _lut_cache[device] = t
     return t
 
@@ -58,6 +88,26 @@ def _f16(p, mask):
 @triton.jit
 def _i8(p, mask):
     return tl.load(p, mask=mask, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+
+
+@triton.jit
+def _u16(p, mask):
+    return _u8(p, mask) | (_u8(p + 1, mask) << 8)
+
+
+@triton.jit
+def _u32(p, mask):
+    return (_u16(p, mask) | (_u16(p + 2, mask) << 16)).to(tl.uint32)
+
+
+@triton.jit
+def _sign7(s7, j):
+    """llama.cpp ksigns_iq2xs: bit j of the 7-bit sign index, bit 7 = parity of the 7 bits."""
+    par = s7 ^ (s7 >> 4)
+    par = par ^ (par >> 2)
+    par = (par ^ (par >> 1)) & 1
+    neg = tl.where(j < 7, (s7 >> j) & 1, par)
+    return tl.where(neg == 1, -1.0, 1.0)
 
 
 @triton.jit
@@ -87,6 +137,141 @@ def _dequant_tile(w_ptr, row_base, k, mask, lut_ptr, QTYPE: tl.constexpr, NCOLS=
         q = (low | (((qh >> (2 * quarter)) & 3) << 4)) - 32
         sc = _i8(w_ptr + blk + 192 + 8 * h + l // 16 + 2 * quarter, mask)
         val = _f16(w_ptr + blk + 208, mask) * sc * q.to(tl.float32)
+    elif QTYPE == 2 or QTYPE == 3 or QTYPE == 6 or QTYPE == 7:
+        # Q4_0 d|qs[16]; Q4_1 d|m|qs; Q5_0 d|qh u32|qs; Q5_1 d|m|qh|qs (blocks of 32)
+        if QTYPE == 2:
+            TS: tl.constexpr = 18
+        elif QTYPE == 3:
+            TS: tl.constexpr = 20
+        elif QTYPE == 6:
+            TS: tl.constexpr = 22
+        else:
+            TS: tl.constexpr = 24
+        blk = row_base + (k // 32) * TS
+        i = k % 32
+        byte = _u8(w_ptr + blk + TS - 16 + (i % 16), mask)
+        q = tl.where(i < 16, byte & 15, byte >> 4)
+        d = _f16(w_ptr + blk, mask)
+        if QTYPE == 6 or QTYPE == 7:
+            qh = _u32(w_ptr + blk + TS - 20, mask)
+            q = q | (((qh >> i.to(tl.uint32)) & 1).to(tl.int32) << 4)
+        if QTYPE == 2:
+            val = d * (q - 8).to(tl.float32)
+        elif QTYPE == 6:
+            val = d * (q - 16).to(tl.float32)
+        else:
+            val = d * q.to(tl.float32) + _f16(w_ptr + blk + 2, mask)
+    elif QTYPE == 10:  # Q2_K: scales[16] | qs[64] | d | dmin
+        blk = row_base + (k // 256) * 84
+        i = k % 256
+        n = i // 128
+        j = (i % 128) // 32
+        l = i % 32
+        q = (_u8(w_ptr + blk + 16 + 32 * n + l, mask) >> (2 * j)) & 3
+        sc = _u8(w_ptr + blk + 8 * n + 2 * j + l // 16, mask)
+        val = _f16(w_ptr + blk + 80, mask) * (sc & 15).to(tl.float32) * q.to(tl.float32) - _f16(
+            w_ptr + blk + 82, mask) * (sc >> 4).to(tl.float32)
+    elif QTYPE == 11:  # Q3_K: hmask[32] | qs[64] | scales[12] (6-bit, packed) | d
+        blk = row_base + (k // 256) * 110
+        i = k % 256
+        n = i // 128
+        j = (i % 128) // 32
+        l = i % 32
+        q = (_u8(w_ptr + blk + 32 + 32 * n + l, mask) >> (2 * j)) & 3
+        hb = (_u8(w_ptr + blk + l, mask) >> (4 * n + j)) & 1
+        q = q - tl.where(hb == 1, 0, 4)
+        s = 8 * n + 2 * j + l // 16
+        lo = _u8(w_ptr + blk + 96 + (s % 8), mask)
+        lo = tl.where(s < 8, lo & 15, lo >> 4)
+        hi = (_u8(w_ptr + blk + 104 + (s % 4), mask) >> (2 * (s // 4))) & 3
+        val = _f16(w_ptr + blk + 108, mask) * ((lo | (hi << 4)) - 32).to(tl.float32) * q.to(tl.float32)
+    elif QTYPE == 23:  # IQ4_XS: d | scales_h u16 | scales_l[4] | qs[128] -> IQ4_NL values
+        blk = row_base + (k // 256) * 136
+        i = k % 256
+        ib = i // 32
+        j = i % 32
+        ls = (_u8(w_ptr + blk + 4 + ib // 2, mask) >> (4 * (ib % 2))) & 15
+        ls = ls | (((_u16(w_ptr + blk + 2, mask) >> (2 * ib)) & 3) << 4)
+        byte = _u8(w_ptr + blk + 8 + 16 * ib + (j % 16), mask)
+        nib = tl.where(j < 16, byte & 15, byte >> 4)
+        val = _f16(w_ptr + blk, mask) * (ls - 32).to(tl.float32) * tl.load(lut_ptr + nib, mask=mask, other=0.0)
+    elif QTYPE == 16 or QTYPE == 17 or QTYPE == 22:  # IQ2_XXS / IQ2_XS / IQ2_S: 8-value grid rows
+        i = k % 256
+        ib = i // 32
+        l = (i % 32) // 8
+        j = i % 8
+        if QTYPE == 16:  # d | per 32: 4 grid bytes, u32 (4 x 7 sign bits | 4-bit scale)
+            blk = row_base + (k // 256) * 66
+            idx = _u8(w_ptr + blk + 2 + 8 * ib + l, mask)
+            aux = _u32(w_ptr + blk + 2 + 8 * ib + 4, mask)
+            db = _f16(w_ptr + blk, mask) * (0.5 + (aux >> 28).to(tl.float32)) * 0.25
+            sg = _sign7(((aux >> (7 * l).to(tl.uint32)) & 127).to(tl.int32), j)
+            g = tl.load(lut_ptr + _K_IQ2XXS + idx * 8 + j, mask=mask, other=0.0)
+        elif QTYPE == 17:  # d | qs u16[32] (9-bit grid, 7 sign bits) | scales[8]
+            blk = row_base + (k // 256) * 74
+            q16 = _u16(w_ptr + blk + 2 + 2 * (4 * ib + l), mask)
+            sc = (_u8(w_ptr + blk + 66 + ib, mask) >> (4 * (l // 2))) & 15
+            db = _f16(w_ptr + blk, mask) * (0.5 + sc.to(tl.float32)) * 0.25
+            sg = _sign7(q16 >> 9, j)
+            g = tl.load(lut_ptr + _K_IQ2XS + (q16 & 511) * 8 + j, mask=mask, other=0.0)
+        else:  # IQ2_S: d | qs[32] grid low | signs[32] | qh[8] | scales[8]
+            blk = row_base + (k // 256) * 82
+            idx = _u8(w_ptr + blk + 2 + 4 * ib + l, mask) | ((_u8(w_ptr + blk + 66 + ib, mask) << (8 - 2 * l)) & 0x300)
+            sc = (_u8(w_ptr + blk + 74 + ib, mask) >> (4 * (l // 2))) & 15
+            db = _f16(w_ptr + blk, mask) * (0.5 + sc.to(tl.float32)) * 0.25
+            sg = tl.where(((_u8(w_ptr + blk + 34 + 4 * ib + l, mask) >> j) & 1) == 1, -1.0, 1.0)
+            g = tl.load(lut_ptr + _K_IQ2S + idx * 8 + j, mask=mask, other=0.0)
+        val = db * g * sg
+    elif QTYPE == 18 or QTYPE == 21:  # IQ3_XXS / IQ3_S: 4-value grid rows, two per 8 values
+        i = k % 256
+        ib = i // 32
+        l = (i % 32) // 8
+        j = i % 8
+        h = j // 4
+        if QTYPE == 18:  # d | qs[64] grid bytes | u32[8] (4 x 7 sign bits | 4-bit scale)
+            blk = row_base + (k // 256) * 98
+            idx = _u8(w_ptr + blk + 2 + 8 * ib + 2 * l + h, mask)
+            aux = _u32(w_ptr + blk + 66 + 4 * ib, mask)
+            db = _f16(w_ptr + blk, mask) * (0.5 + (aux >> 28).to(tl.float32)) * 0.5
+            sg = _sign7(((aux >> (7 * l).to(tl.uint32)) & 127).to(tl.int32), j)
+            g = tl.load(lut_ptr + _K_IQ3XXS + idx * 4 + j % 4, mask=mask, other=0.0)
+        else:  # IQ3_S: d | qs[64] | qh[8] | signs[32] | scales[4]
+            blk = row_base + (k // 256) * 110
+            idx = _u8(w_ptr + blk + 2 + 8 * ib + 2 * l + h, mask) | (
+                (_u8(w_ptr + blk + 66 + ib, mask) << (8 - 2 * l - h)) & 256)
+            sc = (_u8(w_ptr + blk + 106 + ib // 2, mask) >> (4 * (ib % 2))) & 15
+            db = _f16(w_ptr + blk, mask) * (1 + 2 * sc).to(tl.float32)
+            sg = tl.where(((_u8(w_ptr + blk + 74 + 4 * ib + l, mask) >> j) & 1) == 1, -1.0, 1.0)
+            g = tl.load(lut_ptr + _K_IQ3S + idx * 4 + j % 4, mask=mask, other=0.0)
+        val = db * g * sg
+    elif QTYPE == 19 or QTYPE == 29:  # IQ1_S / IQ1_M: ternary 8-value grid rows + delta
+        i = k % 256
+        j = i % 8
+        if QTYPE == 19:  # d | qs[32] | qh u16[8] (3-bit scale, delta sign, 4 x 3 grid bits)
+            blk = row_base + (k // 256) * 50
+            ib = i // 32
+            l = (i % 32) // 8
+            qh = _u16(w_ptr + blk + 34 + 2 * ib, mask)
+            idx = _u8(w_ptr + blk + 2 + 4 * ib + l, mask) | (((qh >> (3 * l)) & 7) << 8)
+            dl = _f16(w_ptr + blk, mask) * (2 * ((qh >> 12) & 7) + 1).to(tl.float32)
+            delta = tl.where((qh & 0x8000) != 0, -0.125, 0.125)
+        else:  # IQ1_M: qs[32] | qh[16] (nibble: 3 grid bits, delta sign) | scales u16[4] (+ d in top nibbles)
+            blk = row_base + (k // 256) * 56
+            g8 = i // 8
+            nib = (_u8(w_ptr + blk + 32 + g8 // 2, mask) >> (4 * (g8 % 2))) & 15
+            idx = _u8(w_ptr + blk + g8, mask) | ((nib & 7) << 8)
+            delta = tl.where((nib & 8) != 0, -0.125, 0.125)
+            s0 = _u16(w_ptr + blk + 48, mask)
+            s1 = _u16(w_ptr + blk + 50, mask)
+            s2 = _u16(w_ptr + blk + 52, mask)
+            s3 = _u16(w_ptr + blk + 54, mask)
+            dbits = ((s0 >> 12) & 15) | ((s1 >> 8) & 0xF0) | ((s2 >> 4) & 0xF00) | (s3 & 0xF000)
+            d = dbits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+            s = i // 16
+            sc = _u16(w_ptr + blk + 48 + 2 * (s // 4), mask)
+            dl = d * (2 * ((sc >> (3 * (s % 4))) & 7) + 1).to(tl.float32)
+        g = tl.load(lut_ptr + _K_IQ1S + idx * 8 + j, mask=mask, other=0.0)
+        val = dl * (g + delta)
     else:  # Q4_K / Q5_K: d f16 | dmin f16 | scales[12] | (Q5_K: qh[32]) | qs[128]
         if QTYPE == 12:
             TS: tl.constexpr = 144

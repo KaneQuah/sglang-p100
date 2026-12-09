@@ -6,7 +6,9 @@ GGUF block format and dequantize inside Triton kernels with fp16 activations
 and fp32 accumulation ("a8" in the names is kept for API compatibility only;
 activations are not quantized).
 
-Supported quant types: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL.
+Supported quant types: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL (tuned paths); Q4_0, Q4_1, Q5_0, Q5_1,
+Q2_K, Q3_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M (element-wise
+decode in _dequant_tile: correct, not tuned).
 """
 
 from __future__ import annotations

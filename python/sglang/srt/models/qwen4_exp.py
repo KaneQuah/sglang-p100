@@ -1271,6 +1271,35 @@ def _gather_gguf_rows_from_host_kernel(
     tl.store(output_ptr + row_id.to(tl.int64) * EMBED_DIM + d, vals.to(tl.float16))
 
 
+from sglang.srt.pascal.sgl_kernel_shim._gguf_kernels import (  # noqa: E402
+    _dequant_tile as _pascal_dequant_tile,
+)
+
+
+@triton.jit
+def _gather_gguf_rows_from_host_any_kernel(
+    table_ptr,
+    ids_ptr,
+    lut_ptr,
+    output_ptr,
+    row_bytes,
+    tp_vocab_start,
+    tp_vocab_end,
+    EMBED_DIM: tl.constexpr,
+    QTYPE: tl.constexpr,
+):
+    """Any GGUF block format the Pascal shim decodes (K-quants, legacy, IQ)."""
+    row_id = tl.program_id(0)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0).to(tl.int64)
+    table = table_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    d = tl.arange(0, EMBED_DIM)
+    vals = _pascal_dequant_tile(table, local_idx * row_bytes, d, in_range & (d < EMBED_DIM), lut_ptr, QTYPE)
+    vals = tl.where(in_range, vals, 0.0)
+    tl.store(output_ptr + row_id.to(tl.int64) * EMBED_DIM + d, vals.to(tl.float16))
+
+
 class Qwen4ExpGGUFHostEmbedding(nn.Module):
     """GGUF PLE table kept block-quantized in pinned host memory (CUDA).
 
@@ -1330,7 +1359,11 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
         return torch.empty(shape, dtype=torch.float16, device=device)
 
     def gather(self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None):
-        if self.host_table is None or self.table_type not in _GGUF_HOST_ROW_BYTES:
+        from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as _gk
+
+        if self.host_table is None or (
+            self.table_type not in _GGUF_HOST_ROW_BYTES and self.table_type not in _gk.SUPPORTED
+        ):
             raise RuntimeError(
                 f"GGUF PLE host table not loaded or type {self.table_type} unsupported"
             )
@@ -1338,7 +1371,19 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
             (*input_ids.shape, self.embedding_dim), input_ids.device
         )
         flat_ids = input_ids.reshape(-1)
-        if flat_ids.numel():
+        if flat_ids.numel() and self.table_type not in _GGUF_HOST_ROW_BYTES:
+            _gather_gguf_rows_from_host_any_kernel[(flat_ids.numel(),)](
+                self.host_table.data_ptr(),
+                flat_ids,
+                _gk._iq4nl_lut(input_ids.device),
+                out,
+                self.host_table.shape[1],
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+                EMBED_DIM=self.embedding_dim,
+                QTYPE=self.table_type,
+            )
+        elif flat_ids.numel():
             _gather_gguf_rows_from_host_kernel[(flat_ids.numel(),)](
                 self.host_table.data_ptr(),
                 flat_ids,
