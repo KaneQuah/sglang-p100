@@ -37,6 +37,15 @@ def enabled() -> bool:
     return os.environ.get("SGLANG_PASCAL_MOE_BLOCK", "1") != "0"
 
 
+_H2 = None  # tests: override SGLANG_PASCAL_MOE_BLOCK_H2
+
+
+def _h2() -> int:
+    if _H2 is not None:
+        return int(_H2)
+    return int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_H2", "1") != "0")
+
+
 def _fused() -> int:
     return int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_FUSED", "1") != "0")
 
@@ -58,16 +67,16 @@ class _DevState:
         self.scr = torch.zeros(_SCR_FLOATS, dtype=torch.float32, device=dev)
         # one barrier counter per (type pair, row bucket): a counter's launches
         # must all use the same grid
-        self.ctr = torch.zeros(len(_PAIRS) * 2, dtype=torch.int64, device=dev)
+        self.ctr = torch.zeros(len(_PAIRS) * 4, dtype=torch.int64, device=dev)
         self.ntok = torch.zeros(1, dtype=torch.int32, device=dev)
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
         self.grid: dict = {}
 
-    def grid_for(self, t1: int, t2: int, mt: int) -> int:
-        key = (t1, t2, mt)
+    def grid_for(self, t1: int, t2: int, mt: int, h2: int = 0) -> int:
+        key = (t1, t2, mt, h2)
         g = self.grid.get(key)
         if g is None:
-            occ = int(_module().occupancy(t1, t2, mt))
+            occ = int(_module().occupancy(t1, t2, mt | (h2 << 4)))
             g = self.grid[key] = max(1, occ) * self.sms
         return g
 
@@ -108,11 +117,13 @@ def run(
     use_ntok = ntok is not None
     nt = ntok if use_ntok else st.ntok
     fused = _fused() if _MODE is None else _MODE
-    grid = st.grid_for(type1, t2, mt) if fused == 1 else 2 * st.sms
-    ci = _PAIRS[(type1, t2)] * 2 + (mt == 4)
+    h2 = _h2()
+    grid = st.grid_for(type1, t2, mt, h2) if fused == 1 else 2 * st.sms
+    # fp16x2 (HFMA2) dot products: bit 4 of the mode; own barrier counter (own grid)
+    ci = (_PAIRS[(type1, t2)] * 2 + (mt == 4)) * 2 + h2
     _module().run(
         x, router_w, sgate_w.reshape(-1), sh_gu, sh_down, w1, w2, nt, st.scr,
-        st.ctr[ci : ci + 1], out, type1, t2, e0, int(use_ntok), grid, int(fused),
+        st.ctr[ci : ci + 1], out, type1, t2, e0, int(use_ntok), grid, int(fused) | (h2 << 4),
     )
     return out
 

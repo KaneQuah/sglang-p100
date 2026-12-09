@@ -323,6 +323,199 @@ __device__ void route_rows(const Params& p, Route<MT>& r, int tn) {
   __syncthreads();
 }
 
+// ---- fp16x2 (HFMA2) dot products: weights decoded once to exact small integers in half2, then one HFMA2
+// per 2 weights per row; x staged as half (scaled by kXS) with each group of 4 stored as (x0, x2, x1, x3).
+// Partial sums in half over 16 weights, then fp32.
+constexpr float kXS = 1.f / 32.f;
+
+// 4 values of chunk -> staged order (x0, x2, x1, x3), scaled
+__device__ __forceinline__ uint2 pack_h4(float a, float b, float c, float d) {
+  const __half2 lo = __floats2half2_rn(a * kXS, c * kXS), hi = __floats2half2_rn(b * kXS, d * kXS);
+  return make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+}
+
+// sums of 16 columns from the half staging (undoing kXS)
+template <int TY>
+__device__ __forceinline__ void sums16h(const __half* __restrict__ xs, float* __restrict__ s16, int n) {
+  for (int i = threadIdx.x; i < n / 16; i += blockDim.x) {
+    float a = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const uint2 v = *reinterpret_cast<const uint2*>(xs + swz<TY>(16 * i + 4 * c));
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+      a += (f0.x + f0.y) + (f1.x + f1.y);
+    }
+    s16[i] = a * (1.f / kXS);
+  }
+  __syncthreads();
+}
+
+template <int TY>
+struct HX {
+  __half2 lo[16], hi[16];
+  float sl0, sl1, sh0, sh1;
+  __device__ __forceinline__ void load(const __half* __restrict__ xs, const float* __restrict__ s16, int sb, int lane) {
+    const int q = lane & 3;
+    const int f = q | ((sb & 1) << 2);
+    const __half* base = xs + 256 * sb;
+    const int clo = TY == 114 ? 32 * (q >> 1) + 8 * (q & 1) : 16 * q;
+    const int chi = TY == 114 ? clo + 16 : clo + 8;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const uint2 a = *reinterpret_cast<const uint2*>(base + 4 * ((clo + c) ^ f));
+      const uint2 b = *reinterpret_cast<const uint2*>(base + 4 * ((chi + c) ^ f));
+      lo[2 * c] = *reinterpret_cast<const __half2*>(&a.x);
+      lo[2 * c + 1] = *reinterpret_cast<const __half2*>(&a.y);
+      hi[2 * c] = *reinterpret_cast<const __half2*>(&b.x);
+      hi[2 * c + 1] = *reinterpret_cast<const __half2*>(&b.y);
+    }
+    const float* sp = s16 + 16 * sb;
+    sl0 = sp[clo >> 2];
+    sl1 = sp[(clo >> 2) + 1];
+    sh0 = sp[chi >> 2];
+    sh1 = sp[(chi >> 2) + 1];
+  }
+};
+
+// bytes b0..b3 of v (each < 256) -> (b0, b2), (b1, b3) as exact half integers minus off
+__device__ __forceinline__ void bytes_h2(uint32_t v, __half2 off, __half2& a, __half2& b) {
+  const uint32_t x = __byte_perm(v, 0x64646464u, 0x4240u), y = __byte_perm(v, 0x64646464u, 0x4341u);
+  a = __hsub2(*reinterpret_cast<const __half2*>(&x), off);
+  b = __hsub2(*reinterpret_cast<const __half2*>(&y), off);
+}
+
+// one lane's 64 weights of a super-block as integers (Q6: v - 32) + group coefficients:
+// dot = sum_g c[g] * (sum over group g of w * x) - mlo * sum(x lo) - mhi * sum(x hi)
+template <int TY>
+struct HW {
+  __half2 lo[16], hi[16];
+  float c[4], mlo, mhi;
+  __device__ __forceinline__ void decode(const WideW<TY>& wv, int lane) {
+    const int q = lane & 3;
+    const uint32_t qw[8] = {wv.q0.x, wv.q0.y, wv.q0.z, wv.q0.w, wv.q1.x, wv.q1.y, wv.q1.z, wv.q1.w};
+    if constexpr (TY == 114) {
+      const int n = q >> 1, p = q & 1;
+      const uint32_t hw[8] = {wv.h0.x, wv.h0.y, wv.h0.z, wv.h0.w, wv.h1.x, wv.h1.y, wv.h1.z, wv.h1.w};
+      const __half2 off = __float2half2_rn(1056.f);
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        const uint32_t hb = hw[w] >> (2 * p);
+        const uint32_t l = (qw[w] & 0x0F0F0F0Fu) | ((hb & 0x03030303u) << 4);
+        const uint32_t h = ((qw[w] >> 4) & 0x0F0F0F0Fu) | (((hb >> 4) & 0x03030303u) << 4);
+        bytes_h2(l, off, lo[2 * w], lo[2 * w + 1]);
+        bytes_h2(h, off, hi[2 * w], hi[2 * w + 1]);
+      }
+      const uint32_t wl = n ? wv.hdr.z : wv.hdr.x, wh = n ? wv.hdr.w : wv.hdr.y;
+      const int sh = 16 * p;
+      const float d = __half2float(__ushort_as_half((unsigned short)wv.dbits)) * (1.f / kXS);
+      c[0] = d * (float)((int)(wl << (24 - sh)) >> 24);
+      c[1] = d * (float)((int)(wl << (16 - sh)) >> 24);
+      c[2] = d * (float)((int)(wh << (24 - sh)) >> 24);
+      c[3] = d * (float)((int)(wh << (16 - sh)) >> 24);
+      mlo = mhi = 0.f;
+    } else {
+      const __half2 off = __float2half2_rn(1024.f);
+      uint32_t hw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      if constexpr (TY == 13) {
+        hw[0] = wv.h0.x; hw[1] = wv.h0.y; hw[2] = wv.h0.z; hw[3] = wv.h0.w;
+        hw[4] = wv.h1.x; hw[5] = wv.h1.y; hw[6] = wv.h1.z; hw[7] = wv.h1.w;
+      }
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        uint32_t l = qw[w] & 0x0F0F0F0Fu, h = (qw[w] >> 4) & 0x0F0F0F0Fu;
+        if constexpr (TY == 13) {
+          const uint32_t b = hw[w] >> (2 * q);
+          l |= (b & 0x01010101u) << 4;
+          h |= (b & 0x02020202u) << 3;
+        }
+        bytes_h2(l, off, lo[2 * w], lo[2 * w + 1]);
+        bytes_h2(h, off, hi[2 * w], hi[2 * w + 1]);
+      }
+      const __half2 dd = *reinterpret_cast<const __half2*>(&wv.hdr.x);
+      const float d = __low2float(dd), dmin = __high2float(dd);
+      const uint32_t y = wv.hdr.y, z = wv.hdr.z, ww = wv.hdr.w;
+      const bool first = q < 2;
+      const uint32_t scw = first ? (y & 0x3F3F3F3Fu) : ((ww & 0x0F0F0F0Fu) | ((y >> 2) & 0x30303030u));
+      const uint32_t mw = first ? (z & 0x3F3F3F3Fu) : (((ww >> 4) & 0x0F0F0F0Fu) | ((z >> 2) & 0x30303030u));
+      const int s0 = 8 * ((2 * q) & 3);
+      c[0] = c[1] = d * (1.f / kXS) * (float)((scw >> s0) & 0xFF);
+      c[2] = c[3] = d * (1.f / kXS) * (float)((scw >> (s0 + 8)) & 0xFF);
+      mlo = dmin * (float)((mw >> s0) & 0xFF);
+      mhi = dmin * (float)((mw >> (s0 + 8)) & 0xFF);
+    }
+  }
+};
+
+__device__ __forceinline__ float h2sum16(const __half2* w, const __half2* x) {
+  __half2 a = __hmul2(w[0], x[0]);
+#pragma unroll
+  for (int i = 1; i < 8; ++i) a = __hfma2(w[i], x[i], a);
+  return __low2float(a) + __high2float(a);
+}
+
+template <int TY>
+__device__ __forceinline__ float sb_dot_h2(const HW<TY>& w, const HX<TY>& x) {
+  float r = w.c[0] * h2sum16(w.lo, x.lo);
+  r = fmaf(w.c[1], h2sum16(w.lo + 8, x.lo + 8), r);
+  r = fmaf(w.c[2], h2sum16(w.hi, x.hi), r);
+  r = fmaf(w.c[3], h2sum16(w.hi + 8, x.hi + 8), r);
+  if constexpr (TY != 114) r -= w.mlo * (x.sl0 + x.sl1) + w.mhi * (x.sh0 + x.sh1);
+  return r;
+}
+
+template <int TY1, int MT>
+__device__ void phase_b_h2(const Params& p, const Route<MT>& r, float* sm) {
+  __half* xs = reinterpret_cast<__half*>(sm);  // [MT][2048] swizzled half (x kXS, permuted)
+  float* s16 = sm + MT * kK / 2;               // [MT][128]
+  for (int i = threadIdx.x; i < MT * kK / 4; i += blockDim.x) {
+    const int t = i / (kK / 4);
+    uint2 v = make_uint2(0u, 0u);
+    if (t < p.T) {
+      const uint2 raw = reinterpret_cast<const uint2*>(p.x)[i];
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      v = pack_h4(a.x, a.y, b.x, b.y);
+    }
+    *reinterpret_cast<uint2*>(xs + t * kK + swz<TY1>(4 * (i % (kK / 4)))) = v;
+  }
+  __syncthreads();
+  sums16h<TY1>(xs, s16, MT * kK);
+  const int lane = threadIdx.x & 31, sb = lane >> 2;
+  const int gw = blockIdx.x * kNW + (threadIdx.x >> 5), W = gridDim.x * kNW;
+  const int items = r.nu * kI;
+  float* H = p.scr + Scr<MT>::h;
+  const long up_off = (long)kI * p.rb1;
+  for (int it = gw; it < items; it += W) {
+    const int u = it / kI, j = it % kI;
+    const uint8_t* pg = p.w1 + r.uexp[u] * p.eb1 + (long)j * p.rb1;
+    WideW<TY1> wg, wu;
+    wg.load(pg, sb, lane);
+    wu.load(pg + up_off, sb, lane);
+    const int m = r.umask[u];
+    HW<TY1> hw;
+    hw.decode(wg, lane);
+    float gv[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+      gv[t] = 0.f;
+      if (!(m >> t & 1)) continue;
+      HX<TY1> lx;
+      lx.load(xs + t * kK, s16 + t * (kK / 16), sb, lane);
+      gv[t] = warp_sum(sb_dot_h2<TY1>(hw, lx));
+    }
+    hw.decode(wu, lane);
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+      if (!(m >> t & 1)) continue;
+      HX<TY1> lx;
+      lx.load(xs + t * kK, s16 + t * (kK / 16), sb, lane);
+      const float uu = warp_sum(sb_dot_h2<TY1>(hw, lx));
+      if (lane == 0) H[(long)r.upick[u][t] * kI + j] = gv[t] / (1.f + __expf(-gv[t])) * uu;
+    }
+  }
+}
+
 template <int TY1, int MT>
 __device__ void phase_b(const Params& p, const Route<MT>& r, float* sm) {
   float* xs = sm;                 // [MT][2048] swizzled
@@ -457,6 +650,101 @@ __device__ void phase_c(const Params& p, const Route<MT>& r, float* sm) {
   }
 }
 
+template <int TY2, int MT>
+__device__ void phase_c_h2(const Params& p, const Route<MT>& r, float* sm) {
+  __half* hs = reinterpret_cast<__half*>(sm);  // [kHCh][512] swizzled half
+  float* s16 = sm + kHCh * kI / 2;             // [kHCh][32]
+  float* hsh = s16 + kHCh * 32;            // [MT][256]
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int W = gridDim.x * kNW;
+  constexpr int kGroups = kK / 4;          // 4 output rows a warp
+  constexpr int kTW = 2;                   // groups a warp (W >= 256)
+  const int tn = p.ntok ? min(p.T, *p.ntok) : p.T;
+  for (int i = threadIdx.x; i < MT * kSI; i += blockDim.x) hsh[i] = __ldcg(p.scr + Scr<MT>::hsh + i);
+  float acc[kTW][MT];
+#pragma unroll
+  for (int g = 0; g < kTW; ++g)
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[g][t] = 0.f;
+  const int sbh = (lane >> 2) & 1;
+  const float* H = p.scr + Scr<MT>::h;
+  for (int c0 = 0; c0 < r.np; c0 += kHCh) {
+    const int nc = min(kHCh, r.np - c0);
+    __syncthreads();
+    for (int i = threadIdx.x; i < nc * (kI / 4); i += blockDim.x) {
+      const int c = i / (kI / 4), q = i % (kI / 4);
+      const int pk = r.upick[r.pu[c0 + c]][r.pt[c0 + c]];
+      const float4 v = __ldcg(reinterpret_cast<const float4*>(H + (long)pk * kI) + q);
+      *reinterpret_cast<uint2*>(hs + c * kI + swz<TY2>(4 * q)) = pack_h4(v.x, v.y, v.z, v.w);
+    }
+    __syncthreads();
+    sums16h<TY2>(hs, s16, nc * kI);
+#pragma unroll
+    for (int g = 0; g < kTW; ++g) {
+      const int grp = blockIdx.x * kNW + warp + g * W;
+      if (grp >= kGroups) break;
+      const int n = grp * 4 + (lane >> 3);
+      WideW<TY2> wv;
+      HW<TY2> hw;
+      int cu = -1;
+      for (int c = 0; c < nc; ++c) {
+        const int u = r.pu[c0 + c], t = r.pt[c0 + c];
+        if (u != cu) {
+          wv.load(p.w2 + r.uexp[u] * p.eb2 + (long)n * p.rb2, sbh, lane);
+          hw.decode(wv, lane);
+          cu = u;
+        }
+        HX<TY2> lx;
+        lx.load(hs + c * kI, s16 + c * 32, sbh, lane);
+        const float v = r.wt[r.upick[u][t]] * sb_dot_h2<TY2>(hw, lx);
+#pragma unroll
+        for (int tt = 0; tt < MT; ++tt)
+          if (tt == t) acc[g][tt] += v;
+      }
+    }
+  }
+  __syncthreads();  // hsh staged (when np == 0 there was no barrier above)
+  float sg[MT];
+#pragma unroll
+  for (int t = 0; t < MT; ++t) sg[t] = __ldcg(p.scr + Scr<MT>::sg + t);
+#pragma unroll
+  for (int g = 0; g < kTW; ++g) {
+    const int grp = blockIdx.x * kNW + warp + g * W;
+    if (grp >= kGroups) break;
+    const int n = grp * 4 + (lane >> 3), i8 = lane & 7;
+    // shared down row n: lane i8 has columns 32 i8 .. 32 i8 + 31 (one Q8_0 block)
+    const uint8_t* row = p.sdn + (long)n * p.sdn_rb;
+    const uint4 q0 = __ldcg(reinterpret_cast<const uint4*>(row + 32 * i8));
+    const uint4 q1 = __ldcg(reinterpret_cast<const uint4*>(row + 32 * i8 + 16));
+    const float d = __half2float(__ldg(reinterpret_cast<const __half*>(row + kSI + 2 * i8)));
+    const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    float sh[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) sh[t] = 0.f;
+    // straightforward order (bank conflicts are cheap at this size)
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+#pragma unroll
+      for (int t = 0; t < MT; ++t) {
+        const float4 xv = *reinterpret_cast<const float4*>(hsh + t * kSI + 32 * i8 + 4 * w);
+        float a = sh[t];
+        a = fmaf(s8f_i(qw[w], 0), xv.x, a);
+        a = fmaf(s8f_i(qw[w], 1), xv.y, a);
+        a = fmaf(s8f_i(qw[w], 2), xv.z, a);
+        a = fmaf(s8f_i(qw[w], 3), xv.w, a);
+        sh[t] = a;
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+      float v = fmaf(sg[t] * d, sh[t], acc[g][t]);
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (i8 == 0 && t < p.T) p.out[(long)t * kK + n] = __float2half(t < tn ? v : 0.f);
+    }
+  }
+}
+
 template <int MT>
 constexpr int smem_floats() {
   constexpr int a = MT * kK;
@@ -466,7 +754,7 @@ constexpr int smem_floats() {
 }
 
 // PH: -1 = all phases (grid barriers), 0 / 1 / 2 = one phase (separate launches)
-template <int TY1, int TY2, int MT, int PH>
+template <int TY1, int TY2, int MT, int PH, bool H2>
 __global__ void __launch_bounds__(kNW * 32, 2) moe_block_kernel(Params p) {
   __shared__ __align__(16) float sm[smem_floats<MT>()];
   __shared__ Route<MT> r;
@@ -477,11 +765,15 @@ __global__ void __launch_bounds__(kNW * 32, 2) moe_block_kernel(Params p) {
     __syncthreads();
     route_rows<MT>(p, r, tn);
   }
-  if constexpr (PH < 0 || PH == 1) phase_b<TY1, MT>(p, r, sm);
+  if constexpr (PH < 0 || PH == 1) {
+    if constexpr (H2) phase_b_h2<TY1, MT>(p, r, sm);
+    else phase_b<TY1, MT>(p, r, sm);
+  }
   if constexpr (PH < 0) grid_sync(p.ctr);
   if constexpr (PH < 0 || PH == 2) {
     __syncthreads();
-    phase_c<TY2, MT>(p, r, sm);
+    if constexpr (H2) phase_c_h2<TY2, MT>(p, r, sm);
+    else phase_c<TY2, MT>(p, r, sm);
   }
 }
 
@@ -558,17 +850,26 @@ inline void gguf_moe_block_pascal_run(
   p.out = static_cast<__half*>(out.data_ptr());
   p.T = T;
   const auto st = LaunchKernel::resolve_device(device.unwrap());
-#define MB(A, B, M)                                                   \
+  const bool h2 = (fused >> 4) & 1;
+  fused &= 15;
+#define MB(A, B, M)        \
+  do {                     \
+    if (h2)                \
+      MBH(A, B, M, true);  \
+    else                   \
+      MBH(A, B, M, false); \
+  } while (0)
+#define MBH(A, B, M, H)                                                   \
   do {                                                                \
     if (fused == 1) {                                                 \
-      moe_block_kernel<A, B, M, -1><<<(int)grid, kNW * 32, 0, st>>>(p); \
+      moe_block_kernel<A, B, M, -1, H><<<(int)grid, kNW * 32, 0, st>>>(p); \
     } else {                                                          \
       if (fused != 3 && fused != 4)                                   \
-        moe_block_kernel<A, B, M, 0><<<(int)grid, kNW * 32, 0, st>>>(p); \
+        moe_block_kernel<A, B, M, 0, H><<<(int)grid, kNW * 32, 0, st>>>(p); \
       if (fused != 2 && fused != 4)                                   \
-        moe_block_kernel<A, B, M, 1><<<(int)grid, kNW * 32, 0, st>>>(p); \
+        moe_block_kernel<A, B, M, 1, H><<<(int)grid, kNW * 32, 0, st>>>(p); \
       if (fused != 2 && fused != 3)                                   \
-        moe_block_kernel<A, B, M, 2><<<(int)grid, kNW * 32, 0, st>>>(p); \
+        moe_block_kernel<A, B, M, 2, H><<<(int)grid, kNW * 32, 0, st>>>(p); \
     }                                                                 \
   } while (0)
 #define MB2(A, B) \
@@ -586,6 +887,7 @@ inline void gguf_moe_block_pascal_run(
   else CHECK_HOST(false) << "gguf_moe_block: type pair";
 #undef MB2
 #undef MB
+#undef MBH
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -594,7 +896,11 @@ inline int64_t gguf_moe_block_pascal_occupancy(int64_t type1, int64_t type2, int
   using namespace gguf_moe_block;
   int n = 0;
   auto occ = [&](auto k) { cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, k, kNW * 32, 0); };
-#define OC(A, B) (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1>) : occ(moe_block_kernel<A, B, 4, -1>))
+  const bool h2 = (mt >> 4) & 1;
+  mt &= 15;
+#define OC(A, B)                                                                                          \
+  (h2 ? (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1, true>) : occ(moe_block_kernel<A, B, 4, -1, true>)) \
+      : (mt <= 2 ? occ(moe_block_kernel<A, B, 2, -1, false>) : occ(moe_block_kernel<A, B, 4, -1, false>)))
   if (type1 == 12 && type2 == 13) OC(12, 13);
   else if (type1 == 12 && type2 == 114) OC(12, 114);
   else if (type1 == 13 && type2 == 114) OC(13, 114);

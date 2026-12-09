@@ -175,7 +175,7 @@ def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
 
 # ---- prefill: experts grouped by expert, weights decoded once per token tile ----
 # fp16 tiles + HFMA2 with fp16 sums over 16 columns (folded to fp32); 0 = fp32 FMA
-_PF_F16 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "0"))
+_PF_F16 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "1"))
 PF_MAX_CHUNK = 2048  # tokens a launch (bounds the fp32 scratch: S x (I + N) x 4 bytes)
 
 

@@ -131,11 +131,17 @@ aggregate tok/s with prefill included; two-needle test at 9k passes plain and MT
 | One-launch HC mix (norm + down + inject + grid barrier + up); all-reduce fused with the gated combine | 3 kernels + combine GEMV | ~0.3 ms a step | `SGLANG_PASCAL_HC_FUSED=0`, `SGLANG_PASCAL_AR_COMBINE=0` |
 | Grouped-by-expert GGUF MoE prefill (`moe_gguf.py`) | per-expert dequant + cuBLAS loop | read 611 -> 878 tok/s | `SGLANG_PASCAL_MOE_PF=0` |
 | CUDA QSA sparse-attention prefill (`sparse_prefill.py`); GDN chunk tiles; chunk 4096 | Triton chunk prefill (24 -> 5.5 ms a layer) | read 878 -> 1146 tok/s | `SGLANG_PASCAL_SPARSE_PREFILL=0` |
+| fp16x2 (HFMA2) expert dot products in the MoE block: weights decoded once to half2 integers, shared by the rows, fp32 sums every 16 (rel err 2e-4 -> 1.7e-3) | fp32 dequant + FMA per row | MTP prose 118.3 -> 123.3, code 132.3 -> 139.8, plain 96.6 -> 98.4 | `SGLANG_PASCAL_MOE_BLOCK_H2=0` |
+| fp16 tiles + HFMA2 in the grouped MoE prefill, now default | fp32 FMA tiles | read 1137 -> 1192 tok/s | `SGLANG_PASCAL_MOE_PF_F16=0` |
 
 Tried and dropped (measured): data-parallel attention (`--attn-dp-size 2`, plain
 -25%, read -39%); batched MoE grouped by expert (2.5-3x slower: the kernel is
 compute-bound per pick, chats share few experts); host-side gaps (GPU is >96%
 busy with MTP; the remaining cost is ~1 us a graph node over ~1430 kernels a step).
+More MTP draft steps: 2 steps 91 / 112 tok/s, 3 steps 84 / 104 (vs 118 / 132 at 1):
+the second draft token is accepted ~25% of the time while the step grows 14 -> 21 ms.
+Host PLE gather on rank 0 only (card 1's host reads take ~100 us vs 13): no change,
+the read is off the critical path.
 In-server each all-reduce costs ~16 us vs ~5 us standalone: mostly one card
 waiting for the other.
 
