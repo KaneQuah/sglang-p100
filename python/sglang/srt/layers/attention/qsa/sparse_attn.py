@@ -129,7 +129,23 @@ def _sparse_gqa_prefill(
     )
 
 
+def _pascal_sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
+    from sglang.srt.pascal import is_pascal
+
+    if not q.is_cuda or not is_pascal():
+        return None
+    from sglang.srt.pascal.sparse_prefill import sparse_prefill
+
+    return sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale)
+
+
 def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, scale):
+    out = _pascal_sparse_prefill(
+        q, k, v, indices, cu_seqlens, cu_seqlens[:-1],
+        cu_seqlens[1:] - cu_seqlens[:-1], scale,
+    )
+    if out is not None:
+        return out
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -390,6 +406,9 @@ def sparse_gqa_fwd_interface_triton_ck(
     q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
 ):
     k, v = k.contiguous(), v.contiguous()
+    out = _pascal_sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale)
+    if out is not None:
+        return out
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
