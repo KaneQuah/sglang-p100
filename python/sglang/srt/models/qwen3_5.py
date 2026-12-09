@@ -182,6 +182,17 @@ if _use_aiter:
         smallm_fp8_gemm_enabled,
     )
 _hip_use_alt_stream = get_bool_env_var("SGLANG_ALT_STREAM") and _is_hip
+
+
+def _is_pascal() -> bool:
+    if not _is_cuda:
+        return False
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal()
+
+
+_on_pascal = _is_pascal()
 _gdn_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_GDN_QKVZ_BA_ALT_STREAM", "False") and _hip_use_alt_stream
 )
@@ -849,6 +860,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
+        if _on_pascal and isinstance(hidden_states, torch.Tensor):
+            # Pascal GGUF decode: in_proj_qkvz and in_proj_ba in one Q8_0R mat-vec launch
+            from sglang.srt.pascal.gguf import grouped_q8r_linears
+
+            out = grouped_q8r_linears(
+                hidden_states, (self.in_proj_qkvz, self.in_proj_ba)
+            )
+            if out is not None:
+                return out[0], out[1]
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
