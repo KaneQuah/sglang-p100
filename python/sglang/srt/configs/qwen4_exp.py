@@ -169,4 +169,9 @@ class Qwen4ExpConfig(PretrainedConfig):
         self.rope_parameters = rope_parameters or getattr(
             self.text_config, "rope_parameters", {}
         )
+        # YaRN validation of the copied rope_parameters reads this on the top-level config
+        self.max_position_embeddings = kwargs.pop(
+            "max_position_embeddings",
+            getattr(self.text_config, "max_position_embeddings", None),
+        )
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)

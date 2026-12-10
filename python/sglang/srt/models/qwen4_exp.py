@@ -1347,9 +1347,30 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
     def _load_qweight(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         start = self.shard_indices.org_vocab_start_index
         end = self.shard_indices.org_vocab_end_index
+        logger.info(
+            "PLE GGUF qweight load: %s %s contiguous=%s device=%s",
+            loaded_weight.dtype, tuple(loaded_weight.shape), loaded_weight.is_contiguous(), loaded_weight.device,
+        )
         if loaded_weight.dtype != torch.uint8:  # BF16 / F16 table: keep its raw bytes
             loaded_weight = loaded_weight.contiguous().view(torch.uint8)
         rows_total, row_bytes = loaded_weight.shape
+        from sglang.srt.pascal import ple_ssd
+
+        if (
+            ple_ssd.enabled()
+            and loaded_weight.numel() >= 1 << 30
+            and not loaded_weight.is_cuda
+            and loaded_weight.is_contiguous()
+        ):
+            # The n-gram table stays in its memory-mapped file on SSD: this rank's rows are a view
+            # of the mapping, gathered on the host per lookup (pascal/ple_ssd.py).
+            self.host_table = loaded_weight[start : max(start, min(end, rows_total))]
+            self._ssd_vstart = start
+            logger.info(
+                "PLE GGUF table on SSD (memory-mapped, not pinned): rows %d-%d, %.2f GiB",
+                start, end, self.host_table.numel() / 2**30,
+            )
+            return
         # exact-size pinned allocation: torch's pinned allocator rounds up to a power of two
         # (a 10.1 GiB Q8_0 n-gram shard would pin 16 GiB a rank)
         from sglang.srt.models.qwen4_exp_ple_table import _alloc_cuda_host_table
@@ -1388,7 +1409,24 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
             (*input_ids.shape, self.embedding_dim), input_ids.device
         )
         flat_ids = input_ids.reshape(-1)
-        if flat_ids.numel() and self.table_type not in _GGUF_HOST_ROW_BYTES:
+        if flat_ids.numel() and getattr(self, "_ssd_vstart", None) is not None:
+            if getattr(self, "_ssd", None) is None:
+                from sglang.srt.pascal.ple_ssd import SsdRowGather
+
+                self._ssd = SsdRowGather(self.host_table, self._ssd_vstart, input_ids.device)
+            rows, local = self._ssd(flat_ids)
+            _gather_gguf_rows_from_host_any_kernel[(flat_ids.numel(),)](
+                rows.data_ptr(),
+                local,
+                _gk._iq4nl_lut(input_ids.device),
+                out,
+                rows.shape[1],
+                0,
+                rows.shape[0],
+                EMBED_DIM=self.embedding_dim,
+                QTYPE=self.table_type,
+            )
+        elif flat_ids.numel() and self.table_type not in _GGUF_HOST_ROW_BYTES:
             _gather_gguf_rows_from_host_any_kernel[(flat_ids.numel(),)](
                 self.host_table.data_ptr(),
                 flat_ids,

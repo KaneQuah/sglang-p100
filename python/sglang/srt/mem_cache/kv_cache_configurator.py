@@ -3503,6 +3503,17 @@ class KVCacheConfigurator:
                 f"If using speculative decoding, draft weights are now counted."
             )
 
+        from sglang.srt.pascal import kv_host
+
+        host = kv_host.budget_bytes()
+        if host is not None:
+            # full-attention KV in host RAM: the pool is sized by the RAM budget (VRAM still has to
+            # hold the linear-attention state, checked above, and the per-token indexer cache)
+            logger.info(
+                "KV cache in host RAM: %.1f GiB budget a rank (VRAM left after the fixed pools: %.2f GiB)",
+                host / (1 << 30), rest_memory,
+            )
+            return host
         return int(rest_memory * (1 << 30))  # return in bytes
 
     def _calculate_mamba_ratio(self) -> int:

@@ -2471,6 +2471,13 @@ def _set_mha_kv_buffer_prefix_valid(
     )
 
 
+def _pascal_kv_host_region(device):
+    # SGLANG_PASCAL_KV_HOST=1: full-attention K / V in pinned, device-mapped host RAM
+    from sglang.srt.pascal import kv_host
+
+    return kv_host.region(device)
+
+
 class MHATokenToKVPool(KVCache, MHAKVView):
     _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
 
@@ -2751,7 +2758,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
                 if self.enable_custom_mem_pool
-                else nullcontext()
+                else _pascal_kv_host_region(self.device)
             ):
                 buf = self.quant_method.create_buffers(
                     self.size + self.page_size,
@@ -2875,7 +2882,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
                 if self.enable_custom_mem_pool
-                else nullcontext()
+                else _pascal_kv_host_region(self.device)
             ):
                 # The padded page (slot 0's page) absorbs dummy padded-token writes.
                 if self.kv_cache_layout == "vectorized_5d":

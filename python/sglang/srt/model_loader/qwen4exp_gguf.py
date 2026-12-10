@@ -247,7 +247,9 @@ def qwen4exp_gguf_weights(
                         out_f16.add(base)
                         yield name, torch.tensor(_F16)
                         continue
-                yield name, (torch.tensor(_F16) if int(t) == _BF16 else t)
+                # the n-gram table stays BF16 (memory-mapped, rows decoded per lookup)
+                keep = ".ngram_embedding" in base
+                yield name, (torch.tensor(_F16) if int(t) == _BF16 and not keep else t)
             continue
 
         quantized = name.endswith(".qweight")
@@ -277,7 +279,7 @@ def qwen4exp_gguf_weights(
             quantized = False
             suffix = ".weight"
             name = base + suffix
-        elif quantized and qtypes.get(base) == _BF16:
+        elif quantized and qtypes.get(base) == _BF16 and ".ngram_embedding" not in base:
             t = _to_fp16(t, _BF16)
         elif quantized and base in out_f16:
             t = _to_fp16(t, qtypes[base])
