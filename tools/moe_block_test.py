@@ -19,7 +19,7 @@ from gguf import GGUFReader, dequantize
 from gguf import GGMLQuantizationType as GT
 
 from sglang.srt.pascal import moe_block
-from sglang.srt.pascal.moe_gguf import moe_gguf, repack_q6k_down
+from sglang.srt.pascal.moe_gguf import moe_gguf, repack_iq3s, repack_q6k_down
 
 GGUF = os.environ.get("MOE_TEST_GGUF", "/scratch/sglang-p100/models/qwen4-35b-a3b/model-00001-of-00002.gguf")
 dev = "cuda"
@@ -71,6 +71,11 @@ def load_layer(L, rank=0, ep=2):
         w2 = torch.from_numpy(np.ascontiguousarray(dn[e0 : e0 + E])).to(dev)
     if type2 == 14:
         w2 = repack_q6k_down(w2)
+    if os.environ.get("MOE_TEST_IQ3S_REPACK", "0") == "1":  # as SGLANG_PASCAL_IQ3S_REPACK=1 loads it (type 121)
+        if type1 == 21:
+            w1, type1 = repack_iq3s(w1), 121
+        if type2 == 21:
+            w2, type2 = repack_iq3s(w2), 121
     _, rw = raw(f"blk.{L}.ffn_gate_inp.weight")
     _, sgw = raw(f"blk.{L}.ffn_gate_inp_shexp.weight")
     tsg, sg = raw(f"blk.{L}.ffn_gate_shexp.weight")

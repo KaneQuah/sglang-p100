@@ -8,7 +8,7 @@ from gguf import GGMLQuantizationType as GT
 from gguf import GGML_QUANT_SIZES
 from gguf import quants as gq
 
-from sglang.srt.pascal.moe_gguf import _TYPES, moe_gguf, moe_gguf_prefill
+from sglang.srt.pascal.moe_gguf import _TYPES, moe_gguf, moe_gguf_prefill, repack_iq3s
 
 rng = np.random.default_rng(0)
 BS = {8: 32, 20: 32}  # block size; everything else 256
@@ -35,12 +35,24 @@ def rand_rows(qt, rows, cols):
     return flat, ref
 
 
+def _raw(t):
+    return 21 if t == 121 else t  # 121 = IQ3_S repacked (repack_iq3s)
+
+
+def name(t):
+    return "IQ3_S/R" if t == 121 else GT(t).name
+
+
 def run(t1, t2, I, T, E=8, K=2048, topk=8, pf=False):
-    w1, r1 = zip(*[rand_rows(t1, 2 * I, K) for _ in range(E)])
-    w2, r2 = zip(*[rand_rows(t2, K, I) for _ in range(E)])
+    w1, r1 = zip(*[rand_rows(_raw(t1), 2 * I, K) for _ in range(E)])
+    w2, r2 = zip(*[rand_rows(_raw(t2), K, I) for _ in range(E)])
     dev = "cuda"
     W1 = torch.from_numpy(np.stack(w1)).to(dev)
     W2 = torch.from_numpy(np.stack(w2)).to(dev)
+    if t1 == 121:
+        W1 = repack_iq3s(W1)
+    if t2 == 121:
+        W2 = repack_iq3s(W2)
     R1 = torch.from_numpy(np.stack(r1)).to(dev)
     R2 = torch.from_numpy(np.stack(r2)).to(dev)
     x = (torch.randn(T, K, device=dev) * 0.02).half()  # keeps the fp16 output finite
@@ -67,22 +79,22 @@ for t in types:
         for T in (1, 3):
             e = run(t, t, I, T)
             worst = max(worst, e)
-            print(f"{GT(t).name:8s} I={I} T={T} rel err {e:.2e}", flush=True)
+            print(f"{name(t):8s} I={I} T={T} rel err {e:.2e}", flush=True)
 # mixed gate/up vs down types as the GSQ-RCO builds have them
-for t1, t2 in ((16, 21), (29, 18), (22, 12), (21, 14)):
+for t1, t2 in ((16, 21), (29, 18), (22, 12), (21, 14), (16, 121), (121, 12)):
     e = run(t1, t2, 512, 2)
     worst = max(worst, e)
-    print(f"{GT(t1).name}/{GT(t2).name} rel err {e:.2e}", flush=True)
+    print(f"{name(t1)}/{name(t2)} rel err {e:.2e}", flush=True)
 # grouped prefill kernel
 for t in types:
     for I in (512, 256):
         e = run(t, t, I, 48, pf=True)
         worst = max(worst, e)
-        print(f"prefill {GT(t).name:8s} I={I} T=48 rel err {e:.2e}", flush=True)
+        print(f"prefill {name(t):8s} I={I} T=48 rel err {e:.2e}", flush=True)
 for t1, t2 in ((14, 12), (14, 21)):  # raw Q6_K gate / up (lane-8 decode in the prefill)
     e = run(t1, t2, 512, 48, pf=True)
     worst = max(worst, e)
-    print(f"prefill {GT(t1).name}/{GT(t2).name} rel err {e:.2e}", flush=True)
+    print(f"prefill {name(t1)}/{name(t2)} rel err {e:.2e}", flush=True)
 e = run(16, 21, 512, 48, pf=True)
 worst = max(worst, e)
 print(f"prefill IQ2_XXS/IQ3_S rel err {e:.2e}", flush=True)
@@ -99,4 +111,4 @@ for t in [16, 17, 18, 19, 21, 22, 23, 29]:
         y = _gk.matmul(W, x, t, 1000).float()
         r = x.float() @ torch.from_numpy(ref).cuda().T
         e = ((y - r).norm() / r.norm()).item()
-        print(f"dense {GT(t).name:8s} M={M} K={K} rel err {e:.2e}", "OK" if e < 2e-3 else "BAD", flush=True)
+        print(f"dense {name(t):8s} M={M} K={K} rel err {e:.2e}", "OK" if e < 2e-3 else "BAD", flush=True)

@@ -679,10 +679,12 @@ __device__ __forceinline__ int hl8_pos(int q) {  // float4 chunk q of an h vecto
   const int G = q >> 1;
   return 8 * G + 4 * (G >> 2) + 4 * (q & 1);
 }
+template <int TY>
 __device__ __forceinline__ float l8_dot(const gguf_iq::L8& w, const float4& a0, const float4& a1) {
   const float x0[4] = {a0.x, a0.y, a0.z, a0.w}, x1[4] = {a1.x, a1.y, a1.z, a1.w};
   float a = dot4s(w.w0, w.s, x0, 0.f);
   a = dot4s(w.w1, w.s >> 4, x1, a);
+  if constexpr (gguf_iq::l8_no_c<TY>()) return w.f * a;  // 0 * xsum is not folded under IEEE
   const float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
   return fmaf(w.f, a, w.c * xsum);
 }
@@ -726,8 +728,8 @@ __device__ void phase_b_l8t(const Params& p, const Route<MT>& r, float* sm) {
         const float* xp = xs + t * kXL8 + xl8_pos(2 * (32 * sb + 4 * k + g4));
         const float4 a0 = *reinterpret_cast<const float4*>(xp);
         const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
-        g[t] += l8_dot(wg, a0, a1);
-        uu[t] += l8_dot(wu, a0, a1);
+        g[t] += l8_dot<TY>(wg, a0, a1);
+        uu[t] += l8_dot<TY>(wu, a0, a1);
       }
     }
 #pragma unroll
@@ -752,6 +754,7 @@ __device__ void phase_b_l8(const Params& p, const Route<MT>& r, float* sm) {
     case 22: phase_b_l8t<22, MT, NSB2>(p, r, sm); break;
     case 23: phase_b_l8t<23, MT, NSB2>(p, r, sm); break;
     case 29: phase_b_l8t<29, MT, NSB2>(p, r, sm); break;
+    case 121: phase_b_l8t<121, MT, NSB2>(p, r, sm); break;
     default: phase_b_l8t<21, MT, NSB2>(p, r, sm); break;
   }
 }
@@ -811,7 +814,7 @@ __device__ void phase_c_l8t(const Params& p, const Route<MT>& r, float* sm) {
           const float* xp = hs + c * kHL8 + hl8_pos(2 * gi);
           const float4 a0 = *reinterpret_cast<const float4*>(xp);
           const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
-          dot += l8_dot(wl[k], a0, a1);
+          dot += l8_dot<TY>(wl[k], a0, a1);
         }
         const float v = r.wt[r.upick[u][t]] * dot;
 #pragma unroll
@@ -884,6 +887,7 @@ __device__ void phase_c_l8(const Params& p, const Route<MT>& r, float* sm) {
     case 22: phase_c_l8t<22, MT, NSB2>(p, r, sm); break;
     case 23: phase_c_l8t<23, MT, NSB2>(p, r, sm); break;
     case 29: phase_c_l8t<29, MT, NSB2>(p, r, sm); break;
+    case 121: phase_c_l8t<121, MT, NSB2>(p, r, sm); break;
     default: phase_c_l8t<21, MT, NSB2>(p, r, sm); break;
   }
 }

@@ -56,7 +56,7 @@ using gguf_iq::is_lane8;
     static constexpr int kBytes = gguf_iq::sb_bytes<TY>();     \
     static constexpr int kSums = 1;                            \
   };
-L8FMT(8) L8FMT(20) L8FMT(16) L8FMT(17) L8FMT(18) L8FMT(19) L8FMT(21) L8FMT(22) L8FMT(23) L8FMT(29)
+L8FMT(8) L8FMT(20) L8FMT(16) L8FMT(17) L8FMT(18) L8FMT(19) L8FMT(21) L8FMT(121) L8FMT(22) L8FMT(23) L8FMT(29)
 #undef L8FMT
 
 // sum_k byte_k(w) * (x_k with sign bit k of s flipped), over 4 bytes; bit 0 of s = k 0
@@ -808,7 +808,7 @@ inline void gguf_moe_pascal_run(
       case 12: return Fmt<12>::kBytes; case 13: return Fmt<13>::kBytes; case 14: return Fmt<14>::kBytes;
       case 8: return Fmt<8>::kBytes; case 20: return Fmt<20>::kBytes; case 16: return Fmt<16>::kBytes;
       case 17: return Fmt<17>::kBytes; case 18: return Fmt<18>::kBytes; case 19: return Fmt<19>::kBytes;
-      case 21: return Fmt<21>::kBytes; case 22: return Fmt<22>::kBytes; case 23: return Fmt<23>::kBytes;
+      case 21: return Fmt<21>::kBytes; case 121: return Fmt<121>::kBytes; case 22: return Fmt<22>::kBytes; case 23: return Fmt<23>::kBytes;
       case 29: return Fmt<29>::kBytes; default: return 0;
     }
   };
@@ -839,7 +839,7 @@ inline void gguf_moe_pascal_run(
 #undef GUW
   } else switch (type1) {
 #define GUT(TY) case TY: launch_gate_up<TY>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
-    GUT(12) GUT(13) GUT(14) GUT(8) GUT(20) GUT(16) GUT(17) GUT(18) GUT(19) GUT(21) GUT(22) GUT(23) GUT(29)
+    GUT(12) GUT(13) GUT(14) GUT(8) GUT(20) GUT(16) GUT(17) GUT(18) GUT(19) GUT(21) GUT(121) GUT(22) GUT(23) GUT(29)
 #undef GUT
     default: CHECK_HOST(false) << "gguf_moe_pascal: gate/up type";
   }
@@ -852,7 +852,7 @@ inline void gguf_moe_pascal_run(
 #undef DW
   } else switch (type2) {
 #define DNT(TY) case TY: launch_down<TY>(I / 256, H, W2, ID, WT, O, T, topk, N, eb2, rb2, st); break;
-    DNT(14) DNT(8) DNT(20) DNT(16) DNT(17) DNT(18) DNT(19) DNT(21) DNT(22) DNT(23) DNT(29)
+    DNT(14) DNT(8) DNT(20) DNT(16) DNT(17) DNT(18) DNT(19) DNT(21) DNT(121) DNT(22) DNT(23) DNT(29)
 #undef DNT
     default: CHECK_HOST(false) << "gguf_moe_pascal: down type";
   }
@@ -915,7 +915,7 @@ inline void gguf_l8_mv_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::
   const long ldx = (long)LX.unwrap(), ldy = (long)LY.unwrap(), rb = (long)w.stride(0);
 #define LM(T, MM) l8_mv_kernel<T, MM><<<g, kWarps * 32, smem, st>>>(X, W, Y, M, N, K, ldx, ldy, rb)
 #define LT(T) case T: if (MT == 1) LM(T, 1); else if (MT == 2) LM(T, 2); else LM(T, 4); break;
-  switch (type) { LT(8) LT(20) LT(16) LT(17) LT(18) LT(19) LT(21) LT(22) LT(23) LT(29) }
+  switch (type) { LT(8) LT(20) LT(16) LT(17) LT(18) LT(19) LT(21) LT(121) LT(22) LT(23) LT(29) }
 #undef LT
 #undef LM
   CHECK_CUDA(cudaGetLastError());

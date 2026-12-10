@@ -16,7 +16,7 @@ namespace gguf_iq {
 
 template <int TY>
 constexpr bool is_lane8() {
-  return TY == 8 || TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 20 || TY == 21 || TY == 22 ||
+  return TY == 8 || TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 20 || TY == 21 || TY == 121 || TY == 22 ||
          TY == 23 || TY == 29;
 }
 
@@ -31,7 +31,7 @@ constexpr bool is_l8x() {
 template <int TY>
 constexpr int sb_bytes() {
   return TY == 14 ? 210 : TY == 8 ? 272 : TY == 20 ? 144 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 18 ? 98 : TY == 19 ? 50
-       : TY == 21 ? 110 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 29 ? 56 : 0;
+       : TY == 21 ? 110 : TY == 121 ? 112 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 29 ? 56 : 0;
 }
 
 template <int K>
@@ -60,6 +60,12 @@ __device__ __forceinline__ uint32_t iq4_lut(uint32_t q) {
   const uint32_t lo = __byte_perm(t0, t1, sel & 0x7777u), hi = __byte_perm(t2, t3, sel & 0x7777u);
   const uint32_t m = ((q >> 3) & 0x01010101u) * 0xffu;
   return (lo & ~m) | (hi & m);
+}
+
+// types whose lane8_raw affine term c is always 0 (signed grids): callers skip the x sum
+template <int TY>
+__device__ __host__ constexpr bool l8_no_c() {
+  return TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 121 || TY == 22;
 }
 
 struct L8 {
@@ -132,6 +138,19 @@ __device__ __forceinline__ L8 lane8_raw(const uint8_t* __restrict__ sb, int ib, 
     r.w1 = __ldg(&kIQ3XXS[i2 >> 8]);
     r.s = ksign8((aux >> (7 * g)) & 127);
     r.f = ld_f16(sb) * (0.5f + (float)(aux >> 28)) * 0.5f;
+  } else if constexpr (TY == 121) {  // IQ3_S repacked (repack_iq3s): 3 wide loads, CSE'd over ib
+    // [i2 u16 x 8 for lane g at 16g][signs x 8 for lane g at 64 + 8g][qh x 8 | scales x 4 | d]
+    const uint4 iv = __ldg(reinterpret_cast<const uint4*>(sb + 16 * g));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(sb + 64 + 8 * g));
+    const uint4 hv = __ldg(reinterpret_cast<const uint4*>(sb + 96));
+    const uint32_t iw = (ib & 4) ? ((ib & 2) ? iv.w : iv.z) : ((ib & 2) ? iv.y : iv.x);
+    const uint32_t i2 = (iw >> (16 * (ib & 1))) & 0xFFFFu;
+    const uint32_t qh = (((ib & 4) ? hv.y : hv.x) >> (8 * (ib & 3))) & 255u;
+    const uint32_t sc = (hv.z >> (4 * ib)) & 15u;
+    r.w0 = __ldg(&kIQ3S[(i2 & 255) | ((qh << (8 - 2 * g)) & 256u)]);
+    r.w1 = __ldg(&kIQ3S[(i2 >> 8) | ((qh << (7 - 2 * g)) & 256u)]);
+    r.s = (((ib & 4) ? sv.y : sv.x) >> (8 * (ib & 3))) & 255u;
+    r.f = __half2float(__ushort_as_half((unsigned short)(hv.w & 0xFFFFu))) * (float)(1 + 2 * sc);
   } else if constexpr (TY == 21) {  // IQ3_S
     const uint32_t i2 = ld_u16(sb + 2 + 8 * ib + 2 * g);
     const uint32_t qh = __ldg(sb + 66 + ib);
@@ -175,7 +194,7 @@ namespace gguf_iq {
 // runtime-typed versions (one kernel for every lane-8 type; the switch is warp-uniform)
 __host__ __device__ __forceinline__ int sb_bytes_rt(int ty) {
   return ty == 14 ? 210 : ty == 8 ? 272 : ty == 20 ? 144 : ty == 16 ? 66 : ty == 17 ? 74 : ty == 18 ? 98 : ty == 19 ? 50
-       : ty == 21 ? 110 : ty == 22 ? 82 : ty == 23 ? 136 : ty == 29 ? 56 : 0;
+       : ty == 21 ? 110 : ty == 121 ? 112 : ty == 22 ? 82 : ty == 23 ? 136 : ty == 29 ? 56 : 0;
 }
 
 __device__ __forceinline__ L8 lane8_raw_rt(int ty, const uint8_t* __restrict__ sb, int ib, int g) {
@@ -190,6 +209,7 @@ __device__ __forceinline__ L8 lane8_raw_rt(int ty, const uint8_t* __restrict__ s
     case 22: return lane8_raw<22>(sb, ib, g);
     case 23: return lane8_raw<23>(sb, ib, g);
     case 29: return lane8_raw<29>(sb, ib, g);
+    case 121: return lane8_raw<121>(sb, ib, g);
     default: return lane8_raw<21>(sb, ib, g);
   }
 }

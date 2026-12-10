@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import logging
 import warnings
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -739,6 +740,17 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             if _pm.enabled():
                 # 16-byte aligned Q6_K rows for the Pascal decode kernel (+12 B a row)
                 layer.w2_qweight.data = _pm.repack_q6k_down(layer.w2_qweight.data)
+        if _is_pascal_gguf():
+            from sglang.srt.pascal import moe_gguf as _pm
+
+            if _pm.enabled() and os.environ.get("SGLANG_PASCAL_IQ3S_REPACK", "0") == "1":
+                for wn, tn in (("w13_qweight", "w13_qweight_type"), ("w2_qweight", "w2_qweight_type")):
+                    w, tp = getattr(layer, wn), getattr(layer, tn)
+                    if tp.weight_type == 21 and w.dim() == 3 and w.shape[2] % 110 == 0:
+                        # IQ3_S rows the Pascal lane-8 kernels read with wide loads (+2 B a 256):
+                        # prefill +6% (read 1060 vs 1000 tok/s), decode -2%, so off by default
+                        w.data = _pm.repack_iq3s(w.data)
+                        tp.weight_type = _pm.IQ3SR
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

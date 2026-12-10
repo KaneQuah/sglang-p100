@@ -8,7 +8,7 @@ from gguf import GGMLQuantizationType as GT
 from gguf import quants as gq
 
 from sglang.srt.pascal import moe_block
-from sglang.srt.pascal.moe_gguf import repack_q6k_down
+from sglang.srt.pascal.moe_gguf import repack_iq3s, repack_q6k_down
 
 rng = np.random.default_rng(1)
 dev = "cuda"
@@ -41,13 +41,22 @@ def q8r(rows, cols):
     return torch.from_numpy(packed).to(dev), torch.from_numpy(ref).to(dev)
 
 
+def nm(t):
+    return "IQ3_S/R" if t == 121 else GT(t).name
+
+
 def case(t1, t2, T):
     scale1 = {8: 0.0005, 14: 0.0002}.get(t1, 0.004)
     scale2 = {8: 0.0005, 14: 0.0002}.get(t2, 0.004)
-    w1, r1 = zip(*[rand_rows(t1, 2 * I, K, scale1) for _ in range(E)])
-    w2, r2 = zip(*[rand_rows(t2, K, I, scale2) for _ in range(E)])
+    raw = lambda t: 21 if t == 121 else t
+    w1, r1 = zip(*[rand_rows(raw(t1), 2 * I, K, scale1) for _ in range(E)])
+    w2, r2 = zip(*[rand_rows(raw(t2), K, I, scale2) for _ in range(E)])
     W1 = torch.from_numpy(np.stack(w1)).to(dev)
     W2 = torch.from_numpy(np.stack(w2)).to(dev)
+    if t1 == 121:
+        W1 = repack_iq3s(W1)
+    if t2 == 121:
+        W2 = repack_iq3s(W2)
     tt2 = t2
     if t2 == 14:
         W2 = repack_q6k_down(W2)
@@ -76,12 +85,12 @@ def case(t1, t2, T):
 
 
 worst = 0.0
-for t1, t2 in ((14, 14), (14, 12), (8, 8), (8, 13), (21, 12), (12, 21), (13, 18), (14, 21)):
+for t1, t2 in ((14, 14), (14, 12), (8, 8), (8, 13), (21, 12), (12, 21), (13, 18), (14, 21), (121, 121), (16, 121), (121, 12), (13, 121)):
     if not moe_block.supported_types(t1, t2, torch.empty(1, 1, 224 if t2 == 14 else 1)):
-        print(f"{GT(t1).name}/{GT(t2).name} not supported by the block")
+        print(f"{nm(t1)}/{nm(t2)} not supported by the block")
         continue
     for T in (1, 3):
         e = case(t1, t2, T)
         worst = max(worst, e)
-        print(f"block {GT(t1).name}/{GT(t2).name} T={T} rel err {e:.2e}", flush=True)
+        print(f"block {nm(t1)}/{nm(t2)} T={T} rel err {e:.2e}", flush=True)
 print(f"worst rel err {worst:.2e}", "OK" if worst < 3e-3 else "BAD")

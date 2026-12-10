@@ -26,12 +26,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 4
-# Rows up to which IQ / Q8_0 / Q6_K expert pairs use the fused block.
-_L8_MAX_ROWS = int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_L8_MAX_ROWS", "2"))
+# Rows up to which IQ / Q8_0 / Q6_K expert pairs use the fused block: none by default, the per-op
+# lane-8 kernels win end to end (IQ3_S plain decode 84 vs 79 tok/s, 2 chats 122 vs 117).
+_L8_MAX_ROWS = int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_L8_MAX_ROWS", "0"))
 _PAIRS = {(12, 13): 0, (12, 114): 1, (13, 114): 2, (13, 13): 3, (12, 12): 4}
 # lane-8 formats (IQ*, Q8_0, IQ4_NL, raw Q6_K): the kL8 kernels decode them with the type read at
 # run time, paired with each other or with Q4_K / Q5_K (/ Q6R down) on the other side (fp32 only)
-_L8 = frozenset((8, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29))
+_L8 = frozenset((8, 14, 16, 17, 18, 19, 20, 21, 121, 22, 23, 29))
 _L8_PAIRS = {("L", "L"): 5, ("L", 12): 6, ("L", 13): 7, ("L", 114): 8, (12, "L"): 9, (13, "L"): 10}
 _L8_PAIR = 5
 

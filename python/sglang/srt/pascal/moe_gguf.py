@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MAX_TOKENS = int(os.environ.get("SGLANG_PASCAL_MOE_MAX_TOKENS", "64"))
-_TYPES = {12: 144, 13: 176, 14: 210, 8: 272, 20: 144, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 22: 82, 23: 136, 29: 56}
+_TYPES = {12: 144, 13: 176, 14: 210, 8: 272, 20: 144, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 121: 112, 22: 82, 23: 136, 29: 56}
 Q6R = 114  # Q6_K down rows repacked for 16-byte loads (repack_q6k_down)
 Q6R_ROW = 432  # 2 super-blocks a row (expert I = 512 on this rank)
 Q6R_ROW1 = 224  # 1 super-block a row (experts split across 2 ranks: I = 256)
@@ -33,6 +33,27 @@ def q6r_row_bytes(nsb: int) -> int:
 
 def enabled() -> bool:
     return os.environ.get("SGLANG_PASCAL_MOE", "1") != "0"
+
+
+IQ3SR = 121  # IQ3_S expert rows repacked for 16-byte loads (repack_iq3s)
+# new byte i of a 112-byte super-block <- old byte _IQ3S_PERM[i] (110 = a zero pad byte)
+_IQ3S_PERM = (
+    [2 + 8 * k + 2 * g + b for g in range(4) for k in range(8) for b in range(2)]  # grid index pairs by lane
+    + [74 + 4 * k + g for g in range(4) for k in range(8)]  # signs by lane
+    + list(range(66, 74)) + list(range(106, 110)) + [0, 1, 110, 110]  # qh, scales, d, pad
+)
+
+
+def repack_iq3s(w: torch.Tensor) -> torch.Tensor:
+    """IQ3_S expert rows [E, N, 110 nsb] -> [E, N, 112 nsb] (type 121): each lane of the lane-8
+    decode reads its 8 grid index pairs, its 8 sign bytes and the shared qh / scales / d with three
+    16 / 8 / 16-byte loads instead of ~40 two-byte ones."""
+    E, N, B = w.shape
+    assert B % 110 == 0, B
+    nsb = B // 110
+    v = torch.cat([w.view(E, N, nsb, 110), w.new_zeros(E, N, nsb, 1)], dim=-1)
+    idx = torch.tensor(_IQ3S_PERM, device=w.device)
+    return v.index_select(-1, idx).reshape(E, N, 112 * nsb).contiguous()
 
 
 def repack_q6k_down(w: torch.Tensor) -> torch.Tensor:
@@ -170,7 +191,7 @@ def unpack_q6r_dense(w: torch.Tensor) -> torch.Tensor:
 _SM_BLOCKS: dict = {}
 
 
-L8_TYPES = frozenset((8, 16, 17, 18, 19, 20, 21, 22, 23, 29))
+L8_TYPES = frozenset((8, 16, 17, 18, 19, 20, 21, 121, 22, 23, 29))
 
 
 def l8_mv_supported(x: torch.Tensor, quant_type: int) -> bool:
