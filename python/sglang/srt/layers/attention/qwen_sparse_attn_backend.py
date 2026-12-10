@@ -69,6 +69,7 @@ from sglang.srt.utils.aiter import use_aiter
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_PACK_MAX_BYTES = int(float(__import__("os").environ.get("SGLANG_QSA_PACK_MAX_GB", "1")) * (1 << 30))
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 
@@ -1803,6 +1804,32 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices = torch.arange(
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
+        pack_bytes = 2 * sum(sequence_lens) * q.shape[-1] * q.element_size() * k.shape[1]
+        if save_kv_cache and q.is_cuda and pack_bytes > _PACK_MAX_BYTES:
+            # Packing copies each request's whole context per layer (3.5 GiB at
+            # 8 x 1M, the shared prefix once per request), so past the budget read
+            # the selected K/V in place. Below it packing wins: with the pool in
+            # host RAM the in-place read was 6x slower for 4k-token chunks
+            # (each query fetches its own 2048 tokens over PCIe).
+            metadata = self._resolve_metadata(forward_batch)
+            slot_table = (
+                metadata.token_slot_table
+                if self._kv_shard_pool is None
+                else metadata.kv_shard_slot_table
+            )
+            kv = pool.layer_router.read(layer.layer_id)
+            output = sparse_gqa_paged_prefill_triton(
+                q.contiguous(),
+                kv.key(),
+                kv.value(),
+                slot_table[: len(sequence_lens)],
+                topk_indices,
+                cu_seqlens_q,
+                sequence_lens_tensor,
+                layer.scaling,
+                max_q=max(extend_lens, default=1),
+            )
+            return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=pool.layer_router.read(layer.layer_id).key(),
             v=pool.layer_router.read(layer.layer_id).value(),
