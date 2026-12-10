@@ -1408,6 +1408,14 @@ class FusedMoE(torch.nn.Module):
             key = (expert_id, shard_id)
             param.expert_data_map[key] = loaded_weight
             param.data_container.append(loaded_weight)
+            # Stack a layer's experts and move them to the GPU as soon as the last block is in:
+            # left on the host until every layer has loaded they take ~10 GB a rank for a
+            # 35B-A3B, and both ranks at once run a 64 GB host out of memory. (Collecting the
+            # blocks on the GPU instead fragments its memory by ~0.9 GB.)
+            n_exp = (getattr(param, "tensor_shape", None) or (0,))[0]
+            need = n_exp * (1 if shard_id == "w2" else 2)
+            if n_exp and torch.cuda.is_available() and len(param.data_container) == need:
+                self._materialize_gguf_param(param, shard_id == "w2", n_exp)
             return True
 
         return False
@@ -2016,6 +2024,28 @@ class FusedMoE(torch.nn.Module):
             self.down_gemm_overlap_args = None
             self.meta_overlap_args = None
 
+    @staticmethod
+    def _materialize_gguf_param(param, is_w2: bool, n_exp: int) -> None:
+        """Stack one GGUF expert parameter's collected blocks into [experts, rows, bytes] on
+        the GPU (gate rows then up rows for w13) and drop the host blocks."""
+        m = param.expert_data_map
+        if is_w2:
+            blocks = [m.get((e, "w2")) for e in range(n_exp)]
+        else:
+            blocks = [
+                torch.cat([m[(e, "w1")], m[(e, "w3")]], dim=0)
+                if (e, "w1") in m and (e, "w3") in m
+                else None
+                for e in range(n_exp)
+            ]
+        if any(b is None for b in blocks):
+            return  # left for materialize_gguf_weights
+        stacked = torch.stack(blocks, dim=0)
+        param.materialize(stacked.shape, dtype=stacked.dtype, device=torch.cuda.current_device())
+        param.data.copy_(stacked)
+        param.data_container.clear()
+        m.clear()
+
     def materialize_gguf_weights(self) -> None:
         """Process weights after loading, especially for GGUF quantization.
 
@@ -2056,7 +2086,7 @@ class FusedMoE(torch.nn.Module):
 
                         if weight_list:
                             stacked = torch.stack(weight_list, dim=0)
-                            param.materialize(stacked.shape, dtype=stacked.dtype)
+                            param.materialize(stacked.shape, dtype=stacked.dtype, device=stacked.device)
                             param.data.copy_(stacked)
                     elif "w2" in name:
                         # w2 is down projection
@@ -2068,7 +2098,7 @@ class FusedMoE(torch.nn.Module):
 
                         if weight_list:
                             stacked = torch.stack(weight_list, dim=0)
-                            param.materialize(stacked.shape, dtype=stacked.dtype)
+                            param.materialize(stacked.shape, dtype=stacked.dtype, device=stacked.device)
                             param.data.copy_(stacked)
 
 

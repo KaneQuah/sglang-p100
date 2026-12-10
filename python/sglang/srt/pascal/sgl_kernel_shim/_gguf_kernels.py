@@ -435,6 +435,11 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         from sglang.srt.pascal.moe_gguf import q6r_mv
 
         return q6r_mv(x, weight, rows)
+    if quant_type in (Q4_K, Q5_K) and 0 < M <= 4 and N == 2048 and x.dtype == torch.float16:
+        from sglang.srt.pascal.moe_gguf import kq_mv, kq_mv_supported
+
+        if kq_mv_supported(x, weight, quant_type):
+            return kq_mv(x, weight, quant_type, rows)
     if quant_type in _L8_CUDA_TYPES and 0 < M <= 16 and x.dtype == torch.float16:
         # IQ formats: CUDA mat-vec decoding each group of 8 once for all rows (gguf_iq_lane.cuh)
         from sglang.srt.pascal.moe_gguf import l8_mv, l8_mv_supported

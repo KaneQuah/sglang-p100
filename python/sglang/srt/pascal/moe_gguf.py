@@ -144,7 +144,7 @@ def _module_mv() -> Module:
     return load_jit(
         "gguf_q6r_mv",
         cuda_files=["moe/gguf_moe_pascal.cuh"],
-        cuda_wrappers=[("run", "gguf_q6r_mv_run"), ("l8", "gguf_l8_mv_run")],
+        cuda_wrappers=[("run", "gguf_q6r_mv_run"), ("l8", "gguf_l8_mv_run"), ("kq", "gguf_kq_mv_run")],
     )
 
 
@@ -179,6 +179,28 @@ def l8_mv_supported(x: torch.Tensor, quant_type: int) -> bool:
         quant_type in L8_TYPES and x.dtype == torch.float16 and 0 < M <= 16 and K % 256 == 0
         and min(M, 4) * K * 9 // 2 <= 48 * 1024 and enabled()
     )
+
+
+def kq_mv_supported(x: torch.Tensor, w: torch.Tensor, quant_type: int) -> bool:
+    return (
+        quant_type in (12, 13) and x.dtype == torch.float16 and 0 < x.shape[0] <= 4 and x.shape[1] == 2048
+        and w.stride(-1) == 1 and w.stride(0) % 16 == 0 and w.data_ptr() % 16 == 0
+        and os.environ.get("SGLANG_PASCAL_KQ_MV", "1") != "0"
+    )
+
+
+def kq_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
+    """x [M <= 4, 2048] fp16 @ dequant(w[:rows]).T for Q4_K / Q5_K rows (16-byte loads)."""
+    dev = x.device
+    blocks = _SM_BLOCKS.get(dev)
+    if blocks is None:
+        mult = int(os.environ.get("SGLANG_PASCAL_Q6R_MV_BLOCKS_PER_SM", "2"))
+        blocks = _SM_BLOCKS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count * mult
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    y = torch.empty((x.shape[0], rows), dtype=x.dtype, device=dev)
+    _module_mv().kq(x, w, y, quant_type, blocks)
+    return y
 
 
 def l8_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:

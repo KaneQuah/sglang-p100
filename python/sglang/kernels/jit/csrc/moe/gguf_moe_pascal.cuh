@@ -692,6 +692,58 @@ __global__ void __launch_bounds__(kWarps * 32) l8_mv_kernel(
   }
 }
 
+// Same for Q4_K / Q5_K rows of K = 2048 (8 super-blocks, raw GGUF layout; row stride rb).
+template <int TY, int MT>
+__global__ void __launch_bounds__(kWarps * 32) kq_mv_kernel(
+    const __half* __restrict__ x, const uint8_t* __restrict__ w, __half* __restrict__ y, int M, int N, long ldx,
+    long ldy, long rb) {
+  constexpr int NSB = 8, K = NSB * 256;
+  __shared__ __align__(16) float xs[MT * K];
+  __shared__ float s16[MT * K / 16];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sb = lane >> 2;
+  const int stride = gridDim.x * kWarps;
+  int r = blockIdx.x * kWarps + warp;
+  WideW<TY> cur;
+  if (r < N) cur.load(w + (long)r * rb, sb, lane, NSB);
+  for (int i = threadIdx.x; i < MT * K / 4; i += kWarps * 32) {
+    const int m = i / (K / 4), c = i % (K / 4);
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (m < M) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + m * ldx + 4 * c);
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      v = make_float4(a.x, a.y, b.x, b.y);
+    }
+    *reinterpret_cast<float4*>(xs + m * K + swz<TY>(4 * c)) = v;
+  }
+  __syncthreads();
+  sums16<TY>(xs, s16, MT * K);
+  constexpr int kHold = MT <= 2 ? MT : 1;
+  WideX<TY> lx[kHold];
+  if constexpr (MT <= 2) {
+#pragma unroll
+    for (int m = 0; m < MT; ++m) lx[m].load(xs + m * K, s16 + m * (K / 16), sb, lane);
+  }
+  for (; r < N; r += stride) {
+    WideW<TY> nxt;
+    const int rn = r + stride;
+    if (rn < N) nxt.load(w + (long)rn * rb, sb, lane, NSB);
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      float v;
+      if constexpr (MT <= 2) {
+        v = sb_dot_wide<TY>(cur, lane, lx[m]);
+      } else {
+        lx[0].load(xs + m * K, s16 + m * (K / 16), sb, lane);
+        v = sb_dot_wide<TY>(cur, lane, lx[0]);
+      }
+      v = warp_sum(v);
+      if (lane == 0 && m < M) y[m * ldy + r] = __float2half(v);
+    }
+    cur = nxt;
+  }
+}
+
 template <int TY>
 inline void launch_gate_up(int nsb, const __half* x, const uint8_t* w, const int32_t* ids, float* h, int routes,
                            int topk, int I, long eb, int rb, cudaStream_t st) {
@@ -804,6 +856,35 @@ inline void gguf_moe_pascal_run(
 #undef DNT
     default: CHECK_HOST(false) << "gguf_moe_pascal: down type";
   }
+  CHECK_CUDA(cudaGetLastError());
+}
+
+/// y [M, N] = x [M, 2048] @ dequant(w[:N])^T, w: Q4_K / Q5_K rows; M <= 4.
+inline void gguf_kq_mv_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView y, int64_t type,
+                           int64_t blocks) {
+  using namespace host;
+  using namespace gguf_moe_pascal;
+  auto device = SymbolicDevice{};
+  auto M_s = SymbolicSize{"M"}, N_s = SymbolicSize{"N"}, W_s = SymbolicSize{"Nw"}, RB = SymbolicSize{"rb"};
+  auto LX = SymbolicSize{"ldx"}, LY = SymbolicSize{"ldy"};
+  TensorMatcher({M_s, 2048}).with_strides({LX, 1}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(x);
+  TensorMatcher({W_s, RB}).with_dtype<uint8_t>().with_device(device).verify(w);
+  TensorMatcher({M_s, N_s}).with_strides({LY, 1}).with_dtype<fp16_t>().with_device(device).verify(y);
+  const int M = (int)M_s.unwrap(), N = (int)N_s.unwrap();
+  CHECK_HOST(M >= 1 && M <= 4 && (type == 12 || type == 13) && N <= (int)W_s.unwrap() && w.stride(1) == 1 &&
+             (long)RB.unwrap() >= 8L * (type == 12 ? 144 : 176) && w.stride(0) % 16 == 0)
+      << "gguf_kq_mv: 1 <= M <= 4, Q4_K / Q5_K, K = 2048, 16-byte rows";
+  const auto st = LaunchKernel::resolve_device(device.unwrap());
+  const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks, (N + kWarps - 1) / kWarps));
+  const auto* X = static_cast<const __half*>(x.data_ptr());
+  const auto* W = static_cast<const uint8_t*>(w.data_ptr());
+  auto* Y = static_cast<__half*>(y.data_ptr());
+  const long ldx = (long)LX.unwrap(), ldy = (long)LY.unwrap(), rb = (long)w.stride(0);
+#define KM(T, MM) kq_mv_kernel<T, MM><<<g, kWarps * 32, 0, st>>>(X, W, Y, M, N, ldx, ldy, rb)
+#define KT(T) if (M == 1) KM(T, 1); else if (M == 2) KM(T, 2); else KM(T, 4);
+  if (type == 12) { KT(12) } else { KT(13) }
+#undef KT
+#undef KM
   CHECK_CUDA(cudaGetLastError());
 }
 

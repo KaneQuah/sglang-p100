@@ -1857,7 +1857,17 @@ def gguf_quant_weights_iterator(
 
             if weight_type.name != "F32":
                 name = _gguf_suffix(name, "qweight")
-            param = torch.tensor(weight)
+            if weight.nbytes >= 1 << 30:
+                # A table this size (the Qwen4 PLE n-gram one is 11-41 GB) stays a view of the
+                # file mapping: a copy per TP rank at once runs a 64 GB host out of memory.
+                # Loaders only read it (the mapping is read-only).
+                import warnings
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    param = torch.from_numpy(weight)
+            else:
+                param = torch.tensor(weight)
             yield name, param
 
 

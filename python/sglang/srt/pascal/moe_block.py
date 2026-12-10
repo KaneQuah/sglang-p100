@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 4
+# Rows up to which IQ / Q8_0 / Q6_K expert pairs use the fused block.
+_L8_MAX_ROWS = int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_L8_MAX_ROWS", "2"))
 _PAIRS = {(12, 13): 0, (12, 114): 1, (13, 114): 2, (13, 13): 3, (12, 12): 4}
 # lane-8 formats (IQ*, Q8_0, IQ4_NL, raw Q6_K): the kL8 kernels decode them with the type read at
 # run time, paired with each other or with Q4_K / Q5_K (/ Q6R down) on the other side (fp32 only)
@@ -239,6 +241,8 @@ def block_forward(block, hidden_states: torch.Tensor, forward_batch) -> Optional
     plan = _block_plan(block)
     if plan is None:
         return None
+    if T > _L8_MAX_ROWS and _pair(plan["t1"], plan["t2"]) >= _L8_PAIR:
+        return None  # the lane-8 block costs ~2x per row past 2 rows; per-op kernels win there
     x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
     return run(
         x, plan["rw"], plan["sgw"], plan["sgu"], plan["sdn"], plan["w1"], plan["w2"],

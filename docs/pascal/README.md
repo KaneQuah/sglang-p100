@@ -157,15 +157,22 @@ element by element (Triton). Tests: `tools/gguf_decode_test.py`, `tools/moe_iq_t
 ISTA-DASLab Qwen4-35B-A3B GSQ-RCO builds (mixed IQ1-IQ3 experts, IQ4_XS / BF16 dense) on 2 P100s,
 `--ep-size 1`, our IQ4_NL n-gram table as file 2:
 
-| Build | plain decode | MTP prose / code | read | 8 chats (plain) |
-|---|---|---|---|---|
-| IQ3_S | 78.5 | 91.0 / 98.6 | 950 | 181 |
-| IQ3_XXS | 77.7 | | 975 | 184 |
-| IQ2_S | 75.6 | | 1048 | 178 |
-| UD-Q4_K_XL (reference) | 102.5 | 127.2 / 131.7 | 1145 | 254 |
+| Build | plain decode | MTP prose / code | read | 4 chats (plain) | 8 chats (plain) |
+|---|---|---|---|---|---|
+| IQ3_S | 80.0 | 100.7 / 107.0 | 945 | 150 | 181 |
+| IQ3_S + their n-gram table (BF16 -> Q8_0) | | 98.0 / 105.9 | 1000 | | |
+| IQ3_XXS | 77.7 | | 975 | 122 | 184 |
+| IQ2_S | 75.6 | | 1048 | 120 | 178 |
+| UD-Q4_K_XL (reference) | 102.5 | 127.9 / 132.4 | 1150 | | 254 |
+
+The n-gram table they publish is BF16 (41 GB); converted to Q8_0 with `tools/gguf_table_bf16_to_q8.py` (21.7 GB, 0.5% row
+error vs 7% for the IQ4_NL table of the UD build) keeps it in host RAM. Loading keeps host memory
+flat: each MoE layer is stacked onto the GPU as soon as its experts are in, tensors >= 1 GiB stay
+views of the file, and the pinned table is allocated at its exact size.
 
 IQ grids cost lookups: the IQ fused block takes ~1.5x the Q4_K block's time per layer even with
-fewer bytes, so these builds are slower here despite being smaller.
+fewer bytes, so these builds are slower here despite being smaller. Past 2 rows the IQ block
+loses to the per-op kernels, so it is used for <= 2 rows (`SGLANG_PASCAL_MOE_BLOCK_L8_MAX_ROWS`).
 
 Pascal-specific findings baked into the code:
 

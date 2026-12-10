@@ -1350,10 +1350,14 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
         if loaded_weight.dtype != torch.uint8:  # BF16 / F16 table: keep its raw bytes
             loaded_weight = loaded_weight.contiguous().view(torch.uint8)
         rows_total, row_bytes = loaded_weight.shape
-        table = torch.zeros(
-            (end - start, row_bytes), dtype=torch.uint8, pin_memory=True
-        )
+        # exact-size pinned allocation: torch's pinned allocator rounds up to a power of two
+        # (a 10.1 GiB Q8_0 n-gram shard would pin 16 GiB a rank)
+        from sglang.srt.models.qwen4_exp_ple_table import _alloc_cuda_host_table
+
+        table = _alloc_cuda_host_table((end - start, row_bytes), torch.uint8)
         n = max(0, min(end, rows_total) - start)
+        if n < end - start:
+            table[n:].zero_()
         step = 1 << 20
         for s in range(0, n, step):
             e = min(n, s + step)
@@ -3063,7 +3067,22 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_shard_params: Set[str] = set()
         skipped_visual_count = 0
 
+        _memlog = os.environ.get("SGLANG_QWEN4_LOAD_MEMLOG") == "1"
+        _anon0 = [0]
+
+        def _anon_mb():
+            with open("/proc/self/status") as f:
+                for line in f:
+                    if line.startswith("RssAnon:"):
+                        return int(line.split()[1]) // 1024
+            return 0
+
         for name, loaded_weight in weights:
+            if _memlog:
+                a = _anon_mb()
+                if abs(a - _anon0[0]) >= 256:
+                    logger.info("load memlog anon %d MB (%+d) before %s %s", a, a - _anon0[0], name, tuple(loaded_weight.shape))
+                    _anon0[0] = a
             if "rotary_emb.inv_freq" in name:
                 continue
             if "mtp" in name:

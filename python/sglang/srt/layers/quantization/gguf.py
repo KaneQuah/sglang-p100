@@ -724,6 +724,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             param.data_container.clear() if hasattr(param, "data_container") else None
             if hasattr(param, "expert_data_map"):
                 param.expert_data_map.clear()
+        if device is not None:
+            # the per-expert blocks were collected on the GPU: return their memory now, or the
+            # KV cache is sized as if they were still there
+            torch.cuda.empty_cache()
         if (
             _is_pascal_gguf()
             and layer.w2_qweight_type.weight_type == 14
