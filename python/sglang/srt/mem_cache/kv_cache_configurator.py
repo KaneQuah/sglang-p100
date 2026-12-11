@@ -3507,6 +3507,22 @@ class KVCacheConfigurator:
 
         from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
+        if torch.cuda.get_device_capability()[0] == 6:
+            # Pascal: the slack outside the static fraction must hold one prefill chunk's
+            # activations (~190 KiB a token, measured 184) and the decode graphs; at 0.90 an
+            # 8192 chunk (1.5 GiB) did not fit. Take the shortfall from the KV budget.
+            from sglang.srt.pascal import kv_hot
+
+            chunk = get_schedule().chunked_prefill_size or 0
+            need_gb = (kv_hot.GRAPHS_BYTES + max(chunk, 0) * kv_hot.ACT_BYTES_PER_TOKEN) / (1 << 30)
+            short = need_gb + 0.4 - slack_gb  # 0.1 still OOMed at 128k
+            if short > 0 and short < rest_memory:
+                logger.info(
+                    "Pascal: %.2f GiB of the KV budget kept free for %d-token prefill chunks",
+                    short, chunk,
+                )
+                rest_memory -= short
+
         vram_bytes = int(rest_memory * (1 << 30))
         # auto only for sparse attention on Pascal: the hot cache covers QSA decode
         auto = (

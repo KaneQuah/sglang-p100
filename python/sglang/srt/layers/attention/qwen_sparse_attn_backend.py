@@ -70,6 +70,17 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _PACK_MAX_BYTES = int(float(__import__("os").environ.get("SGLANG_QSA_PACK_MAX_GB", "1")) * (1 << 30))
+_PACK_MARGIN_BYTES = int(
+    float(__import__("os").environ.get("SGLANG_QSA_PACK_MARGIN_GB", "0.25")) * (1 << 30)
+)
+
+
+def _pack_room(device) -> int:
+    """VRAM the prefill pack may take now: free (driver + allocator cache) less a margin
+    for the attention kernel's own buffers. Past it the selected K/V is read in place."""
+    from sglang.srt.pascal.kv_hot import free_vram_bytes
+
+    return free_vram_bytes(device) - _PACK_MARGIN_BYTES
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 
@@ -1818,7 +1829,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
         pack_bytes = 2 * sum(sequence_lens) * q.shape[-1] * q.element_size() * k.shape[1]
-        if save_kv_cache and q.is_cuda and pack_bytes > _PACK_MAX_BYTES:
+
+        def read_in_place():
             # Packing copies each request's whole context per layer (3.5 GiB at
             # 8 x 1M, the shared prefix once per request), so past the budget read
             # the selected K/V in place. Below it packing wins: with the pool in
@@ -1843,16 +1855,28 @@ class QwenSparseAttnBackend(AttentionBackend):
                 max_q=max(extend_lens, default=1),
             )
             return self._pad_extend_output(output, num_output_rows)
-        packed_k, packed_v = pack_qsa_prefill_kv(
-            k=pool.layer_router.read(layer.layer_id).key(),
-            v=pool.layer_router.read(layer.layer_id).value(),
-            req_to_token=req_to_token,
-            req_indices=req_indices,
-            cu_k=cu_seqlens_k,
-            total_k=sum(sequence_lens),
-            max_k=max(sequence_lens, default=1),
-            output_dtype=q.dtype,
+
+        in_place = save_kv_cache and q.is_cuda and (
+            pack_bytes > _PACK_MAX_BYTES or pack_bytes > _pack_room(q.device)
         )
+        if in_place:
+            return read_in_place()
+        try:
+            packed_k, packed_v = pack_qsa_prefill_kv(
+                k=pool.layer_router.read(layer.layer_id).key(),
+                v=pool.layer_router.read(layer.layer_id).value(),
+                req_to_token=req_to_token,
+                req_indices=req_indices,
+                cu_k=cu_seqlens_k,
+                total_k=sum(sequence_lens),
+                max_k=max(sequence_lens, default=1),
+                output_dtype=q.dtype,
+            )
+        except torch.OutOfMemoryError:
+            # free VRAM looked big enough but was fragmented: read in place instead
+            if not (save_kv_cache and q.is_cuda):
+                raise
+            return read_in_place()
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
             packed_k,
@@ -2311,10 +2335,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._hot is None:
             return
         dtype = getattr(getattr(self.runner, "model_config", None), "dtype", torch.float16)
+        keys = {}
         for layer_id in self._hot_layer_ids():
             key = self.token_to_kv_pool.layer_router.read(layer_id).key()
             if key.dim() == 3:
-                self._hot.ensure(layer_id, key, dtype)
+                keys[layer_id] = key
+        if keys and not self._hot.layers:
+            _, heads, dim = next(iter(keys.values())).shape
+            self._hot.fit(len(keys), heads, dim, dtype, self.device)
+        for layer_id, key in keys.items():
+            self._hot.ensure(layer_id, key, dtype)
         if max_rows:
             self._hot.ensure_miss(max_rows, self.device)
 

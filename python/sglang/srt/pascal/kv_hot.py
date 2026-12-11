@@ -20,7 +20,11 @@ so stream order is the only synchronisation needed, and every step is a fixed
 set of launches on fixed tensors (CUDA-graph capturable).
 
 Env: SGLANG_PASCAL_KV_HOT=0 disables it; SGLANG_PASCAL_KV_HOT_TOKENS lines per
-running request per layer (default 32768).
+running request per layer (default 32768). Memory is fitted when the cache is
+allocated (``plan``), from the VRAM free then: first the prefill chunk is halved
+(down to 2048) until its activations (~190 KB a token) plus decode graphs fit 70% of
+free VRAM; then the cache takes what is left after 1.25 GiB for the QSA prefill pack,
+and never less than half of what is left.
 """
 
 import logging
@@ -44,6 +48,28 @@ def enabled() -> bool:
 
 def tokens_per_request() -> int:
     return int(os.environ.get("SGLANG_PASCAL_KV_HOT_TOKENS", "32768"))
+
+
+def free_vram_bytes(device=None) -> int:
+    """Driver-free VRAM plus what the caching allocator holds unused."""
+    free, _ = torch.cuda.mem_get_info(device)
+    return int(free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+
+
+GRAPHS_BYTES = int(0.35 * (1 << 30))  # decode CUDA graphs and their scratch
+ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
+PACK_BYTES = int(1.25 * (1 << 30))  # QSA prefill pack (SGLANG_QSA_PACK_MAX_GB 1) + margin
+
+
+def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: int):
+    """(chunk, lines per layer) that fit ``free`` bytes of VRAM."""
+    if chunk and chunk > 0:
+        while chunk > 2048 and GRAPHS_BYTES + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
+            chunk //= 2
+    left = free - GRAPHS_BYTES - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN
+    budget = max(left - PACK_BYTES, left * 0.5, 0)
+    fit = int(budget // max(1, layers * bytes_per_line))
+    return chunk, max(WAYS, min(wanted_lines, fit) // WAYS * WAYS)
 
 
 @triton.jit
@@ -159,6 +185,31 @@ class HotKVCache:
         self.layers: Dict[int, _Layer] = {}
         self.miss: Optional[torch.Tensor] = None
         self.hits = None
+
+    def fit(self, layers: int, heads: int, dim: int, dtype, device):
+        """Fit the prefill chunk and ``lines`` to the VRAM free now; call once, before
+        the first ``ensure``, on every TP rank (the chunk is agreed across ranks)."""
+        from sglang.srt.runtime_context import get_context, get_schedule
+
+        per_line = 2 * heads * dim * torch.finfo(dtype).bits // 8 + 5  # K, V, tag, ref
+        free = free_vram_bytes(device)
+        want = get_schedule().chunked_prefill_size
+        chunk, lines = plan(free, want, self.lines, layers, per_line)
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().launch_world_size > 1:
+            t = torch.tensor([chunk or 0, lines], dtype=torch.int64)
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MIN, group=get_parallel().world_group.cpu_group
+            )
+            chunk, lines = (int(t[0]) or want), int(t[1])
+        if want and chunk != want:
+            get_context().override("pascal.kv_hot.fit", chunked_prefill_size=chunk)
+        logger.info(
+            "KV hot cache fitted to %.2f GiB free VRAM: %d -> %d tokens/layer, %d layers; "
+            "prefill chunk %s -> %s", free / (1 << 30), self.lines, lines, layers, want, chunk,
+        )
+        self.lines = lines
 
     def ensure(self, layer_id, k_buffer, dtype):
         """Allocate a layer's cache; call outside CUDA-graph capture."""
