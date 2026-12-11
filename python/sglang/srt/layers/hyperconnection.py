@@ -332,13 +332,14 @@ class GatedResidual(nn.Module):
                 )
             return out.to(self.params_dtype)
         dq, dd, uq, ud = q8
-        return self._mix_compute(
-            normed,
-            dequantize_q8(dq, dd, normed.dtype),
-            dequantize_q8(uq, ud, normed.dtype),
-            self.hc_count,
-            self.hidden_size,
-        ).to(self.params_dtype)
+        hc, hs = self.hc_count, self.hidden_size
+        # Prefill: multiply by the down weight stored K x N. cuBLAS picks 32x32 tiles for
+        # x @ W.T with N = 256 on Pascal (4.5 TFLOPS); a contiguous W.T runs 7.2.
+        down_t = dequantize_q8(dq, dd, normed.dtype).t().contiguous()
+        mix = F.silu(torch.mm(normed, down_t) / hc)
+        mix = torch.sigmoid(F.linear(mix, dequantize_q8(uq, ud, normed.dtype)))
+        out = (mix.unflatten(-1, (hc, hs)) * normed.unflatten(-1, (hc, hs))).mean(dim=-2)
+        return out.to(self.params_dtype)
 
     def _pascal_mix_ok(self, hyper_input_normed: torch.Tensor) -> bool:
         if _pascal_hc_mix() is None:
