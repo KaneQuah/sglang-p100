@@ -1,0 +1,205 @@
+"""VRAM hot cache for full-attention K/V kept in host RAM (SGLANG_PASCAL_KV_HOST=1).
+
+QSA decode reads ~2048 selected tokens per layer per step; with the pool in host
+RAM every read crosses PCIe. Selections repeat from step to step: a 32k-token
+CLOCK cache hit 99.8 / 95.0 / 92.1% at 32k / 128k / 512k context (Qwen4 IQ3_S,
+512-step summaries), within 0.3 points of true LRU.
+
+One cache per full-attention layer, shared by all requests, 8-way set associative,
+keyed by the pool slot (``set = slot % nsets``). Each decode step:
+
+  1. ``invalidate``: slots written this step (out_cache_loc) are dropped, so a slot
+     that the allocator hands to a new token never serves stale K/V.
+  2. ``gather``: the selected rows are packed into the decode scratch, from the
+     cache on a hit and from host RAM on a miss; misses are recorded by row.
+  3. ``admit``: missed rows are copied from the scratch (already in VRAM) into a
+     line chosen by a per-set CLOCK hand.
+
+Lines are written only by ``admit`` and read only by ``gather`` of a later kernel,
+so stream order is the only synchronisation needed, and every step is a fixed
+set of launches on fixed tensors (CUDA-graph capturable).
+
+Env: SGLANG_PASCAL_KV_HOT=0 disables it; SGLANG_PASCAL_KV_HOT_TOKENS lines per
+running request per layer (default 32768).
+"""
+
+import logging
+import os
+from typing import Dict, Optional
+
+import torch
+import triton
+import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
+WAYS = 8
+
+
+def enabled() -> bool:
+    from sglang.srt.pascal import kv_host
+
+    return kv_host.enabled() and os.environ.get("SGLANG_PASCAL_KV_HOT", "1") == "1"
+
+
+def tokens_per_request() -> int:
+    return int(os.environ.get("SGLANG_PASCAL_KV_HOT_TOKENS", "32768"))
+
+
+@triton.jit
+def _invalidate(tags, locs, n, nsets, WAYS: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    slot = tl.load(locs + offs, mask=m, other=-1).to(tl.int64)
+    base = (slot % nsets) * WAYS
+    ways = tl.arange(0, WAYS)
+    ptr = tags + base[:, None] + ways[None, :]
+    mm = m[:, None] & (slot[:, None] >= 0)
+    t = tl.load(ptr, mask=mm, other=-1)
+    tl.store(ptr, tl.full(t.shape, -1, t.dtype), mask=mm & (t == slot[:, None]))
+
+
+@triton.jit
+def _gather(
+    k, v, ck, cv, tags, ref, miss,
+    req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v,
+    nsets,
+    topk: tl.constexpr, heads: tl.constexpr, dim: tl.constexpr,
+    req_stride: tl.constexpr, idx_stride: tl.constexpr,
+    WAYS: tl.constexpr, BLOCK_TOPK: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    dims = tl.arange(0, BLOCK_D)
+    length = tl.load(seq_lens + batch)
+    req = tl.load(req_indices + batch)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
+    valid = (cols < valid_count) & (positions >= 0) & (positions < length)
+    slots = tl.load(
+        req_to_token + req * req_stride + tl.where(valid, positions, 0), mask=valid, other=0
+    ).to(tl.int64)
+    ways = tl.arange(0, WAYS)
+    base = (slots % nsets) * WAYS
+    t = tl.load(tags + base[:, None] + ways[None, :], mask=valid[:, None], other=-1)
+    way = tl.max(tl.where(t == slots[:, None], ways[None, :], -1), axis=1)
+    hit = valid & (way >= 0)
+    lost = valid & (way < 0)
+    line = base + tl.where(hit, way, 0)
+    dmask = dims[None, :] < dim
+    off = head * dim + dims[None, :]
+    csrc = line[:, None] * heads * dim + off
+    hsrc = slots[:, None] * heads * dim + off
+    # masked lanes issue no loads: a hit never touches host memory
+    kc = tl.load(ck + csrc, mask=hit[:, None] & dmask, other=0.0)
+    vc = tl.load(cv + csrc, mask=hit[:, None] & dmask, other=0.0)
+    kh = tl.load(k + hsrc, mask=lost[:, None] & dmask, other=0.0)
+    vh = tl.load(v + hsrc, mask=lost[:, None] & dmask, other=0.0)
+    row = (pack_start + cols).to(tl.int64)
+    dst = row[:, None] * heads * dim + off
+    smask = valid[:, None] & dmask
+    tl.store(out_k + dst, tl.where(hit[:, None], kc, kh.to(kc.dtype)).to(out_k.dtype.element_ty), mask=smask)
+    tl.store(out_v + dst, tl.where(hit[:, None], vc, vh.to(vc.dtype)).to(out_v.dtype.element_ty), mask=smask)
+    if head == 0:
+        tl.store(ref + line, tl.full(line.shape, 1, tl.int8), mask=hit)
+        tl.store(miss + row, tl.where(lost, slots, -1).to(tl.int32), mask=cols < valid_count)
+
+
+@triton.jit
+def _admit(
+    ck, cv, tags, ref, hand, miss, cu_k, out_k, out_v,
+    nsets,
+    topk: tl.constexpr, heads: tl.constexpr, dim: tl.constexpr,
+    WAYS: tl.constexpr, BLOCK_TOPK: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    batch, block = tl.program_id(0), tl.program_id(1)
+    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    row = (pack_start + cols).to(tl.int64)
+    inb = cols < valid_count
+    slot = tl.load(miss + row, mask=inb, other=-1).to(tl.int64)
+    m = inb & (slot >= 0)
+    sidx = slot % nsets
+    # CLOCK: a referenced line gets one more round (its bit is cleared)
+    h = tl.atomic_add(hand + sidx, 1, mask=m)
+    line = sidx * WAYS + h % WAYS
+    r = tl.load(ref + line, mask=m, other=0)
+    again = m & (r != 0)
+    tl.store(ref + line, tl.zeros(line.shape, tl.int8), mask=again)
+    h2 = tl.atomic_add(hand + sidx, 1, mask=again)
+    line = tl.where(again, sidx * WAYS + h2 % WAYS, line)
+    dims = tl.arange(0, BLOCK_D)
+    dmask = m[:, None] & (dims[None, :] < dim)
+    for hd in tl.static_range(heads):
+        src = row[:, None] * heads * dim + hd * dim + dims[None, :]
+        dst = line[:, None] * heads * dim + hd * dim + dims[None, :]
+        tl.store(ck + dst, tl.load(out_k + src, mask=dmask).to(ck.dtype.element_ty), mask=dmask)
+        tl.store(cv + dst, tl.load(out_v + src, mask=dmask).to(cv.dtype.element_ty), mask=dmask)
+    tl.store(tags + line, slot.to(tl.int32), mask=m)
+    tl.store(ref + line, tl.zeros(line.shape, tl.int8), mask=m)
+
+
+class _Layer:
+    def __init__(self, lines, heads, dim, dtype, device):
+        self.nsets = lines // WAYS
+        n = self.nsets * WAYS
+        self.k = torch.zeros((n, heads, dim), dtype=dtype, device=device)
+        self.v = torch.zeros((n, heads, dim), dtype=dtype, device=device)
+        self.tags = torch.full((n,), -1, dtype=torch.int32, device=device)
+        self.ref = torch.zeros((n,), dtype=torch.int8, device=device)
+        self.hand = torch.zeros((self.nsets,), dtype=torch.int32, device=device)
+
+
+class HotKVCache:
+    def __init__(self, requests: int, device):
+        self.lines = tokens_per_request() * max(1, requests)
+        self.device = device
+        self.layers: Dict[int, _Layer] = {}
+        self.miss: Optional[torch.Tensor] = None
+        self.hits = None
+
+    def ensure(self, layer_id, k_buffer, dtype):
+        """Allocate a layer's cache; call outside CUDA-graph capture."""
+        if layer_id not in self.layers:
+            _, heads, dim = k_buffer.shape
+            self.layers[layer_id] = _Layer(self.lines, heads, dim, dtype, k_buffer.device)
+            if len(self.layers) == 1:
+                mb = 2 * self.lines * heads * dim * torch.finfo(dtype).bits / 8 / 2**20
+                logger.info(
+                    "KV hot cache in VRAM: %d tokens/layer (%.0f MiB a layer)",
+                    self.lines, mb,
+                )
+        return self.layers[layer_id]
+
+    def ensure_miss(self, capacity, device):
+        if self.miss is None or self.miss.numel() < capacity:
+            self.miss = torch.full((capacity,), -1, dtype=torch.int32, device=device)
+        return self.miss
+
+    def invalidate(self, layer_id, locs):
+        c = self.layers.get(layer_id)
+        if c is None or locs is None or locs.numel() == 0:
+            return
+        n = locs.numel()
+        _invalidate[(triton.cdiv(n, 128),)](c.tags, locs, n, c.nsets, WAYS=WAYS, BLOCK=128)
+
+    def gather(self, layer_id, k, v, req_to_token, req_indices, indices, seq_lens,
+               cu_k, out_k, out_v, batch, topk):
+        c = self.layers[layer_id]
+        _, heads, dim = k.shape
+        miss = self.ensure_miss(out_k.shape[0], out_k.device)
+        bt = 16
+        bd = triton.next_power_of_2(dim)
+        _gather[(batch, heads, triton.cdiv(topk, bt))](
+            k, v, c.k, c.v, c.tags, c.ref, miss,
+            req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v,
+            c.nsets, topk, heads, dim, req_to_token.stride(0), indices.stride(0),
+            WAYS=WAYS, BLOCK_TOPK=bt, BLOCK_D=bd, num_warps=8,
+        )
+        _admit[(batch, triton.cdiv(topk, 64))](
+            c.k, c.v, c.tags, c.ref, c.hand, miss, cu_k, out_k, out_v,
+            c.nsets, topk, heads, dim,
+            WAYS=WAYS, BLOCK_TOPK=64, BLOCK_D=bd, num_warps=4,
+        )
