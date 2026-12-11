@@ -3505,7 +3505,24 @@ class KVCacheConfigurator:
 
         from sglang.srt.pascal import kv_host
 
-        host = kv_host.budget_bytes()
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        vram_bytes = int(rest_memory * (1 << 30))
+        # auto only for sparse attention on Pascal: the hot cache covers QSA decode
+        auto = (
+            kv_host.mode() == "auto"
+            and torch.cuda.get_device_capability()[0] == 6
+            and is_qwen_qsa(self.model_config.hf_config)
+        )
+        vram_tokens = self.config_from_budget(vram_bytes).max_total_num_tokens if auto else 0
+        host = kv_host.decide(
+            vram_bytes, vram_tokens, int(self.model_config.context_len), auto=auto
+        )
+        if auto:
+            logger.info(
+                "KV placement auto: VRAM pool %d tokens, context %d -> %s",
+                vram_tokens, self.model_config.context_len, "host RAM" if host else "VRAM",
+            )
         if host is not None:
             # full-attention KV in host RAM: the pool is sized by the RAM budget (VRAM still has to
             # hold the linear-attention state, checked above, and the per-token indexer cache)

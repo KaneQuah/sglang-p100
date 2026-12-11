@@ -1,4 +1,4 @@
-"""Full-attention KV cache in host RAM (SGLANG_PASCAL_KV_HOST=1).
+"""Full-attention KV cache in host RAM (SGLANG_PASCAL_KV_HOST=1, or auto when VRAM is short).
 
 The KV buffers are allocated through a pluggable allocator (csrc/kv_host_alloc.cpp) that returns
 pinned, device-mapped host memory, so the attention kernels read and write them over PCIe with no
@@ -21,13 +21,42 @@ _SRC = os.path.join(os.path.dirname(__file__), "csrc", "kv_host_alloc.cpp")
 _POOL = {}
 
 
+_ACTIVE: Optional[bool] = None  # decided once at KV sizing (see decide)
+
+
+def mode() -> str:
+    """SGLANG_PASCAL_KV_HOST: 1 = KV in RAM, 0 = KV in VRAM, auto (default) = RAM only
+    when the VRAM pool cannot hold one --context-length request."""
+    return os.environ.get("SGLANG_PASCAL_KV_HOST", "auto").strip().lower()
+
+
 def enabled() -> bool:
-    return os.environ.get("SGLANG_PASCAL_KV_HOST", "0") == "1"
+    return _ACTIVE if _ACTIVE is not None else mode() == "1"
 
 
 def budget_bytes() -> Optional[int]:
     gb = os.environ.get("SGLANG_PASCAL_KV_HOST_GB")
     return int(float(gb) * (1 << 30)) if (enabled() and gb) else None
+
+
+def decide(vram_bytes: int, vram_tokens: int, context_len: int, auto: bool = True) -> Optional[int]:
+    """Pick the KV placement; return the host budget in bytes, or None for VRAM.
+
+    Without SGLANG_PASCAL_KV_HOST_GB the RAM pool is sized for 1.15 context lengths at
+    the VRAM pool's bytes a token."""
+    global _ACTIVE
+    m = mode()
+    if m == "auto":
+        _ACTIVE = auto and vram_tokens < context_len
+    else:
+        _ACTIVE = m == "1"
+    if not _ACTIVE:
+        return None
+    gb = os.environ.get("SGLANG_PASCAL_KV_HOST_GB")
+    if gb:
+        return int(float(gb) * (1 << 30))
+    per_token = vram_bytes / max(1, vram_tokens)
+    return int(per_token * context_len * 1.15)
 
 
 def _so() -> str:
