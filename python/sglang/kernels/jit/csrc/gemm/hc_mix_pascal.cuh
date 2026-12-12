@@ -485,8 +485,11 @@ __global__ void __launch_bounds__(kWarps * 32) hc_up_mix_q8_kernel(
 constexpr int kFH = 2048;   // per-branch hidden (Qwen4)
 constexpr int kFRows = 10;  // rows per warp (down: per CTA, split over K by warps; up: per warp)
 constexpr int kFCC = 2;
+#ifndef HC_PRE_CC1
+#define HC_PRE_CC1 2  // phase-1 columns per pass when the up rows are preloaded (M=2: 26.3 vs 27.9 us)
+#endif
 #ifndef HC_PRE_COLS
-#define HC_PRE_COLS 2
+#define HC_PRE_COLS 4  // M=4: 37.8 vs 39.4 us with HC_PRE_CC1 2
 #endif     // columns per pass: kFRows * kFCC + 2 <= 32 values per lane reduce
 #ifdef HC_PROF
 __device__ unsigned long long hc_ts[1024][6];
@@ -604,7 +607,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) hc_fused_q8_kernel(
   // small batches: up rows go into registers at kernel start, so both weight streams are in
   // flight together; phase 1 then works one column per pass to free the registers
   constexpr bool kPre = kCols <= HC_PRE_COLS;
-  constexpr int CC1 = kPre ? 1 : CC;
+  constexpr int CC1 = kPre ? (HC_PRE_CC1 < kCols ? HC_PRE_CC1 : kCols) : CC;
   __shared__ __align__(16) float dsm[kCols * kR];
   __shared__ float red[kWarps][16];
   __shared__ float gx[kWarps * kFRows][kCols + 1];

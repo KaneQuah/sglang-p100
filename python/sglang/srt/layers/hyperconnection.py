@@ -337,8 +337,12 @@ class GatedResidual(nn.Module):
         # x @ W.T with N = 256 on Pascal (4.5 TFLOPS); a contiguous W.T runs 7.2.
         down_t = dequantize_q8(dq, dd, normed.dtype).t().contiguous()
         mix = F.silu(torch.mm(normed, down_t) / hc)
-        mix = torch.sigmoid(F.linear(mix, dequantize_q8(uq, ud, normed.dtype)))
-        out = (mix.unflatten(-1, (hc, hs)) * normed.unflatten(-1, (hc, hs))).mean(dim=-2)
+        z = F.linear(mix, dequantize_q8(uq, ud, normed.dtype))
+        if normed.stride(-1) == 1 and z.stride(-1) == 1 and os.environ.get("SGLANG_PASCAL_HC_GATE_MEAN", "1") != "0":
+            from sglang.srt.pascal.hc_mix import hc_gate_mean
+
+            return hc_gate_mean(z, normed, hc, hs, self.params_dtype)
+        out = (torch.sigmoid(z).unflatten(-1, (hc, hs)) * normed.unflatten(-1, (hc, hs))).mean(dim=-2)
         return out.to(self.params_dtype)
 
     def _pascal_mix_ok(self, hyper_input_normed: torch.Tensor) -> bool:

@@ -234,3 +234,36 @@ def hc_combine_inj(y: torch.Tensor, res: torch.Tensor, inj: torch.Tensor, hc: in
     out = torch.empty_like(res)
     _module_fused().combine(y, res, inj, out, hc)
     return out
+
+
+# ---- prefill epilogue: out[m, j] = mean_c sigmoid(z[m, cH + j]) * xn[m, cH + j] ----
+# One pass over z and xn (fp16, [T, hc * H]) instead of sigmoid, multiply and mean as three
+# torch kernels with two [T, hc * H] intermediates (4096 tokens: ~0.9 ms -> ~0.3 ms a call).
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _gate_mean_kernel(z_ptr, x_ptr, o_ptr, z_row, x_row, o_row, H, HC: tl.constexpr, BLOCK: tl.constexpr):
+    m = tl.program_id(0)
+    j = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    ok = j < H
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for c in tl.static_range(HC):
+        z = tl.load(z_ptr + m * z_row + c * H + j, mask=ok, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + m * x_row + c * H + j, mask=ok, other=0.0).to(tl.float32)
+        acc += x / (1.0 + tl.exp(-z))
+    tl.store(o_ptr + m * o_row + j, (acc / HC).to(o_ptr.dtype.element_ty), mask=ok)
+
+
+def hc_gate_mean(z: torch.Tensor, xn: torch.Tensor, hc: int, hs: int, out_dtype: torch.dtype) -> torch.Tensor:
+    """mean over the hc branches of sigmoid(z) * xn; z, xn [T, hc * hs] (row stride 1 inside)."""
+    T = z.shape[0]
+    out = torch.empty((T, hs), dtype=out_dtype, device=z.device)
+    if T == 0:
+        return out
+    BLOCK = 1024
+    _gate_mean_kernel[(T, triton.cdiv(hs, BLOCK))](
+        z, xn, out, z.stride(0), xn.stride(0), out.stride(0), hs, HC=hc, BLOCK=BLOCK, num_warps=4,
+    )
+    return out
