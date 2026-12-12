@@ -29,6 +29,11 @@ MAX_ROWS = 4
 # Rows up to which IQ / Q8_0 / Q6_K expert pairs use the fused block: none by default, the per-op
 # lane-8 kernels win end to end (IQ3_S plain decode 84 vs 79 tok/s, 2 chats 122 vs 117).
 _L8_MAX_ROWS = int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_L8_MAX_ROWS", "0"))
+# Rows up to which the block runs Q4_K / Q5_K + Q6R pairs (Q6_K down) and the other K-quant pairs:
+# past these the block's 4-row grid (189 vs 107 us routed, L30) loses to the per-op kernels:
+# Q4_K_XL plain decode 4 streams +2% with both at 2 vs at 4
+_Q6R_MAX_ROWS = int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_Q6R_MAX_ROWS", "2"))
+_KQ_MAX_ROWS = int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_KQ_MAX_ROWS", "2"))
 _PAIRS = {(12, 13): 0, (12, 114): 1, (13, 114): 2, (13, 13): 3, (12, 12): 4}
 # lane-8 formats (IQ*, Q8_0, IQ4_NL, raw Q6_K): the kL8 kernels decode them with the type read at
 # run time, paired with each other or with Q4_K / Q5_K (/ Q6R down) on the other side (fp32 only)
@@ -127,7 +132,7 @@ def run(
     st = _state(dev)
     T = x.shape[0]
     mt = 2 if T <= 2 else 4
-    t2 = 114 if (type2 == 14 and w2.shape[2] in (432, 224)) else type2
+    t2 = _type2(type2, w2)
     if out is None:
         out = torch.empty_like(x)
     use_ntok = ntok is not None
@@ -145,9 +150,13 @@ def run(
     return out
 
 
+def _type2(type2: int, w2: torch.Tensor) -> int:
+    # Q6_K down rows repacked at load (432 / 224 B) are Q6R (114), not lane-8 raw Q6_K
+    return 114 if (type2 == 14 and w2.shape[2] in (432, 224)) else type2
+
+
 def supported_types(type1: int, type2: int, w2: torch.Tensor) -> bool:
-    t2 = 114 if (type2 == 14 and w2.shape[2] in (432, 224)) else type2
-    return _pair(type1, t2) is not None
+    return _pair(type1, _type2(type2, w2)) is not None
 
 
 def _block_plan(block):
@@ -205,7 +214,7 @@ def _block_plan(block):
                 e0 = 0 if w1.shape[0] == 256 else ex._expert_storage_rank * ex._num_local_routed
                 plan = dict(
                     rw=rw, sgw=sgw.reshape(-1).contiguous(), sgu=gu.qweight, sdn=dn.qweight,
-                    w1=w1, w2=w2, t1=int(t1), t2=int(t2), e0=int(e0),
+                    w1=w1, w2=w2, t1=int(t1), t2=_type2(int(t2), w2), e0=int(e0),
                 )
     except Exception as e:  # noqa: BLE001 - any unexpected layout: the generic path
         logger.warning("Pascal MoE block: layer %s not taken (%r)", getattr(block, "layer_id", "?"), e)
@@ -244,6 +253,8 @@ def block_forward(block, hidden_states: torch.Tensor, forward_batch) -> Optional
         return None
     if T > _L8_MAX_ROWS and _pair(plan["t1"], plan["t2"]) >= _L8_PAIR:
         return None  # the lane-8 block costs ~2x per row past 2 rows; per-op kernels win there
+    if T > (_Q6R_MAX_ROWS if plan["t2"] == 114 else _KQ_MAX_ROWS):
+        return None
     x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
     return run(
         x, plan["rw"], plan["sgw"], plan["sgu"], plan["sdn"], plan["w1"], plan["w2"],
