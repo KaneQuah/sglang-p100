@@ -79,6 +79,7 @@ def gdn_step(
     tuples: Optional[tuple] = None,  # lossless verify (u [s,T,HV,V], k [s,T,HV,K], g [s,T,HV]) fp32
     round_beta: bool = False,
     gate_silu: bool = False,
+    out_tiled: bool = False,  # heads written [r, H, V] (out_proj loaded shard-tiled), not [H, r, V]
     cfg: Optional[tuple[int, int]] = None,
 ) -> torch.Tensor:
     rows = qkvz.shape[0]
@@ -98,7 +99,7 @@ def gdn_step(
         qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, slots, inter, inter_idx,
         iconv, norm_w, out, scratch, _tickets(dev), tu, tk, tg, int(tuples is not None),
         n, T, H, HV, nw, vs, _CONV_DTYPE[conv_state.dtype], int(round_beta),
-        int(gate_silu), float(eps), float(scale),
+        int(gate_silu) | (int(out_tiled) << 1), float(eps), float(scale),
     )
     return out
 
@@ -269,6 +270,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
         H=H, HV=HV, T=T, eps=mod.norm.eps, scale=128**-0.5,
         inter=inter, inter_idx=inter_idx, iconv=iconv, tuples=tuples, round_beta=round_beta,
         gate_silu=getattr(mod.norm, "activation", "swish") != "sigmoid",
+        out_tiled=bool(getattr(mod, "_shard_tiled", lambda: False)()),
     )
     if not is_verify:
         lab._track_mamba_state_decode(forward_batch, conv, ssm, cache_indices, attn.layer_id)

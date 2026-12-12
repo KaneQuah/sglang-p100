@@ -10,6 +10,8 @@ cuBLAS instead.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -425,6 +427,9 @@ _VEC_CUDA_TYPES = {12, 13, 14, 20}
 _L8_CUDA_TYPES = frozenset((16, 17, 18, 19, 21, 22, 23, 29))
 
 
+_KQ_MAX_M = int(os.environ.get("SGLANG_PASCAL_KQ_MV_MAX_M", "8"))
+
+
 def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
     """x [M, N] @ dequant(weight)[:rows].T -> [M, rows] in x.dtype."""
     M, N = x.shape
@@ -435,11 +440,15 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         from sglang.srt.pascal.moe_gguf import q6r_mv
 
         return q6r_mv(x, weight, rows)
-    if quant_type in (Q4_K, Q5_K) and 0 < M <= 4 and N == 2048 and x.dtype == torch.float16:
+    if quant_type in (Q4_K, Q5_K) and 0 < M <= _KQ_MAX_M and N == 2048 and x.dtype == torch.float16:
         from sglang.srt.pascal.moe_gguf import kq_mv, kq_mv_supported
 
-        if kq_mv_supported(x, weight, quant_type):
+        if M <= 4 and kq_mv_supported(x, weight, quant_type):
             return kq_mv(x, weight, quant_type, rows)
+        # 5-8 rows (MTP verify of 4 chats): 4-row kq_mv passes beat the fp32 dequant FMA kernel
+        # (2048 x 2048 Q5_K at M = 8: 2 x 26 vs 99 us; fp16 cuBLAS 67 us)
+        if M > 4 and all(kq_mv_supported(x[i : i + 4], weight, quant_type) for i in range(0, M, 4)):
+            return torch.cat([kq_mv(x[i : i + 4], weight, quant_type, rows) for i in range(0, M, 4)], dim=0)
     if quant_type in _L8_CUDA_TYPES and 0 < M <= 16 and x.dtype == torch.float16:
         # IQ formats: CUDA mat-vec decoding each group of 8 once for all rows (gguf_iq_lane.cuh)
         from sglang.srt.pascal.moe_gguf import l8_mv, l8_mv_supported

@@ -1028,7 +1028,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 self, projected_states_qkvz, projected_states_ba, forward_batch
             )
             if fused_out is not None:
-                return self.out_proj(fused_out)[0]
+                return self.out_proj(fused_out)[0]  # already in out_proj's head order
 
         use_strided_prefill_z = False
         packed_verify = False
@@ -1143,8 +1143,31 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out.shape[-2] * core_attn_out.shape[-1],
         )
 
-        output, _ = self.out_proj(core_attn_out)
+        output, _ = self.out_proj(self._out_proj_input(core_attn_out))
         return output
+
+    def _shard_tiled(self) -> bool:
+        """The GGUF loader left out_proj shard-tiled (qwen4exp_gguf.SHARD_TILED_OUT_PROJ)."""
+        tiled = getattr(self, "_shard_tiled_out", None)
+        if tiled is None:
+            try:
+                from sglang.srt.model_loader.qwen4exp_gguf import SHARD_TILED_OUT_PROJ
+
+                tiled = self.layer_id in SHARD_TILED_OUT_PROJ
+            except Exception:  # noqa: BLE001
+                tiled = False
+            self._shard_tiled_out = tiled
+        return tiled
+
+    def _out_proj_input(self, x: torch.Tensor) -> torch.Tensor:
+        """Value heads grouped [num_k_local, r, dv] -> [r, num_k_local, dv] for a shard-tiled
+        out_proj, else x (the Pascal fused decode step writes the tiled order itself)."""
+        if not self._shard_tiled():
+            return x
+        nk = self.num_k_heads // self.attn_tp_size
+        r = self.num_v_heads // self.num_k_heads
+        shape = x.shape
+        return x.reshape(-1, nk, r, self.head_v_dim).transpose(1, 2).reshape(shape)
 
 
 class Qwen3_5LinearDecoderLayer(nn.Module):

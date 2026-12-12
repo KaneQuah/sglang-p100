@@ -68,6 +68,7 @@ struct Params {
   int H, HV;
   int round_beta;
   int gate_silu;
+  int out_tiled;  // write v-head hv at (hv % r) * H + hv / r (out_proj loaded shard-tiled)
   // lossless verify: per-step (u, k, g) tuples instead of full states
   float *tu, *tk, *tg;
   int64_t tu_seq, tu_step, tk_seq, tk_step, tg_seq, tg_step;
@@ -140,11 +141,12 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   const int r0 = split * R;  // first state row (v index) of this CTA
   const int HVV = p.HV * kV;
 
+  const int ohv = p.out_tiled ? (hv % (p.HV / p.H)) * p.H + hv / (p.HV / p.H) : hv;  // out head slot
   const int64_t slot = p.slots[n];
   if (slot < 0) {  // padded row: same skip in every CTA of the row, tickets untouched
     for (int i = tid; i < T * R; i += NW * 32) {
       const int t = i / R, r = i % R;
-      p.out[(int64_t)(n * T + t) * HVV + hv * kV + r0 + r] = __float2half_rn(0.f);
+      p.out[(int64_t)(n * T + t) * HVV + ohv * kV + r0 + r] = __float2half_rn(0.f);
     }
     return;
   }
@@ -357,7 +359,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
     for (int i = 0; i < 4; ++i) s += x[lane * 4 + i] * x[lane * 4 + i];
     s = warp_sum(s);
     const float rstd = rsqrtf(s / (float)kV + p.eps);
-    __half* y = p.out + (int64_t)(n * T + t) * HVV + hv * kV;
+    __half* y = p.out + (int64_t)(n * T + t) * HVV + ohv * kV;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int c = lane * 4 + i;
@@ -439,7 +441,8 @@ inline void gdn_pascal_step(
   p.H = (int)H;
   p.HV = (int)HV;
   p.round_beta = (int)round_beta;
-  p.gate_silu = (int)gate_silu;
+  p.gate_silu = (int)(gate_silu & 1);
+  p.out_tiled = (int)(gate_silu >> 1);
   p.tuples = (int)tuples;
   p.tu = static_cast<float*>(tu.data_ptr());
   p.tk = static_cast<float*>(tk.data_ptr());

@@ -132,6 +132,37 @@ _NEXTN = {
 
 _F16, _BF16 = 1, 30
 
+# Layer ids whose linear-attention out_proj stays packed in "shard-tiled" column order: a
+# quant block (256) spans value heads (dv 128), so the columns cannot be un-tiled per head;
+# whole runs of num_k / tp heads (block aligned) are moved instead, so each linear-attention
+# TP rank holds its own heads, tiled [r, num_k / tp, dv] within the rank. The GDN layer
+# transposes its out_proj input to match (Qwen3_5GatedDeltaNet._out_proj_input).
+SHARD_TILED_OUT_PROJ: set = set()
+
+
+def _shard_tile_quant_cols(q: torch.Tensor, qtype: int, num_k: int, v_per_k: int, head_dim: int, tp: int):
+    """Packed rows, tiled columns [r, num_k, dv] -> [tp, r, num_k / tp, dv] (whole blocks moved)."""
+    import gguf
+
+    block, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(qtype)]
+    unit = num_k // tp * head_dim // block * type_size
+    rows = q.shape[0]
+    assert q.shape[1] == v_per_k * tp * unit, (q.shape, num_k, v_per_k, head_dim, tp)
+    return q.reshape(rows, v_per_k, tp, unit).permute(0, 2, 1, 3).contiguous().reshape(rows, -1)
+
+
+def _shard_tile_ok(qtype: int, num_k: int, head_dim: int) -> int:
+    """Linear-attention TP width when out_proj can load shard-tiled, else 0."""
+    if os.environ.get("SGLANG_QWEN4_GGUF_SHARD_TILE", "1") == "0":
+        return 0
+    import gguf
+
+    from sglang.srt.runtime_context import linear_attn_tp_size
+
+    tp = linear_attn_tp_size()
+    block = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(qtype)][0]
+    return tp if num_k % tp == 0 and (num_k // tp * head_dim) % block == 0 else 0
+
 
 def _to_fp16(t: torch.Tensor, qtype: int) -> torch.Tensor:
     """Any GGUF tensor (raw f16 / bf16 bytes, or block-quantized rows) -> fp16."""
@@ -200,6 +231,7 @@ def qwen4exp_gguf_weights(
     # linear-attention out_proj whose quant blocks span value heads (IQ4_XS etc., block 256 >
     # head dim 128): columns cannot be un-reordered packed, so these load as fp16
     out_f16: set = set()
+    shard_tiled: Dict[str, int] = {}
     pending_idx: Dict[str, Dict[str, torch.Tensor]] = {}
 
     splits = {
@@ -244,9 +276,14 @@ def qwen4exp_gguf_weights(
                     import gguf as _gg
 
                     if dv % _gg.GGML_QUANT_SIZES[_gg.GGMLQuantizationType(int(t))][0]:
-                        out_f16.add(base)
-                        yield name, torch.tensor(_F16)
-                        continue
+                        tp = _shard_tile_ok(int(t), num_k, dv)
+                        if tp:
+                            shard_tiled[base] = tp
+                            SHARD_TILED_OUT_PROJ.add(int(base.split(".layers.")[1].split(".")[0]))
+                        else:
+                            out_f16.add(base)
+                            yield name, torch.tensor(_F16)
+                            continue
                 # the n-gram table stays BF16 (memory-mapped, rows decoded per lookup)
                 keep = ".ngram_embedding" in base
                 yield name, (torch.tensor(_F16) if int(t) == _BF16 and not keep else t)
@@ -311,7 +348,9 @@ def qwen4exp_gguf_weights(
                     qk = 2 * num_k * dk
                     x = torch.cat([x[:qk], _untile(x[qk:], 0, num_k, r, dv)], dim=0)
                 elif ".out_proj." in n:
-                    if quantized and base not in out_f16 and qtypes[base] != _BF16:
+                    if quantized and base in shard_tiled:
+                        x = _shard_tile_quant_cols(x, qtypes[base], num_k, r, dv, shard_tiled[base])
+                    elif quantized and base not in out_f16 and qtypes[base] != _BF16:
                         x = _untile_quant_cols(x, qtypes[base], num_k, r, dv)
                     else:
                         x = _untile(x, 1, num_k, r, dv)
