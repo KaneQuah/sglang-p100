@@ -42,6 +42,23 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
         qtype.weight_type = _k.Q6R_DENSE
 
 
+def repack_matrix(w: torch.Tensor, qt: int):
+    """(w, type) of one packed GGUF matrix in the Pascal layouts: Q8_0 -> Q8_0R, Q6_K rows of
+    K = 2048 -> Q6R; other types unchanged."""
+    if qt == _k.Q8_0 and w.dim() == 2:
+        w.copy_(_k.repack_q8_0(w))
+        return w, _k.Q8_0R
+    if (
+        qt == _k.Q6_K and w.dim() == 2 and w.shape[1] == Q6R_DENSE_ROW
+        and os.environ.get("SGLANG_PASCAL_Q6R_MV", "1") != "0"
+    ):
+        for s in range(0, w.shape[0], 16384):
+            chunk = w[s : s + 16384]
+            chunk.copy_(repack_q6k_dense(chunk))
+        return w, _k.Q6R_DENSE
+    return w, qt
+
+
 _GROUPED = os.environ.get("SGLANG_PASCAL_GROUPED_PROJ", "1") != "0"
 
 

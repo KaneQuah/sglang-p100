@@ -217,6 +217,13 @@ def _is_pascal_gguf() -> bool:
     return is_pascal()
 
 
+def _pascal_split_repack(w: torch.Tensor, qt: int):
+    """Q8_0 -> Q8_0R and K = 2048 Q6_K -> Q6R for a split group (as repack_linear_weights)."""
+    from sglang.srt.pascal.gguf import repack_matrix
+
+    return repack_matrix(w, qt)
+
+
 def fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
@@ -553,6 +560,42 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
+            if (
+                len(dtype) > 1
+                and _is_pascal_gguf()
+                and os.environ.get("SGLANG_PASCAL_GGUF_SPLIT_MIXED", "1") != "0"
+                # K-quant / Q8_0 shards only: the IQ lane-8 mat-vec over 4096 rows is slower than
+                # the fp16 merge (IQ4_XS q at M=1 58 vs 41 us; Q4_K-Q6_K 28-34 us)
+                and all(
+                    t in UNQUANTIZED_TYPES or t in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K, WeightType.Q8_0)
+                    for t in layer.qweight_type.shard_weight_type.values()
+                )
+            ):
+                # Pascal: e.g. an IQ4_XS q_proj merged with BF16 (loaded as fp16) k/v keeps the
+                # quantized shard packed; apply() runs one matmul per same-type run of shards
+                # (IQ3_S full attention: 4608 x 2048 fp16 at ~42 us -> packed q + fp16 k/v)
+                split = []
+                for idx in _ordered_gguf_shard_ids(shard_id):
+                    data = data_container[shard_id_map[idx]]
+                    qt = layer.qweight_type.shard_weight_type[idx]
+                    if split and split[-1][1] == qt and split[-1][0][-1].shape[1] == data.shape[1]:
+                        split[-1][0].append(data)
+                    else:
+                        split.append([[data], qt])
+                groups = []
+                for parts, qt in split:
+                    w = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
+                    w = w.to(qweight.device).contiguous()
+                    if _pascal_split_repack is not None:
+                        w, qt = _pascal_split_repack(w, qt)
+                    groups.append((w, qt))
+                qweight.data_container.clear()
+                layer._gguf_split = groups
+                placeholder = Parameter(torch.empty(0, dtype=torch.uint8, device=qweight.device), requires_grad=False)
+                set_weight_attrs(placeholder, vars(qweight))
+                placeholder.shard_id = _ordered_gguf_shard_ids(shard_id)
+                layer.register_parameter("qweight", placeholder)
+                return
             if len(dtype) > 1:
                 # e.g. an IQ4_XS q_proj merged with BF16 (loaded as fp16) k/v: run the
                 # quantized shards as fp16 too
@@ -606,6 +649,13 @@ class GGUFLinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         shard_id = layer.qweight.shard_id
+        split = getattr(layer, "_gguf_split", None)
+        if split is not None:
+            res = [fused_mul_mat_gguf(x, w, qt) for w, qt in split]
+            out = res[0] if len(res) == 1 else torch.cat(res, dim=-1)
+            if bias is not None:
+                out.add_(bias)
+            return out
 
         if shard_id:
             # dequantize shard weights respectively
