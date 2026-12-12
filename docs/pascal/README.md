@@ -177,6 +177,36 @@ remain with no weight loads at all, grid lookups take ~9 us, the rest is the nar
 loads: prefill +6%, decode -2%, so it is off by default. (IQ3_XXS / IQ2_S rows above predate these
 changes.)
 
+Current numbers (2026-12-12, branch head 91a9942; 2 P100s at 150 W, TP2, fp16 KV in VRAM, 32k context,
+chunk 4096; decode = total tok/s over N concurrent ~256-token greedy streams, one run a cell; prefill = 8k cold
+prompt, best of 3). Plain decode is the mean of prose / code / edit prompts; MTP shows prose and code-and-edit.
+
+| Build | 8k prefill | plain 1 / 2 / 4 / 8 | MTP prose 1 / 2 / 4 / 8 | MTP code+edit 1 / 2 / 4 / 8 | KV tokens plain / MTP |
+|---|---|---|---|---|---|
+| UD-Q4_K_XL | 1241 | 100 / 162 / 201 / 259 | 120 / 167 / 208 / 268 | 142 / 186 / 238 / 287 | 103k / 50k |
+| Q5_K_S | 1212 | 93 / 158 / 195 / 250 | 119 / 155 / 201 / - | 137 / 180 / 230 / - | 48k / 52k |
+| GSQ IQ3_S | 1070 | 86 / 134 / 164 / 201 | 101 / 134 / 166 / 162 | 115 / 151 / 189 / 176 | 523k / 428k |
+| GSQ IQ3_XXS | 1101 | 85 / 135 / 163 / 203 | 103 / 133 / 168 / 159 | 119 / 154 / 192 / 181 | 568k / 468k |
+| GSQ IQ2_S | 1168 | 84 / 136 / 161 / 202 | 104 / 134 / 165 / 151 | 120 / 151 / 186 / 172 | 667k / 559k |
+
+Q5_K_S with MTP fits 4 streams only (`--max-running-requests 4`, 20 mamba slots). On the GSQ builds MTP loses
+to plain at 8 streams.
+
+Against the Strata/Scream engine (JahadTK/TK-P100 `qwen4-2x`, UD-Q4_K_XL) on this box, through that repo's own
+clients (`bench/bench.py` and a 1/2/4-stream client; SGLang behind a small adapter that adds llama.cpp-style
+`timings`). TK is its 12-04 release, measured 12-09; its 12-08 release only loads a Q8_0 or IQ4_NL n-gram table.
+
+| tok/s | SGLang Q4_K_XL + MTP | TK-P100 (12-04 build) |
+|---|---|---|
+| fresh / code edits / doc edits | 124 / 135 / 136 | 125 / 253 / 275 |
+| 38.8k read / writing after it | 1100 / 110 | 1660 / 119 |
+| story 1 / 2 / 4 streams | 110 / 146 / 188 | 114 / 142 / 175 |
+| code 1 / 2 / 4 streams | 128 / 171 / 220 | 129 / 161 / 197 |
+| 2k / 8k read | 1196 / 1156 | 1193 / 1550 |
+
+TK's edit lead is n-gram lookup drafting (up to 4 drafts, ~95% accepted on edits), which Qwen4's PLE blocks in
+SGLang's NGRAM path; its long-read lead is prefill that holds up past 8k.
+
 Pascal-specific findings baked into the code:
 
 * `tl.dot` has no tensor cores on sm_60 and big tiles spill: the FLA
