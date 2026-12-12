@@ -9,6 +9,8 @@ import bisect
 import json
 import logging
 import math
+import os
+import tempfile
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -90,6 +92,43 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             "(adaptive state swap would discard the TboAttnBackend wrapper)"
         )
     return None
+
+
+def gate_config(max_running: int, spec_steps: int) -> dict[str, dict]:
+    """SGLANG_SPEC_MAX_RUNNING: two fixed slots, drafting ``spec_steps`` for
+    batches of 1..max_running requests and no drafts (steps=0, a one-token
+    verify, i.e. a plain decode) above.
+
+    Each slot has one candidate, so the EMA never moves it: the batch size alone
+    picks the state. The router pads a batch size up to the next captured CUDA
+    graph size before picking a slot, so the switch happens above the largest
+    captured size <= max_running.
+    """
+    if max_running < 1:
+        raise ValueError(f"max_running must be >= 1, got {max_running}")
+    if spec_steps < 1:
+        raise ValueError(f"spec_steps must be >= 1, got {spec_steps}")
+    return {
+        "1": {"candidate_steps": [spec_steps]},
+        str(max_running + 1): {"candidate_steps": [0]},
+    }
+
+
+def write_gate_config(max_running: int, spec_steps: int) -> str:
+    """Write ``gate_config`` to a content-named JSON file and return its path.
+
+    Every reader of --speculative-adaptive-config (buffer sizing, the worker's
+    policy, the logits buffer) then sees one config, whatever the runtime
+    speculative_num_steps is at the time of the read.
+    """
+    path = os.path.join(
+        tempfile.gettempdir(), f"sglang-spec-gate-{max_running}-{spec_steps}.json"
+    )
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(gate_config(max_running, spec_steps), f)
+    os.replace(tmp, path)
+    return path
 
 
 def _load_adaptive_config(

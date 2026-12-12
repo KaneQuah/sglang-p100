@@ -314,6 +314,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "DP spec/prefill coordination requires single-layer EAGLE, EAGLE3 or DSPARK"
             )
 
+    if envs.SGLANG_SPEC_MAX_RUNNING.get() > 0 and cfg.speculative_algorithm is not None:
+        _enable_max_running_gate(server_args)
+
     if cfg.speculative_adaptive:
         _maybe_disable_adaptive(server_args)
         if cfg.speculative_adaptive:
@@ -1827,6 +1830,34 @@ def _maybe_disable_adaptive(server_args: ServerArgs) -> None:
             "_maybe_disable_adaptive",
             speculative_adaptive=False,
         )
+
+
+def _enable_max_running_gate(server_args: ServerArgs) -> None:
+    """SGLANG_SPEC_MAX_RUNNING=T: adaptive spec with a two-slot config that
+    drafts while a decode batch holds at most T requests, plain above."""
+    cfg = resolving_view(server_args)
+    max_running = envs.SGLANG_SPEC_MAX_RUNNING.get()
+    if cfg.speculative_adaptive_config is not None:
+        logger.warning(
+            f"SGLANG_SPEC_MAX_RUNNING={max_running} is ignored: "
+            f"--speculative-adaptive-config {cfg.speculative_adaptive_config} "
+            "decides the per-batch-size steps."
+        )
+        return
+    from sglang.srt.speculative.adaptive_spec_params import write_gate_config
+
+    spec_steps = cfg.speculative_num_steps or 1
+    path = write_gate_config(max_running, spec_steps)
+    logger.info(
+        f"SGLANG_SPEC_MAX_RUNNING={max_running}: drafting {spec_steps} step(s) while "
+        f"a decode batch holds <= {max_running} requests, plain above ({path})."
+    )
+    declare_resolution(
+        server_args,
+        "_enable_max_running_gate",
+        speculative_adaptive=True,
+        speculative_adaptive_config=path,
+    )
 
 
 def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
