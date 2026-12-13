@@ -64,7 +64,9 @@ _H2 = None  # tests: override SGLANG_PASCAL_MOE_BLOCK_H2
 def _h2() -> int:
     if _H2 is not None:
         return int(_H2)
-    return int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_H2", "1") != "0")
+    from sglang.srt.pascal import has_fast_fp16
+
+    return int(os.environ.get("SGLANG_PASCAL_MOE_BLOCK_H2", "1" if has_fast_fp16() else "0") != "0")
 
 
 def _fused() -> int:

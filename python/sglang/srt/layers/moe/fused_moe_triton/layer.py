@@ -1415,7 +1415,7 @@ class FusedMoE(torch.nn.Module):
             n_exp = (getattr(param, "tensor_shape", None) or (0,))[0]
             need = n_exp * (1 if shard_id == "w2" else 2)
             if n_exp and torch.cuda.is_available() and len(param.data_container) == need:
-                self._materialize_gguf_param(param, shard_id == "w2", n_exp)
+                self._materialize_gguf_param(param, shard_id == "w2", n_exp, getattr(self, "layer_id", None))
             return True
 
         return False
@@ -2025,9 +2025,13 @@ class FusedMoE(torch.nn.Module):
             self.meta_overlap_args = None
 
     @staticmethod
-    def _materialize_gguf_param(param, is_w2: bool, n_exp: int) -> None:
+    def _materialize_gguf_param(param, is_w2: bool, n_exp: int, layer_id=None) -> None:
         """Stack one GGUF expert parameter's collected blocks into [experts, rows, bytes] on
-        the GPU (gate rows then up rows for w13) and drop the host blocks."""
+        the GPU (gate rows then up rows for w13) and drop the host blocks.
+
+        On Pascal cards too small for the experts (pascal/expert_spill.py) the experts are
+        reordered hot-first and the stack's tail lives in pinned host memory mapped into the
+        same CUDA address range."""
         m = param.expert_data_map
         if is_w2:
             blocks = [m.get((e, "w2")) for e in range(n_exp)]
@@ -2040,9 +2044,26 @@ class FusedMoE(torch.nn.Module):
             ]
         if any(b is None for b in blocks):
             return  # left for materialize_gguf_weights
-        stacked = torch.stack(blocks, dim=0)
-        param.materialize(stacked.shape, dtype=stacked.dtype, device=torch.cuda.current_device())
-        param.data.copy_(stacked)
+        spilled = stacked = None
+        if layer_id is not None:
+            from sglang.srt.pascal import is_pascal
+
+            if is_pascal():
+                from sglang.srt.pascal import expert_spill
+                from sglang.srt.runtime_context import get_server_args
+
+                expert_spill.init_plan(get_server_args().model_path)
+                blocks = expert_spill.order_blocks(layer_id, blocks)
+                stacked = torch.stack(blocks, dim=0)
+                spilled = expert_spill.alloc_stacked(layer_id, stacked)
+        if spilled is not None:
+            param.materialize((0,), dtype=spilled.dtype, device=spilled.device)
+            param.data = spilled
+        else:
+            if stacked is None:
+                stacked = torch.stack(blocks, dim=0)
+            param.materialize(stacked.shape, dtype=stacked.dtype, device=torch.cuda.current_device())
+            param.data.copy_(stacked)
         param.data_container.clear()
         m.clear()
 

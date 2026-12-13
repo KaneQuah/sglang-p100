@@ -824,6 +824,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
+        if _is_pascal_gguf():
+            from sglang.srt.pascal import expert_spill
+
+            if expert_spill.record_path():
+                expert_spill.record(getattr(layer, "layer_id", None), topk_ids, layer.w13_qweight.shape[0])
         output = fused_moe_gguf(
             x=x,
             w1=layer.w13_qweight,

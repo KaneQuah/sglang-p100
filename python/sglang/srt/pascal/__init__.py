@@ -84,6 +84,18 @@ def is_pascal() -> bool:
     return cap is not None and cap < (7, 0)
 
 
+@functools.lru_cache(maxsize=1)
+def has_fast_fp16() -> bool:
+    """sm_60 (P100) runs packed fp16 at 2x fp32; sm_61 / sm_62 (P104, P40, GTX 10xx) at 1/64.
+    Decides the defaults of the HFMA2 paths (SGLANG_PASCAL_MOE_BLOCK_H2, SGLANG_PASCAL_MOE_PF_F16)."""
+    try:
+        import torch
+
+        return torch.cuda.get_device_capability() == (6, 0)
+    except Exception:
+        return True
+
+
 def _install_torch_compile_passthrough() -> None:
     if os.environ.get("SGLANG_PASCAL_TORCH_COMPILE", "0") == "1":
         return

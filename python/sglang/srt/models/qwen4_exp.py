@@ -2883,6 +2883,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
+        from sglang.srt.pascal import stage_timer
+
+        stage_timer.begin_step(input_ids.shape[0])
         output = super().forward(
             input_ids=input_ids,
             positions=positions,
@@ -2890,6 +2893,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             get_embedding=get_embedding,
             pp_proxy_tensors=pp_proxy_tensors,
         )
+        stage_timer.end_step()
         hc_hidden_states = self.model.last_hc_hidden_states
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             output.hidden_states = hc_hidden_states
@@ -3301,6 +3305,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+
+        from sglang.srt.pascal import expert_spill
+
+        expert_spill.permute_routers(self)
+        from sglang.srt.pascal import stage_timer
+
+        stage_timer.install(self)
 
         if os.environ.get("SGLANG_PASCAL_HC_Q8", "1") != "0":
             from sglang.srt.layers.hyperconnection import GatedResidual

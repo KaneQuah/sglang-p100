@@ -259,7 +259,16 @@ def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
 
 # ---- prefill: experts grouped by expert, weights decoded once per token tile ----
 # fp16 tiles + HFMA2 with fp16 sums over 16 columns (folded to fp32); 0 = fp32 FMA
-_PF_F16 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "1"))
+_PF_F16 = None  # resolved on first use (needs CUDA): 1 on sm_60, 0 where fp16 math is slow
+
+
+def _pf_f16() -> int:
+    global _PF_F16
+    if _PF_F16 is None:
+        from sglang.srt.pascal import has_fast_fp16
+
+        _PF_F16 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "1" if has_fast_fp16() else "0"))
+    return _PF_F16
 PF_MAX_CHUNK = 2048  # tokens a launch (bounds the fp32 scratch: S x (I + N) x 4 bytes)
 
 
@@ -327,6 +336,6 @@ def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int
         y = torch.empty((S, N), dtype=torch.float32, device=dev)
         _module_pf().run(
             x[s:e_], w1, w2, ids[s:e_].contiguous(), wts[s:e_].contiguous(),
-            list_, pos, tiles, nt, h, y, out[s:e_], qtype1, t2, bt, _PF_F16,
+            list_, pos, tiles, nt, h, y, out[s:e_], qtype1, t2, bt, _pf_f16(),
         )
     return out
