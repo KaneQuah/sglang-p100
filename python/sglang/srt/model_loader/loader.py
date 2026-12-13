@@ -3332,6 +3332,10 @@ class GGUFModelLoader(BaseModelLoader):
                 if quant_method is not None:
                     with device_loading_context(module, target_device):
                         quant_method.process_weights_after_loading(module)
+                    # after the context: it returns tensors that entered on the CPU to the CPU
+                    from sglang.srt.pascal.host_experts import finalize_host_module
+
+                    finalize_host_module(module)
         return model
 
 

@@ -824,16 +824,28 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
+        w1, w2, staged = layer.w13_qweight, layer.w2_qweight, None
+        if getattr(layer, "_pascal_host_experts", False):
+            from sglang.srt.pascal.host_experts import staged_experts
+
+            # SGLANG_PASCAL_HOST_EXPERTS layer and a big batch: run on a VRAM copy
+            staged = staged_experts(layer, x.shape[0])
+            if staged is not None:
+                w1, w2 = staged[1]["w13_qweight"], staged[1]["w2_qweight"]
         output = fused_moe_gguf(
             x=x,
-            w1=layer.w13_qweight,
-            w2=layer.w2_qweight,
+            w1=w1,
+            w2=w2,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             qweight_type=layer.w13_qweight_type.weight_type,
             qweight_type2=layer.w2_qweight_type.weight_type,
             activation=moe_runner_config.activation,
         )
+        if staged is not None:
+            from sglang.srt.pascal.host_experts import release_staged
+
+            release_staged(staged[0])
         return StandardCombineInput(hidden_states=output)
 
 
