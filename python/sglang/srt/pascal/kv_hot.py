@@ -24,7 +24,8 @@ running request per layer (default 32768). Memory is fitted when the cache is
 allocated (``plan``), from the VRAM free then: first the prefill chunk is halved
 (down to 2048) until its activations (~190 KB a token) plus decode graphs fit 70% of
 free VRAM; then the cache takes what is left after 1.25 GiB for the QSA prefill pack,
-and never less than half of what is left.
+and never less than half of what is left (SGLANG_PASCAL_KV_HOT_PACK_GB sets that 1.25; 0 = all of it).
+A cache smaller than asked for logs a warning; SGLANG_PASCAL_KV_HOT_STRICT=1 makes it an error.
 """
 
 import logging
@@ -58,7 +59,10 @@ def free_vram_bytes(device=None) -> int:
 
 GRAPHS_BYTES = int(0.35 * (1 << 30))  # decode CUDA graphs and their scratch
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
-PACK_BYTES = int(1.25 * (1 << 30))  # QSA prefill pack (SGLANG_QSA_PACK_MAX_GB 1) + margin
+# QSA prefill pack (SGLANG_QSA_PACK_MAX_GB 1) + margin. SGLANG_PASCAL_KV_HOT_PACK_GB=0 gives the
+# cache all of what is left instead (the pack then reads selected K/V in place when VRAM is short):
+# for a VRAM-tight single card whose freed bytes should go to weights, not to pack room.
+PACK_BYTES = int(float(os.environ.get("SGLANG_PASCAL_KV_HOT_PACK_GB", "1.25")) * (1 << 30))
 
 
 def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: int):
@@ -67,7 +71,7 @@ def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: 
         while chunk > 2048 and GRAPHS_BYTES + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
             chunk //= 2
     left = free - GRAPHS_BYTES - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN
-    budget = max(left - PACK_BYTES, left * 0.5, 0)
+    budget = max(left - PACK_BYTES, left * 0.5 if PACK_BYTES else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
     return chunk, max(WAYS, min(wanted_lines, fit) // WAYS * WAYS)
 
@@ -209,6 +213,16 @@ class HotKVCache:
             "KV hot cache fitted to %.2f GiB free VRAM: %d -> %d tokens/layer, %d layers; "
             "prefill chunk %s -> %s", free / (1 << 30), self.lines, lines, layers, want, chunk,
         )
+        if lines < self.lines:
+            msg = (
+                f"KV hot cache got {lines} of the {self.lines} tokens/layer asked for "
+                f"(SGLANG_PASCAL_KV_HOT_TOKENS x requests): only {free / (1 << 30):.2f} GiB VRAM "
+                "free when it was fitted (weights, staging slots or graphs took the rest); "
+                "decode at long context will miss to host RAM"
+            )
+            if os.environ.get("SGLANG_PASCAL_KV_HOT_STRICT", "0") == "1":
+                raise RuntimeError(msg + " (SGLANG_PASCAL_KV_HOT_STRICT=1)")
+            logger.warning(msg)
         self.lines = lines
 
     def ensure(self, layer_id, k_buffer, dtype):
