@@ -82,12 +82,15 @@ Q4_K_XL and Q5_K_S it fits, but at about 14 tok/s.
   - Decode reads the routed experts of host layers in place over PCIe, at about 5 GB/s effective, so speed
     falls as more experts move to RAM.
   - The values above are the lowest that load and pass an 8k prefill and a 30k run at 4 streams, with about
-    0.55 GB of VRAM left. One fewer leaves almost nothing (estimated, not tried).
+    0.55 GB of VRAM left. One fewer does not start (tried 2026-12-14): Q4_K_XL hx20 and Q5_K_S hx21 leave no
+    room under `--mem-fraction-static 0.97`, and IQ3_S hx5 gets 10520 of the 16384 hot-cache lines.
 - **KV in RAM + hot cache** (`KV_HOST=1`, `KV_HOST_GB=3`)
   - Qwen4 KV is only about 20 KB a token (10 full-attention layers). The hot cache holds the selected tokens
     in VRAM, which frees 4-5 expert layers compared with a VRAM KV pool.
   - It costs 2-5% at 30k context.
-  - `KV_HOT_PACK_GB=0` gives the cache the VRAM that is otherwise held back for the prefill pack.
+  - `KV_HOT_PACK_GB=0` gives the cache the VRAM that is otherwise held back for the prefill pack. The pack
+    is carved from the staging slot (one prefill arena, `SGLANG_PASCAL_PREFILL_ARENA=0` turns that off), so
+    with staging on it needs no VRAM of its own and the default 1.25 GB reserve shrinks by one slot.
   - `KV_HOT_STRICT=1` makes the server fail at the first request if the cache gets fewer lines than asked
     for, instead of silently shrinking.
   - Capping a VRAM pool (`--max-total-tokens 32768`) is about 10% slower and holds one 32k request in total.
