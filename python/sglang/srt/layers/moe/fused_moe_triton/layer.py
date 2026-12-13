@@ -1415,7 +1415,13 @@ class FusedMoE(torch.nn.Module):
             n_exp = (getattr(param, "tensor_shape", None) or (0,))[0]
             need = n_exp * (1 if shard_id == "w2" else 2)
             if n_exp and torch.cuda.is_available() and len(param.data_container) == need:
-                self._materialize_gguf_param(param, shard_id == "w2", n_exp)
+                from sglang.srt.pascal.host_experts import is_host_layer
+
+                # SGLANG_PASCAL_HOST_EXPERTS layers stack on the host; process_weights_after_loading
+                # moves them to pinned RAM, so they never stage through the GPU whole.
+                self._materialize_gguf_param(
+                    param, shard_id == "w2", n_exp, on_host=is_host_layer(self.layer_id)
+                )
             return True
 
         return False
@@ -2025,7 +2031,7 @@ class FusedMoE(torch.nn.Module):
             self.meta_overlap_args = None
 
     @staticmethod
-    def _materialize_gguf_param(param, is_w2: bool, n_exp: int) -> None:
+    def _materialize_gguf_param(param, is_w2: bool, n_exp: int, on_host: bool = False) -> None:
         """Stack one GGUF expert parameter's collected blocks into [experts, rows, bytes] on
         the GPU (gate rows then up rows for w13) and drop the host blocks."""
         m = param.expert_data_map
@@ -2041,7 +2047,11 @@ class FusedMoE(torch.nn.Module):
         if any(b is None for b in blocks):
             return  # left for materialize_gguf_weights
         stacked = torch.stack(blocks, dim=0)
-        param.materialize(stacked.shape, dtype=stacked.dtype, device=torch.cuda.current_device())
+        param.materialize(
+            stacked.shape,
+            dtype=stacked.dtype,
+            device=torch.device("cpu") if on_host else torch.cuda.current_device(),
+        )
         param.data.copy_(stacked)
         param.data_container.clear()
         m.clear()
