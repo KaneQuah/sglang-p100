@@ -126,9 +126,10 @@ def finalize_host_module(module) -> None:
 # max(staging, pack) instead of the sum. Attention and the MoE of a layer run one
 # after the other on the compute stream; the pack borrows a slot that holds no
 # pending prefetch (the one the last MoE read), waits on its copy event, drops its
-# layer (the next acquire recopies) and records its ``free`` event after the
-# attention kernel is queued, so the next side-stream copy into that slot waits for
-# the pack's last reader. SGLANG_PASCAL_PREFILL_ARENA=0 keeps the pack separate.
+# layer (the next acquire recopies) and takes the slot's tail; its ``scratch`` event is
+# recorded after the attention kernel is queued. The next side-stream copy into that
+# slot starts on the bytes below the tail at once and waits on ``scratch`` only for
+# the tail, so the pack does not hold back the next layer's staging. SGLANG_PASCAL_PREFILL_ARENA=0 keeps the pack separate.
 # ---------------------------------------------------------------------------
 
 _ALIGN = 256
@@ -139,7 +140,7 @@ def _aligned(n: int) -> int:
 
 
 class _Slot:
-    __slots__ = ("buf", "layer", "ready", "free", "last_use", "prefetch")
+    __slots__ = ("buf", "layer", "ready", "free", "last_use", "prefetch", "scratch", "lo")
 
     def __init__(self, buf):
         self.buf = buf
@@ -148,6 +149,8 @@ class _Slot:
         self.free = torch.cuda.Event()  # last kernel reading buf done (compute stream)
         self.last_use = 0
         self.prefetch = False  # copied ahead for a later layer, not read yet
+        self.scratch = torch.cuda.Event()  # last kernel reading a borrowed tail done
+        self.lo = buf.numel()  # start of the tail lent as scratch since the last copy
 
 
 class _Stager:
@@ -194,11 +197,22 @@ class _Stager:
             return None
         s = min(cands, key=lambda s: s.last_use)
         self.stream.wait_event(s.free)
+        lo, waited = s.lo, False
         with torch.cuda.stream(self.stream):
+            # bytes below a borrowed tail go at once; the tail waits for its last reader
             for name, host, off in self.layers[layer_id]:
                 n = host.numel() * host.element_size()
-                s.buf[off : off + n].copy_(host.view(-1).view(torch.uint8), non_blocking=True)
+                src = host.view(-1).view(torch.uint8)
+                cut = min(max(lo - off, 0), n)
+                if cut:
+                    s.buf[off : off + cut].copy_(src[:cut], non_blocking=True)
+                if cut < n:
+                    if not waited:
+                        self.stream.wait_event(s.scratch)
+                        waited = True
+                    s.buf[off + cut : off + n].copy_(src[cut:], non_blocking=True)
             s.ready.record(self.stream)
+        s.lo = s.buf.numel()
         s.layer = layer_id
         self.copies += 1
         return s
@@ -241,9 +255,14 @@ class _Stager:
         torch.cuda.current_stream().wait_event(s.ready)
         s.layer = None
         self.borrows += 1
-        return s, s.buf[:nbytes]
+        # lend the tail: the next copy into s starts below it without waiting for the pack
+        lo = (s.buf.numel() - nbytes) // _ALIGN * _ALIGN
+        s.lo = min(s.lo, lo)
+        return s, s.buf[lo : lo + nbytes]
 
-    give_back = release
+    @staticmethod
+    def give_back(s: _Slot) -> None:
+        s.scratch.record(torch.cuda.current_stream())
 
 
 _stager: _Stager | None = None
