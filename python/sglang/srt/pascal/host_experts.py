@@ -121,6 +121,14 @@ def finalize_host_module(module) -> None:
 # on a side stream while this layer computes. Slots are allocated while loading,
 # so the KV cache is sized without them. Decode and CUDA graph capture keep the
 # zero-copy path. SGLANG_PASCAL_HX_STAGE=0 turns staging off.
+#
+# The slots are also the QSA prefill K/V pack's scratch: one prefill arena, sized
+# max(staging, pack) instead of the sum. Attention and the MoE of a layer run one
+# after the other on the compute stream; the pack borrows a slot that holds no
+# pending prefetch (the one the last MoE read), waits on its copy event, drops its
+# layer (the next acquire recopies) and records its ``free`` event after the
+# attention kernel is queued, so the next side-stream copy into that slot waits for
+# the pack's last reader. SGLANG_PASCAL_PREFILL_ARENA=0 keeps the pack separate.
 # ---------------------------------------------------------------------------
 
 _ALIGN = 256
@@ -131,7 +139,7 @@ def _aligned(n: int) -> int:
 
 
 class _Slot:
-    __slots__ = ("buf", "layer", "ready", "free", "last_use")
+    __slots__ = ("buf", "layer", "ready", "free", "last_use", "prefetch")
 
     def __init__(self, buf):
         self.buf = buf
@@ -139,6 +147,7 @@ class _Slot:
         self.ready = torch.cuda.Event()  # copy into buf done (side stream)
         self.free = torch.cuda.Event()  # last kernel reading buf done (compute stream)
         self.last_use = 0
+        self.prefetch = False  # copied ahead for a later layer, not read yet
 
 
 class _Stager:
@@ -152,6 +161,7 @@ class _Stager:
         self.stream = None
         self.tick = 0
         self.copies = 0
+        self.borrows = 0
 
     def register(self, layer_id: int, hosts: list[tuple[str, torch.Tensor]]) -> None:
         entries, off = [], 0
@@ -201,10 +211,13 @@ class _Stager:
         s = self._issue(layer_id, None)
         self.tick += 1
         s.last_use = self.tick
+        s.prefetch = False
         torch.cuda.current_stream().wait_event(s.ready)
         i = self.order.index(layer_id)
         if i + 1 < len(self.order):
-            self._issue(self.order[i + 1], s)  # overlaps this layer's compute
+            nxt = self._issue(self.order[i + 1], s)  # overlaps this layer's compute
+            if nxt is not None:
+                nxt.prefetch = True
         out = {}
         for name, host, off in self.layers[layer_id]:
             n = host.numel() * host.element_size()
@@ -214,6 +227,23 @@ class _Stager:
     @staticmethod
     def release(s: _Slot) -> None:
         s.free.record(torch.cuda.current_stream())
+
+    def borrow(self, nbytes: int):
+        """(slot, first ``nbytes`` of its buffer) as prefill scratch, or None. Never a
+        slot with a pending prefetch; pass the slot to ``give_back`` after the kernels
+        reading the scratch are queued."""
+        if nbytes > self.need or not self.slots or torch.cuda.is_current_stream_capturing():
+            return None
+        cands = [s for s in self.slots if not s.prefetch]
+        if not cands:
+            return None
+        s = max(cands, key=lambda s: s.last_use)
+        torch.cuda.current_stream().wait_event(s.ready)
+        s.layer = None
+        self.borrows += 1
+        return s, s.buf[:nbytes]
+
+    give_back = release
 
 
 _stager: _Stager | None = None
@@ -232,6 +262,22 @@ def staged_experts(layer, m: int):
 
 def release_staged(slot) -> None:
     _Stager.release(slot)
+
+
+def arena_bytes() -> int:
+    """Size of one staging slot (the prefill arena's unit), 0 without staging."""
+    return _stager.need if _stager is not None and _stager.slots else 0
+
+
+def borrow_scratch(nbytes: int):
+    """(slot, uint8 VRAM buffer of nbytes) from the prefill arena, or None."""
+    if _stager is None or os.environ.get("SGLANG_PASCAL_PREFILL_ARENA", "1") == "0":
+        return None
+    return _stager.borrow(nbytes)
+
+
+def return_scratch(slot) -> None:
+    _Stager.give_back(slot)
 
 
 def _register_staging(module, hosts) -> None:

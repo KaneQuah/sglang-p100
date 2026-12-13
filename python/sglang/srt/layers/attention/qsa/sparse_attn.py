@@ -362,15 +362,26 @@ def _pack_qsa_prefill_kv(
 
 
 def pack_qsa_prefill_kv(
-    *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None
+    *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None, out=None
 ):
+    """``out``: optional uint8 VRAM scratch to carve packed K and V from (the Pascal
+    prefill arena), instead of allocating them."""
     heads, dim = k.shape[1:]
-    packed_k = torch.empty(
-        (total_k, heads, dim), dtype=output_dtype or k.dtype, device=k.device
-    )
-    packed_v = torch.empty(
-        (total_k, heads, dim), dtype=output_dtype or v.dtype, device=v.device
-    )
+    if out is not None:
+        dt = output_dtype or k.dtype
+        nk = total_k * heads * dim * torch.finfo(dt).bits // 8
+        off = (nk + 255) // 256 * 256
+        if out.numel() < off + nk:
+            raise ValueError(f"pack scratch {out.numel()} B < {off + nk} B")
+        packed_k = out[:nk].view(dt).view(total_k, heads, dim)
+        packed_v = out[off : off + nk].view(dt).view(total_k, heads, dim)
+    else:
+        packed_k = torch.empty(
+            (total_k, heads, dim), dtype=output_dtype or k.dtype, device=k.device
+        )
+        packed_v = torch.empty(
+            (total_k, heads, dim), dtype=output_dtype or v.dtype, device=v.device
+        )
     batch_size = req_indices.numel()
     blocks_per_request = triton.cdiv(max_k * heads * dim, 1024)
     compact = (

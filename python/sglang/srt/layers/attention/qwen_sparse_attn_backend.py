@@ -82,6 +82,16 @@ def _pack_room(device) -> int:
 
     return free_vram_bytes(device) - _PACK_MARGIN_BYTES
 
+_pack_paths: dict = {}
+
+
+def _log_pack_path(path: str, nbytes: int) -> None:
+    """Log the first QSA prefill pack of each kind (arena / alloc / in-place)."""
+    if path not in _pack_paths:
+        logger.info("QSA prefill pack: first %s pack, %.1f MiB", path, nbytes / 2**20)
+    _pack_paths[path] = _pack_paths.get(path, 0) + 1
+
+
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 
 
@@ -1856,10 +1866,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
 
-        in_place = save_kv_cache and q.is_cuda and (
+        # Pascal prefill arena: carve the pack from a host-expert staging slot when it
+        # fits one (no allocation, no free-VRAM check); see pascal/host_experts.py.
+        arena = None
+        if q.is_cuda and pack_bytes <= _PACK_MAX_BYTES:
+            from sglang.srt.pascal.host_experts import borrow_scratch
+
+            arena = borrow_scratch(pack_bytes // 2 + (pack_bytes // 2 + 255) // 256 * 256)
+            _log_pack_path("arena" if arena is not None else "alloc", pack_bytes)
+        in_place = arena is None and save_kv_cache and q.is_cuda and (
             pack_bytes > _PACK_MAX_BYTES or pack_bytes > _pack_room(q.device)
         )
         if in_place:
+            _log_pack_path("in-place", pack_bytes)
             return read_in_place()
         try:
             packed_k, packed_v = pack_qsa_prefill_kv(
@@ -1871,11 +1890,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 total_k=sum(sequence_lens),
                 max_k=max(sequence_lens, default=1),
                 output_dtype=q.dtype,
+                out=None if arena is None else arena[1],
             )
         except torch.OutOfMemoryError:
             # free VRAM looked big enough but was fragmented: read in place instead
             if not (save_kv_cache and q.is_cuda):
                 raise
+            _log_pack_path("in-place", pack_bytes)
             return read_in_place()
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
@@ -1887,6 +1908,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens_tensor,
             layer.scaling,
         )
+        if arena is not None:
+            # the next staging copy into this slot waits for the kernel above
+            from sglang.srt.pascal.host_experts import return_scratch
+
+            return_scratch(arena[0])
         return self._pad_extend_output(output, num_output_rows)
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
