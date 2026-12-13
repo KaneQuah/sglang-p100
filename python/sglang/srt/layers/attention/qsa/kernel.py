@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -12,6 +13,47 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
+
+
+def deterministic_topk_enabled() -> bool:
+    """Pascal default: on. ``SGLANG_QSA_DET_TOPK=0`` restores the radix kernels."""
+    v = os.environ.get("SGLANG_QSA_DET_TOPK")
+    if v is not None:
+        return v != "0"
+    from sglang.srt.pascal import is_pascal
+
+    return is_pascal()
+
+
+def deterministic_qsa_topk(
+    logits: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Reproducible block top-k: indices relative to each row's start, ascending,
+    -1 padding last (the radix kernels' contract, with a fixed order).
+
+    The indexer score is relu(q.k) summed over heads, so blocks whose heads are
+    all negative score exactly 0.0. When fewer than ``topk`` blocks score above
+    zero, the radix kernels (fast_topk / fast_topk_v2) fill the rest from those
+    ties in atomicAdd order, and they emit the selection in atomicAdd order too:
+    a different set and order each run. The attention reads change with them,
+    and long prefills moved first-token logprobs by 0.3-1.4 nats run to run.
+    torch.topk resolves ties the same way every run; the sort fixes the order."""
+    rows, width = logits.shape
+    if rows == 0:
+        return torch.full((0, topk), -1, dtype=torch.int32, device=logits.device)
+    starts = starts.to(device=logits.device, dtype=torch.int64).reshape(-1, 1)
+    ends = starts + lengths.to(device=logits.device, dtype=torch.int64).reshape(-1, 1)
+    cols = torch.arange(width, device=logits.device).unsqueeze(0)
+    # columns outside [start, end) may hold another row's scores or unwritten memory
+    masked = logits.masked_fill((cols < starts) | (cols >= ends), -float("inf"))
+    k = min(topk, width)
+    vals, idx = masked.topk(k, dim=-1, sorted=False)
+    big = torch.iinfo(torch.int64).max
+    rel = torch.where(vals > -float("inf"), idx - starts, big).sort(dim=-1).values
+    out = rel.masked_fill_(rel == big, -1).to(torch.int32)
+    if k < topk:
+        out = torch.nn.functional.pad(out, (0, topk - k), value=-1)
+    return out
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -47,6 +89,8 @@ def qsa_fast_topk(
         return fast_topk(logits, lengths, topk, starts)
 
     if logits.is_cuda:
+        if deterministic_topk_enabled():
+            return deterministic_qsa_topk(logits, starts, lengths, topk)
         if is_batch_invariant_mode_enabled() and not is_hip():
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 

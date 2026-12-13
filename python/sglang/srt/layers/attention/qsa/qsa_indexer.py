@@ -11,6 +11,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
+    deterministic_topk_enabled,
     qsa_fast_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
@@ -609,6 +610,7 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
+            and not deterministic_topk_enabled()
         )
         logits = qsa_mqa_decode(
             q,
