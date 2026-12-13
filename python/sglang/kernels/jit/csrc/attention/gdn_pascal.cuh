@@ -13,11 +13,12 @@
 // state rows, a lane holds 4 consecutive K values of each row (float4), so the
 // whole state tile is loaded up front and the dot products are warp butterflies.
 //
-// Decode (T == 1): state and conv state are updated in place. The q/k conv
+// Decode (VER false, T == 1): state and conv state are updated in place. The q/k conv
 // channels of a k-head are read by all (HV/H)*VS CTAs of that group, so the
 // last CTA to finish reading (atomic ticket, reset to 0) writes them; v
 // channels are private to the CTA that owns those state rows.
-// Verify: per-token states go to inter[inter_idx[n]][t] and per-token conv
+// Verify (VER true, any T incl. 1: adaptive spec's steps=0 verifies one token and
+// still commits through the per-step buffers): per-token states go to inter[inter_idx[n]][t] and per-token conv
 // windows to iconv (strided view; the dedup layout aliases windows, the stores
 // are idempotent); the pool state and conv state are left untouched (the accept
 // commit scatters the chosen step).
@@ -136,11 +137,12 @@ __device__ __forceinline__ void conv_channel(const Params& p, int64_t slot, int 
   }
 }
 
-template <int NW, int VS, int T, typename ConvT, bool F32>
+template <int NW, int VS, int T, bool VER, typename ConvT, bool F32>
 __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   constexpr int R = kV / VS;      // state rows of this CTA
   constexpr int RW = R / NW;      // rows per warp
-  constexpr bool kVerify = T > 1;
+  constexpr bool kVerify = VER;
+  static_assert(VER || T == 1, "decode is one token");
   static_assert(RW >= 1 && R % NW == 0 && NW >= T, "rows");
   const int hv = blockIdx.x / VS, split = blockIdx.x % VS, n = blockIdx.y;
   const int ratio = p.HV / p.H, kh = hv / ratio;
@@ -384,6 +386,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
 }  // namespace gdn_pascal
 
 // conv_dtype: 0 fp16, 1 bf16, 2 fp32. ints: [N, T, H, HV, nw, vs, round_beta, gate_silu]
+// gate_silu bits: 0 silu gate, 1 out_tiled, 2 verify (needed for T == 1; T > 1 is always verify)
 inline void gdn_pascal_step(
     tvm::ffi::TensorView qkvz,
     tvm::ffi::TensorView ba,
@@ -455,7 +458,8 @@ inline void gdn_pascal_step(
   p.HV = (int)HV;
   p.round_beta = (int)round_beta;
   p.gate_silu = (int)(gate_silu & 1);
-  p.out_tiled = (int)(gate_silu >> 1);
+  p.out_tiled = (int)((gate_silu >> 1) & 1);
+  const bool verify = T > 1 || ((gate_silu >> 2) & 1);
   p.tuples = (int)tuples;
   p.tu = static_cast<float*>(tu.data_ptr());
   p.tk = static_cast<float*>(tk.data_ptr());
@@ -471,24 +475,25 @@ inline void gdn_pascal_step(
   CHECK_HOST((p.qkvz32 != nullptr) == (p.out32 != nullptr)) << "gdn step: input and output of one type";
   const auto stream = LaunchKernel::resolve_device(qkvz.device());
   const dim3 grid((unsigned)(HV * vs), (unsigned)N);
-#define GDN_L(NW_, VS_, T_, CT)                                         \
+#define GDN_L(NW_, VS_, T_, V_, CT)                                     \
   if constexpr (NW_ >= T_) {                                            \
-    if (p.qkvz32) gdn_step_kernel<NW_, VS_, T_, CT, true><<<grid, NW_ * 32, 0, stream>>>(p); \
-    else gdn_step_kernel<NW_, VS_, T_, CT, false><<<grid, NW_ * 32, 0, stream>>>(p); \
+    if (p.qkvz32) gdn_step_kernel<NW_, VS_, T_, V_, CT, true><<<grid, NW_ * 32, 0, stream>>>(p); \
+    else gdn_step_kernel<NW_, VS_, T_, V_, CT, false><<<grid, NW_ * 32, 0, stream>>>(p); \
   } else {                                                              \
     CHECK_HOST(false) << "gdn step: " << NW_ << " warps < " << T_ << " rows"; \
   }                                                                     \
   break;
 #define GDN_T(NW_, VS_, CT)                    \
   switch (T) {                                 \
-    case 1: GDN_L(NW_, VS_, 1, CT)              \
-    case 2: GDN_L(NW_, VS_, 2, CT)              \
-    case 3: GDN_L(NW_, VS_, 3, CT)              \
-    case 4: GDN_L(NW_, VS_, 4, CT)              \
-    case 5: GDN_L(NW_, VS_, 5, CT)              \
-    case 6: GDN_L(NW_, VS_, 6, CT)              \
-    case 7: GDN_L(NW_, VS_, 7, CT)              \
-    default: GDN_L(NW_, VS_, 8, CT)             \
+    case 1:                                    \
+      if (verify) { GDN_L(NW_, VS_, 1, true, CT) } else { GDN_L(NW_, VS_, 1, false, CT) } \
+    case 2: GDN_L(NW_, VS_, 2, true, CT)        \
+    case 3: GDN_L(NW_, VS_, 3, true, CT)        \
+    case 4: GDN_L(NW_, VS_, 4, true, CT)        \
+    case 5: GDN_L(NW_, VS_, 5, true, CT)        \
+    case 6: GDN_L(NW_, VS_, 6, true, CT)        \
+    case 7: GDN_L(NW_, VS_, 7, true, CT)        \
+    default: GDN_L(NW_, VS_, 8, true, CT)       \
   }
 #define GDN_CFG(CT)                                                   \
   if (nw == 4 && vs == 1) { GDN_T(4, 1, CT) }                         \

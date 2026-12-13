@@ -83,6 +83,7 @@ def gdn_step(
     out_tiled: bool = False,  # heads written [r, H, V] (out_proj loaded shard-tiled), not [H, r, V]
     cfg: Optional[tuple[int, int]] = None,
     out_dtype: torch.dtype = torch.float16,
+    verify: Optional[bool] = None,  # default T > 1; True for a 1-token verify (adaptive steps=0)
 ) -> torch.Tensor:
     rows = qkvz.shape[0]
     n = rows // T
@@ -92,7 +93,10 @@ def gdn_step(
     scratch = (
         torch.empty((rows, HV * 128), dtype=torch.float32, device=dev) if vs > 1 else out
     )
+    if verify is None:
+        verify = T > 1
     if inter is None and tuples is None:
+        assert not verify, "verify needs the per-step buffers"
         inter, inter_idx, iconv = ssm, slots, conv_state
     if inter is None:
         inter = ssm
@@ -101,7 +105,7 @@ def gdn_step(
         qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, slots, inter, inter_idx,
         iconv, norm_w, out, scratch, _tickets(dev), tu, tk, tg, int(tuples is not None),
         n, T, H, HV, nw, vs, _CONV_DTYPE[conv_state.dtype], int(round_beta),
-        int(gate_silu) | (int(out_tiled) << 1), float(eps), float(scale),
+        int(gate_silu) | (int(out_tiled) << 1) | (int(verify) << 2), float(eps), float(scale),
     )
     return out
 
@@ -343,6 +347,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
         H=H, HV=HV, T=T, eps=mod.norm.eps, scale=128**-0.5,
         inter=inter, inter_idx=inter_idx, iconv=iconv, tuples=tuples, round_beta=round_beta,
         gate_silu=getattr(mod.norm, "activation", "swish") != "sigmoid",
+        verify=is_verify,
         out_tiled=bool(getattr(mod, "_shard_tiled", lambda: False)()),
         out_dtype=qkvz.dtype,  # fp32 in: both projections run on Neo's fp32 kernels
     )

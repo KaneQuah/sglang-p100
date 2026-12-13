@@ -84,7 +84,7 @@ def ref64(d, N, T):
 
 def triton_chain(d, N, T, inter=None, inter_idx=None, iconv=None):
     mixed, z, b, a = fused_qkvzba_split_reshape_cat_contiguous(d["qkvz"], d["ba"], H, HV, D, D)
-    if T == 1:
+    if inter is None:  # decode
         mixed = causal_conv1d_update(mixed, d["conv"], d["convw16"], None, "silu",
                                      conv_state_indices=d["slots"])
         o = mixed.new_empty(N, 1, HV, D)
@@ -114,11 +114,11 @@ def triton_chain(d, N, T, inter=None, inter_idx=None, iconv=None):
     return y.reshape(N * T, HV * D)
 
 
-def fused(d, N, T, inter=None, inter_idx=None, iconv=None, cfg=None):
+def fused(d, N, T, inter=None, inter_idx=None, iconv=None, cfg=None, verify=None):
     return gdn_step(d["qkvz"], d["ba"], d["conv"], d["convw16"].float().contiguous(),
                     d["A_log"], d["dt_bias"], d["ssm"], d["slots"], d["normw"].float(),
                     H=H, HV=HV, T=T, eps=EPS, scale=SCALE, inter=inter, inter_idx=inter_idx,
-                    iconv=iconv, round_beta=(T == 1), cfg=cfg)
+                    iconv=iconv, round_beta=(inter is None), cfg=cfg, verify=verify)
 
 
 def rel(a, b):
@@ -161,12 +161,13 @@ def layers(d, T, mk=None):
     return out
 
 
-def run(N, T, conv_dtype):
+def run(N, T, conv_dtype, verify=False):
+    """verify=True with T == 1 is adaptive spec's steps=0: a one-token verify through the per-step buffers."""
     base = make(N, T, conv_dtype=conv_dtype)
     o64, s64, w64 = ref64(base, N, T)
     nsl = 12
     cfgs = [(8, 1), (16, 1), (16, 2), (8, 2), (8, 4), (4, 4), (4, 8)]
-    if T == 1:
+    if T == 1 and not verify:
         dt = clone(base)
         L = layers(base, T)
         yt = triton_chain(dt, N, T)
@@ -190,29 +191,29 @@ def run(N, T, conv_dtype):
         it, ict = mk()
         yt = triton_chain(dt, N, T, it, idx, ict)
         il = idx.long()
-        res = [f"N={N} T={T} conv={str(conv_dtype)[6:]}: triton out {rel(yt, o64):.2e} "
+        res = [f"N={N} T={T}{' verify' if T == 1 else ''} conv={str(conv_dtype)[6:]}: triton out {rel(yt, o64):.2e} "
                f"states {rel(it[il], s64):.2e}"]
         for cfg in cfgs:
             df = clone(base)
             i_f, ic_f = mk()
-            yf = fused(df, N, T, i_f, idx, ic_f, cfg=cfg)
+            yf = fused(df, N, T, i_f, idx, ic_f, cfg=cfg, verify=True)
             res.append(
                 f"  cfg{cfg} out {rel(yf, o64):.2e} vs-triton {rel(yf, yt):.2e} "
                 f"states {rel(i_f[il], s64):.2e} st-vs-tri {rel(i_f[il], it[il]):.2e} "
                 f"win-eq {torch.equal(ic_f[il], ict[il])} pool-untouched "
                 f"{torch.equal(df['ssm'], base['ssm'])} "
-                f"{bench(lambda i: fused(L[i], N, T, L[i]['inter'], idx, L[i]['iconv'], cfg=cfg)):.1f} us")
+                f"{bench(lambda i: fused(L[i], N, T, L[i]['inter'], idx, L[i]['iconv'], cfg=cfg, verify=True)):.1f} us")
         res.append(f"  triton {bench(lambda i: triton_chain(L[i], N, T, L[i]['inter'], idx, L[i]['iconv'])):.1f} us")
         # padded row check
         dp = clone(base)
         dp["slots"][0] = -1
-        yp = fused(dp, N, T, *mk()[:1], idx, mk()[1])
+        yp = fused(dp, N, T, *mk()[:1], idx, mk()[1], verify=True)
         res.append(f"  padded row zeros {bool((yp[:T] == 0).all())}, others {rel(yp[T:], o64[T:]) if N > 1 else 0:.2e}")
     print("\n".join(res), flush=True)
 
 
 if __name__ == "__main__":
     for N in [int(x) for x in sys.argv[1:]] or [1, 2, 8]:
-        for T in (1, 2):
+        for T, ver in ((1, False), (1, True), (2, True)):
             for cd in (torch.bfloat16, torch.float16):
-                run(N, T, cd)
+                run(N, T, cd, ver)
