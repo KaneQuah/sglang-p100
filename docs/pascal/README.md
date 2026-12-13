@@ -46,6 +46,9 @@ No Pascal-specific flags are needed. Useful ones for agent serving:
 
 ## GGUF models (llama.cpp files)
 
+Suggested launch configurations per card count, quant and workload, including one card with
+experts and KV spilled to host RAM: [CONFIGS.md](CONFIGS.md).
+
 ```bash
 # Qwen4-35B-A3B UD-Q4_K_XL on 2 cards (36 GB file; the 10.7 GiB PLE n-gram table
 # stays block-quantized in pinned host RAM, gathered over UVA)
