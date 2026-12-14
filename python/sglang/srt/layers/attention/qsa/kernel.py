@@ -37,7 +37,8 @@ def deterministic_qsa_topk(
     logits: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor, topk: int
 ) -> torch.Tensor:
     """Reproducible block top-k: indices relative to each row's start, ascending,
-    -1 padding last (the radix kernels' contract, with a fixed order).
+    -1 padding last (the radix kernels' contract, with a fixed order). Overwrites
+    ``logits`` outside each row's window with -inf.
 
     The indexer score is relu(q.k) summed over heads, so blocks whose heads are
     all negative score exactly 0.0. When fewer than ``topk`` blocks score above
@@ -52,15 +53,24 @@ def deterministic_qsa_topk(
     starts = starts.to(device=logits.device, dtype=torch.int64).reshape(-1, 1)
     ends = starts + lengths.to(device=logits.device, dtype=torch.int64).reshape(-1, 1)
     cols = torch.arange(width, device=logits.device).unsqueeze(0)
-    # columns outside [start, end) may hold another row's scores or unwritten memory
-    masked = logits.masked_fill((cols < starts) | (cols >= ends), -float("inf"))
     k = min(topk, width)
-    vals, idx = masked.topk(k, dim=-1, sorted=False)
     big = torch.iinfo(torch.int64).max
-    rel = torch.where(vals > -float("inf"), idx - starts, big).sort(dim=-1).values
-    out = rel.masked_fill_(rel == big, -1).to(torch.int32)
-    if k < topk:
-        out = torch.nn.functional.pad(out, (0, topk - k), value=-1)
+    out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+    # Columns outside [start, end) may hold another row's scores or unwritten memory, so
+    # they are set to -inf in place (every caller's logits are scratch). Rows go in
+    # chunks of <= 16M elements: the mask and topk temporaries are rows x width, and a
+    # whole 2048-row chunk at 128k depth (32k columns) OOMed the single-card configs.
+    step = max(1, min(rows, (16 << 20) // max(width, 1)))
+    for r0 in range(0, rows, step):
+        lg, st, en = logits[r0 : r0 + step], starts[r0 : r0 + step], ends[r0 : r0 + step]
+        lg.masked_fill_(cols < st, -float("inf"))
+        lg.masked_fill_(cols >= en, -float("inf"))
+        vals, idx = lg.topk(k, dim=-1, sorted=False)
+        rel = torch.where(vals > -float("inf"), idx - st, big).sort(dim=-1).values
+        rel = rel.masked_fill_(rel == big, -1).to(torch.int32)
+        if k < topk:
+            rel = torch.nn.functional.pad(rel, (0, topk - k), value=-1)
+        out[r0 : r0 + step].copy_(rel)
     return out
 
 
