@@ -15,8 +15,16 @@ from sglang.srt.utils import is_hip, is_npu
 _is_npu = is_npu()
 
 
-def deterministic_topk_enabled() -> bool:
-    """Pascal default: on. ``SGLANG_QSA_DET_TOPK=0`` restores the radix kernels."""
+def deterministic_topk_enabled(decode: bool = False) -> bool:
+    """Prefill: on by default on Pascal; ``SGLANG_QSA_DET_TOPK=0`` restores the radix kernels.
+
+    Decode: off unless ``SGLANG_QSA_DET_TOPK_DECODE=1``. The deterministic path has to score
+    every compressed block and run torch.topk + sort over the full ``max_model_len / 4``
+    width in every QSA layer each step, where the fast path scores nothing below 512 blocks
+    (2048 tokens): Q4_K_XL TP2 plain decode fell 100 -> 73 tok/s at 1 stream. Decode rows
+    under 512 blocks are deterministic on the fast path anyway (it writes 0..len-1)."""
+    if decode:
+        return os.environ.get("SGLANG_QSA_DET_TOPK_DECODE", "0") == "1"
     v = os.environ.get("SGLANG_QSA_DET_TOPK")
     if v is not None:
         return v != "0"

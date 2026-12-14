@@ -610,7 +610,7 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
-            and not deterministic_topk_enabled()
+            and not deterministic_topk_enabled(decode=True)
         )
         logits = qsa_mqa_decode(
             q,
