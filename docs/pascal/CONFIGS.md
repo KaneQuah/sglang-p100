@@ -4,8 +4,8 @@ Measured on Tesla P100 16 GB cards capped at 150 W, with 64 GB of host RAM. Card
 slot and card 1 in a chipset x4 slot. KV is fp16 throughout.
 
 Decode figures are total tok/s over N concurrent ~256-token greedy streams. Prefill is an 8k cold prompt.
-The per-quant numbers for two cards come from [README.md](README.md) (2026-12-12). The single-card numbers
-are from 2026-12-13.
+Numbers are from [BENCHMARKS.md](BENCHMARKS.md) (2026-12-14, `d39750d8`), except the single-card short-prompt
+row for IQ3_S / Q4_K_XL / Q5_K_S (2026-12-13). BENCHMARKS.md has every quant at 8k-1M context.
 
 ## Which quant
 
@@ -26,14 +26,15 @@ with `NCCL_P2P_LEVEL=PHB SGLANG_QWEN4_GGUF_HOST_EMBED=1`.
 
 | Workload | Config | Numbers |
 |---|---|---|
-| Chat, agents, coding, 1-8 streams | Q4_K_XL + MTP (`--speculative-algorithm NEXTN --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2 --max-running-requests 8`) | Code and edit prompts: 142 / 186 / 238 / 287 tok/s at 1 / 2 / 4 / 8 streams. Prose: 120 / 167 / 208 / 268. 8k prefill 1241 tok/s |
-| Best quality | Q5_K_S + MTP, `--max-running-requests 4 --max-mamba-cache-size 20` | Code and edit prompts: 137 / 180 / 230 tok/s at 1 / 2 / 4 streams. Plain decode at 8 streams: 250 |
-| Most KV in VRAM | GSQ IQ3_S, plain | 523k KV tokens. Decode 86 / 134 / 164 / 201. MTP loses at 8 streams; the fix (`SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND=1` + steps=0 gate) is on branch `p100-mtp-gate`, not merged here |
-| Long context, 128k-1M | Any quant on default flags, plus `--context-length N` | KV moves to host RAM automatically, with a VRAM hot cache. IQ3_S, 1 stream: 73.5 tok/s at 128k, 60.5 at 512k, 50.4 at 1M |
+| Chat, agents, coding, 1-8 streams | Q4_K_XL + MTP (`--speculative-algorithm NEXTN --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2 --max-running-requests 8`) | Code and edit prompts: 143 / 190 / 242 / 289 tok/s at 1 / 2 / 4 / 8 streams. Prose: 126 / 167 / 218 / 266. 8k prefill 1199 tok/s (1245 plain) |
+| Best quality | Q5_K_S + MTP, `--max-running-requests 4 --max-mamba-cache-size 20` | Code and edit prompts: 138 / 181 / 228 tok/s at 1 / 2 / 4 streams. Plain decode at 8 streams: 252 |
+| Most KV in VRAM | GSQ IQ3_S, plain | 523k KV tokens. Decode 86 / 135 / 166 / 204. MTP loses at 8 streams; the fix (`SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND=1` + steps=0 gate) is on branch `p100-mtp-gate`, not merged here |
+| Long context, up to 128k | Any quant on default flags, plus `--context-length N` | KV moves to host RAM automatically, with a VRAM hot cache. Q4_K_XL is fastest here: 84 tok/s at 1 stream and 110 total at 8 streams at 128k, prefill 1005 tok/s |
+| Long context, 512k-1M | **GSQ IQ3_S**, default flags plus `--context-length 1048576 --chunked-prefill-size 8192` | Only IQ3_S leaves VRAM for the full hot cache. 1 stream: 62 tok/s at 512k, 52 at 1M; 8 streams total 70 / 42. Prefill 618 / 389 tok/s. Q4_K_XL and Q5_K_S get about a tenth of the hot cache: prefill falls to 425 / 283 tok/s at 512k and 121 at 1M (Q4), and 8 streams OOM (Q4 at 1M, Q5 at 512k). Use `--max-running-requests 4` if you must run them that long |
 
 Long-context notes:
 - 1M needs the YaRN x4 model directories (`qwen4-*-1m`).
-- Q4_K_XL runs 1M at 1-8 streams on stock flags.
+- Two-card long-context decode is limited by card 1's x4 link: with KV in host RAM it runs at about 88% of that link (see BENCHMARKS.md § PCIe traffic).
 - In the 1M tests, every needle was found.
 
 ## One card: RAM spillover
@@ -65,10 +66,13 @@ python -m sglang.launch_server \
 ### Per quant
 
 All configs serve 4 requests of up to 32k context each. 30k context decode is 1 stream, measured after a 30k prefill.
+For 128k, set `--context-length 140000` and `SGLANG_PASCAL_KV_HOST_GB=4`; Q4_K_XL and Q5_K_S also need
+`--chunked-prefill-size 1024` (2048 OOMs in the QSA indexer at 128k depth; 1024 costs about 20% prefill). 128k results
+for every quant are in BENCHMARKS.md: decode at 1 stream barely moves from 8k to 128k (IQ3_S 27.1 -> 26.6, Q4_K_XL 11.8 -> 11.6).
 
 | Quant | `HOST_EXPERTS` | `KV_HOT_TOKENS` | Decode 1 / 2 / 4 streams | 8k prefill | 30k prefill | 30k decode |
 |---|---|---|---|---|---|---|
-| IQ2_S | 0 (no spill, KV in VRAM) | - | 60 / 89 / 95 | 628 | | |
+| IQ2_S | 0 (no spill, KV auto) | - | 59 / 87 / 94 | 624 | 587 (32k) | 32.7 (32k) |
 | GSQ IQ3_S | 6 | 4096 | 43.0 / 54.1 / 62.3 | 579 | 546 | 27.0 |
 | UD-Q4_K_XL | 21 | 2048 | 14.0 / 14.9 / 15.4 | 683 | 637 | 11.8 |
 | Q5_K_S | 22 | 2048 | 13.6 / 14.4 / 14.8 | 656 | 610 | 11.4 |
@@ -79,8 +83,9 @@ Q4_K_XL and Q5_K_S it fits, but at about 14 tok/s.
 ### What each setting does, and why these values
 
 - **`SGLANG_PASCAL_HOST_EXPERTS`**
-  - Decode reads the routed experts of host layers in place over PCIe, at about 5 GB/s effective, so speed
-    falls as more experts move to RAM.
+  - Decode reads the routed experts of host layers in place over PCIe. `nvidia-smi dmon` shows the link carrying
+    11-12.5 GB/s (about 80% of x16) while the useful expert bytes come to about 5 GB/s: zero-copy reads move more
+    than they use. Decode is link-bound and falls as more experts move to RAM.
   - The values above are the lowest that load and pass an 8k prefill and a 30k run at 4 streams, with about
     0.55 GB of VRAM left. One fewer does not start (tried 2026-12-14): Q4_K_XL hx20 and Q5_K_S hx21 leave no
     room under `--mem-fraction-static 0.97`, and IQ3_S hx5 gets 10520 of the 16384 hot-cache lines.

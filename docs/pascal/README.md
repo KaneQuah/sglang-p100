@@ -84,6 +84,9 @@ take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 
 ## Measured (2026-12-08)
 
+**Current numbers are in [BENCHMARKS.md](BENCHMARKS.md)** (2026-12-14, `d39750d8`): 1 and 2 cards, Q4_K_XL / Q5_K_S /
+IQ3_S / IQ2_S, 1-8 streams, 8k to 1M context, plus PCIe traffic. The tables below are the history of how we got there.
+
 4k-token shared prefix per agent, 3 turns, 128 new tokens, greedy; aggregate =
 completion tokens / wall clock, prefills included
 (`test/manual/pascal_multiagent_bench.py`):
@@ -180,7 +183,7 @@ remain with no weight loads at all, grid lookups take ~9 us, the rest is the nar
 loads: prefill +6%, decode -2%, so it is off by default. (IQ3_XXS / IQ2_S rows above predate these
 changes.)
 
-Current numbers (2026-12-12, branch head 91a9942; 2 P100s at 150 W, TP2, fp16 KV in VRAM, 32k context,
+Numbers at 2026-12-12 (superseded by [BENCHMARKS.md](BENCHMARKS.md); branch head 91a9942; 2 P100s at 150 W, TP2, fp16 KV in VRAM, 32k context,
 chunk 4096; decode = total tok/s over N concurrent ~256-token greedy streams, one run a cell; prefill = 8k cold
 prompt, best of 3). Plain decode is the mean of prose / code / edit prompts; MTP shows prose and code-and-edit.
 
