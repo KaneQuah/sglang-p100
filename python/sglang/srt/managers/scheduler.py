@@ -814,6 +814,7 @@ class Scheduler(
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
+        self.init_qsa_chunk_cut_grid()
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
@@ -2108,6 +2109,16 @@ class Scheduler(
             self.truncation_align_size = math.lcm(
                 self.truncation_align_size, dsa_index_kpool
             )
+
+    def init_qsa_chunk_cut_grid(self):
+        """QSA compresses KV in whole blocks, so a prompt may only be cut on a block
+        boundary. Cut on pages (whole blocks): off-page cuts would also cost the
+        request its later mamba checkpoints."""
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        self.chunk_cut_grid = (
+            self.page_size if is_qwen_qsa(self.model_config.hf_config) else 1
+        )
 
     def init_mamba_truncation_align(self):
         """Under DCP a mamba checkpoint may only be donated where the cached
@@ -5275,6 +5286,13 @@ class Scheduler(
             chunked_prefill_size = min(chunked_prefill_size, token_budget)
             max_prefill_tokens = min(max_prefill_tokens, token_budget)
 
+        if self.chunk_cut_grid > 1 and num_mixed_decode_tokens:
+            # The adder takes the decode rows out of the chunk, which would round
+            # every chunk of a mixed step down by a page: let them ride on top.
+            if chunked_prefill_size is not None and token_budget is None:
+                chunked_prefill_size += num_mixed_decode_tokens
+                max_prefill_tokens += num_mixed_decode_tokens
+
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
         attn_backend = self.tp_worker.model_runner.attn_backend
@@ -5301,6 +5319,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            chunk_cut_grid=self.chunk_cut_grid,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.

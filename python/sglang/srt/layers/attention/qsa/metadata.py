@@ -93,6 +93,9 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     pending_ring_slots: Optional[torch.Tensor] = None
     compress_group_ring_locs: Optional[torch.Tensor] = None
     extend_rope_matrix: Optional[torch.Tensor] = None
+    # Mixed extends only, [groups, ratio]: every member's row in this forward's
+    # token keys followed by the pending ring; extend_rope_matrix has the same layout.
+    compress_mixed_group_rows: Optional[torch.Tensor] = None
     graph_ring_group_locs: Optional[torch.Tensor] = None
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
@@ -282,6 +285,37 @@ def build_group_ring_slots(
     return requests[:, None] * compress_ratio + positions % compress_ratio
 
 
+def build_mixed_group_rows(
+    *,
+    member_rows: torch.Tensor,
+    group_end_positions: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    num_token_rows: int,
+    compress_ratio: int,
+) -> torch.Tensor:
+    """Member rows of a mixed extend's groups, indexing [token rows | pending ring].
+
+    A decode tail completes a block whose earlier members were computed by previous
+    forwards, so those come from the ring. No forward overwrites them before the read:
+    a tail has one token, and the one completing a block is not pending."""
+    offsets = torch.arange(compress_ratio, device=member_rows.device, dtype=torch.long)
+    sequence_ids = sequence_ids.long()
+    members = group_end_positions.long()[:, None] - (compress_ratio - 1) + offsets
+    ring_rows = num_token_rows + build_group_ring_slots(
+        req_pool_indices=req_pool_indices,
+        group_end_positions=group_end_positions.long(),
+        sequence_ids=sequence_ids,
+        compress_ratio=compress_ratio,
+    )
+    return torch.where(
+        members < prefix_lens[sequence_ids][:, None],
+        ring_rows,
+        member_rows.long()[:, None] + offsets,
+    )
+
+
 def build_rope_position_matrix(
     rope_positions: torch.Tensor, num_tokens: int
 ) -> torch.Tensor:
@@ -328,6 +362,7 @@ __all__ = [
     "build_qsa_row_ranges",
     "build_pending_ring_slots",
     "build_group_ring_slots",
+    "build_mixed_group_rows",
     "build_rope_position_matrix",
     "compressed_decode_view",
 ]

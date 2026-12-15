@@ -1177,8 +1177,12 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        chunk_cut_grid: int = 1,
     ):
         self.page_size = page_size
+        # Every cut of a prompt lands on this grid or waits (QSA compresses whole
+        # blocks: a chunk may not start inside one).
+        self.chunk_cut_grid = chunk_cut_grid
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
             tree_cache
@@ -1442,7 +1446,11 @@ class PrefillAdder:
         would empty it: making no progress is worse than losing a donation.
         Under `strict_chunk_grid` such a cut returns 0 and the caller waits.
         """
-        if self.mamba_chunk_grid <= 1 or trunc_len >= remaining:
+        if trunc_len >= remaining:
+            return trunc_len
+        if self.chunk_cut_grid > 1:
+            trunc_len = trunc_len // self.chunk_cut_grid * self.chunk_cut_grid
+        if self.mamba_chunk_grid <= 1:
             return trunc_len
         floored = trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid
         if self.strict_chunk_grid:

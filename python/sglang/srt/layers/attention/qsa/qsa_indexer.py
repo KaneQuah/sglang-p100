@@ -349,11 +349,17 @@ class QSAIndexer(MultiPlatformOp):
         if is_extend:
             # Extend chunks are group-aligned; each planned group lies in this forward,
             # so read its members from the packed chunk tensors.
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
-            )
-            source_keys = token_k
+            if metadata.compress_mixed_group_rows is not None:
+                # A mixed batch's decode tails take earlier members from the ring.
+                group_locs = metadata.compress_mixed_group_rows
+                ring = pool.get_qsa_key_state_buffer(self.layer_id)
+                source_keys = torch.cat([token_k.to(ring.dtype), ring])
+            else:
+                member_rows = metadata.compress_member_rows.long()
+                group_locs = member_rows[:, None] + torch.arange(
+                    self.compress_ratio, device=member_rows.device, dtype=torch.long
+                )
+                source_keys = token_k
             group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:

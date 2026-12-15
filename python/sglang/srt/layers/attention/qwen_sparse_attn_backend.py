@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
     build_group_ring_slots,
+    build_mixed_group_rows,
     build_pending_ring_slots,
     build_rope_position_matrix,
     compressed_decode_view,
@@ -714,6 +715,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         return write_locs, group_end_positions, rows, member_rows
 
+    @staticmethod
+    def _has_decode_tails(forward_batch) -> bool:
+        """Whether this extend carries running requests as 1-token rows
+        (--enable-mixed-chunk). The eager runner relabels MIXED as EXTEND."""
+        return forward_batch.forward_mode.is_mixed() or bool(
+            getattr(forward_batch, "eager_mixed_as_extend", False)
+        )
+
     def _qsa_build_write_plan(
         self,
         *,
@@ -744,9 +753,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Prefix sharing is page-granular and the page is a ratio
         # multiple, so a matched prefix always covers whole groups. A
         # misaligned prefix would leave a shared group half-written.
+        # The exception is a mixed batch's decode tail: one token on any prefix,
+        # whose block's earlier members sit in the pending ring
+        # (see build_mixed_group_rows).
         # As in _qsa_write_plan, skip the CPU-fallback assertion on NPU.
         if not _is_npu:
-            torch._assert_async((prefix_lens % ratio == 0).all())
+            supported = prefix_lens % ratio == 0
+            if self._has_decode_tails(forward_batch):
+                supported = supported | (extend_lens <= 1)
+            torch._assert_async(supported.all())
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
         capacity = int(forward_batch.input_ids.numel()) // ratio + int(lengths.numel())
@@ -859,6 +874,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         decode_logical_positions = None
         pending_ring_slots = None
         compress_group_ring_locs = None
+        compress_mixed_group_rows = None
         extend_rope_matrix = None
         write_locs, group_positions, group_sequence_ids, group_member_rows = (
             self._qsa_build_write_plan(
@@ -910,6 +926,26 @@ class QwenSparseAttnBackend(AttentionBackend):
                     extend_rope_matrix = build_rope_position_matrix(
                         rope_source, token_to_batch_idx.numel()
                     )
+                    if self._has_decode_tails(forward_batch):
+                        num_rows = token_to_batch_idx.numel()
+                        compress_mixed_group_rows = build_mixed_group_rows(
+                            member_rows=group_member_rows,
+                            group_end_positions=group_positions,
+                            sequence_ids=group_sequence_ids,
+                            prefix_lens=sequence_lengths.long()
+                            - forward_batch.extend_seq_lens.long()[
+                                : sequence_lengths.numel()
+                            ],
+                            req_pool_indices=row_req_pool_indices,
+                            num_token_rows=num_rows,
+                            compress_ratio=self.compress_ratio,
+                        )
+                        extend_rope_matrix = torch.cat(
+                            [
+                                extend_rope_matrix,
+                                self.token_to_kv_pool.qsa_rope_position_buffer,
+                            ]
+                        )
                 else:
                     compress_group_ring_locs = build_group_ring_slots(
                         req_pool_indices=row_req_pool_indices,
@@ -956,6 +992,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             pending_ring_slots=pending_ring_slots,
             compress_group_ring_locs=compress_group_ring_locs,
             extend_rope_matrix=extend_rope_matrix,
+            compress_mixed_group_rows=compress_mixed_group_rows,
             defer_block_expansion=(
                 self._can_defer_block_expansion(forward_batch.forward_mode)
                 and decode_logical_positions is not None
