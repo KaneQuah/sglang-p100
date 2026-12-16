@@ -38,6 +38,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+from sglang.srt.pascal import is_pascal
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
@@ -45,7 +46,8 @@ _is_npu = is_npu()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
-_QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+# 16 GB Pascal cards have ~300 MB free while reading, so they get smaller tiles.
+_QSA_PREFILL_LOGITS_BUDGET_BYTES = (32 if is_pascal() else 128) * 1024 * 1024
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:

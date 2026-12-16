@@ -69,13 +69,15 @@ def torch_qsa_mqa_prefill(
     ends = row_ends.to(q.device).reshape(-1, 1)
     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
     out = torch.empty(q.shape[0], k.shape[0], dtype=torch.float32, device=q.device)
-    step = max(1, (64 << 20) // max(1, k.shape[0] * q.shape[1] * 4))
+    step = max(1, (16 << 20) // max(1, k.shape[0] * q.shape[1] * 4))
     for i in range(0, q.shape[0], step):
         j = min(i + step, q.shape[0])
         scores = torch.einsum("mhd,nd->mnh", q[i:j].float(), kf)
-        logits = torch.relu(scores).sum(dim=-1).div_(scale)
-        valid = (columns >= starts[i:j]) & (columns < ends[i:j])
-        out[i:j] = logits.masked_fill_(~valid, -float("inf"))
+        # in place: a second scores-sized tensor does not fit late in a long prompt
+        torch.sum(scores.relu_(), dim=-1, out=out[i:j])
+        del scores
+        invalid = (columns < starts[i:j]) | (columns >= ends[i:j])
+        out[i:j].div_(scale).masked_fill_(invalid, -float("inf"))
     return out
 
 
