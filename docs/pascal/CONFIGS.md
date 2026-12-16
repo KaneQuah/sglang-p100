@@ -37,6 +37,56 @@ Long-context notes:
 - Two-card long-context decode is limited by card 1's x4 link: with KV in host RAM it runs at about 88% of that link (see BENCHMARKS.md § PCIe traffic).
 - In the 1M tests, every needle was found.
 
+## Long documents next to running chats
+
+By default SGLang reads a whole prompt before it returns to running requests, so one long document freezes every
+chat. Set `--prefill-decode-interval K`: after each prefill chunk, the server runs K decode steps before the next.
+
+Q4_K_XL, two cards, 2 chats running while two 100k documents arrive (2026-12-16, one run per row):
+
+| Config | Both chats meanwhile | Longest chat gap | Document time to first token |
+|---|---|---|---|
+| Plain, interval 0 (default) | 0.1 tok/s | 79 s | 80 / 160 s |
+| **Plain, interval 32** | **31 tok/s** | **1.8 s** | 99 / 199 s (+24%) |
+| MTP, interval 0 (default) | 0.1 tok/s | 83 s | 83 / 168 s |
+| **MTP, interval 16** | **31 tok/s** | **1.9 s** | 100 / 201 s (+20%) |
+
+These ran with the four-card switch layout (each card Gen3 x8, shared Gen2 x16 uplink), so do not compare them with
+the other tables here.
+
+Use, with `SGLANG_PASCAL_KV_HOST=0` to keep the KV in VRAM:
+
+- Plain: `--context-length 131072 --chunked-prefill-size 2048 --prefill-decode-interval 32 --max-mamba-cache-size 20`
+  (145k-token pool, 4 requests)
+- MTP: `--context-length 131072 --chunked-prefill-size 2048 --prefill-decode-interval 16 --max-mamba-cache-size 15 --mem-fraction-static 0.92`
+  (130k-token pool, 3 requests)
+
+How to tune it:
+
+1. **The chunk size sets the longest chat gap.** About 0.9 s at 1024, 1.7 s at 2048, 3.2 s at 4096. 2048 is the best
+   balance; 1024 reads a document 12% slower even without an interval.
+2. **The interval sets chat speed against document time.** At chunk 2048 with a 50k document:
+
+   | Interval | Plain: both chats / document | MTP: both chats / document |
+   |---|---|---|
+   | 8 | 9.5 tok/s / +6% | 17 tok/s / +10% |
+   | 32 | 32 tok/s / +25% | 55 tok/s / +41% |
+
+   An MTP step yields up to two tokens and takes longer, so use about half the plain interval.
+3. **Check that the document fits the KV pool next to the chats** (`max_total_num_tokens` and `max_running_requests` in
+   the server log). If it does not, it waits in the queue until the chats finish. Fewer mamba slots give a larger pool
+   but fewer concurrent requests (here about 5 slots each). MTP with the default 40 slots has only a 34k-token pool.
+4. **`--enable-mixed-chunk` is not a substitute.** It puts one token per chat into each chunk: the freeze is gone, but a
+   chat gets about 0.6 tok/s at chunk 2048. On top of interval 32 it adds at most 0.8 tok/s and slows the document by
+   1-2 s. Leave it off. Since `f04ab4d5` it no longer crashes this model, and output matched the unmixed runs with 20k
+   and 50k documents, plain and MTP.
+
+Without `--enable-mixed-chunk` too, `POST /set_internal_state` (admin key) changes `prefill_decode_interval` and
+`chunked_prefill_size` (up to the launch value) on a running server, so K can be tuned without a reload.
+
+Not tested: answer quality at 100k with an interval, KV in host RAM with an interval, one card, four cards, more than
+two chats during a document.
+
 ## One card: RAM spillover
 
 Use the card in the x16 slot. Spillover streams expert weights over PCIe, and the x4 slot would be about 4x
