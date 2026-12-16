@@ -12,8 +12,8 @@ keyed by the pool slot (``set = slot % nsets``). Each decode step:
      that the allocator hands to a new token never serves stale K/V.
   2. ``gather``: the selected rows are packed into the decode scratch, from the
      cache on a hit and from host RAM on a miss; misses are recorded by row.
-  3. ``admit``: missed rows are copied from the scratch (already in VRAM) into a
-     line chosen by a per-set CLOCK hand.
+  3. ``pick`` / ``admit``: each missed row picks a line with a per-set CLOCK hand and
+     bids for it; the one winner a line is copied from the scratch (already in VRAM).
 
 Lines are written only by ``admit`` and read only by ``gather`` of a later kernel,
 so stream order is the only synchronisation needed, and every step is a fixed
@@ -143,21 +143,17 @@ def _gather(
 
 
 @triton.jit
-def _admit(
-    ck, cv, tags, ref, hand, miss, cu_k, out_k, out_v,
-    nsets,
-    topk: tl.constexpr, heads: tl.constexpr, dim: tl.constexpr,
-    WAYS: tl.constexpr, BLOCK_TOPK: tl.constexpr, BLOCK_D: tl.constexpr,
-):
+def _pick(ref, hand, claim, miss, lines_out, cu_k, nsets, WAYS: tl.constexpr, BLOCK: tl.constexpr):
+    """Choose a line for every missed row (CLOCK hand per set) and bid for it. Rows of one step can pick the same line (more than WAYS
+    misses in a set, or the second CLOCK round); the highest row wins in ``_admit``."""
     batch, block = tl.program_id(0), tl.program_id(1)
-    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    cols = block * BLOCK + tl.arange(0, BLOCK)
     pack_start = tl.load(cu_k + batch)
-    valid_count = tl.load(cu_k + batch + 1) - pack_start
     row = (pack_start + cols).to(tl.int64)
-    inb = cols < valid_count
+    inb = cols < tl.load(cu_k + batch + 1) - pack_start
     slot = tl.load(miss + row, mask=inb, other=-1).to(tl.int64)
     m = inb & (slot >= 0)
-    sidx = slot % nsets
+    sidx = tl.where(m, slot % nsets, 0)
     # CLOCK: a referenced line gets one more round (its bit is cleared)
     h = tl.atomic_add(hand + sidx, 1, mask=m)
     line = sidx * WAYS + h % WAYS
@@ -166,6 +162,26 @@ def _admit(
     tl.store(ref + line, tl.zeros(line.shape, tl.int8), mask=again)
     h2 = tl.atomic_add(hand + sidx, 1, mask=again)
     line = tl.where(again, sidx * WAYS + h2 % WAYS, line)
+    tl.atomic_max(claim + line, row.to(tl.int32) + 1, mask=m)
+    tl.store(lines_out + row, line.to(tl.int32), mask=m)
+
+
+@triton.jit
+def _admit(
+    ck, cv, tags, ref, claim, slots_in, lines_in, cu_k, out_k, out_v,
+    topk: tl.constexpr, heads: tl.constexpr, dim: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    """Copy the rows that won their line; one writer a line, so tag and K / V agree."""
+    batch, block = tl.program_id(0), tl.program_id(1)
+    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    pack_start = tl.load(cu_k + batch)
+    row = (pack_start + cols).to(tl.int64)
+    inb = cols < tl.load(cu_k + batch + 1) - pack_start
+    slot = tl.load(slots_in + row, mask=inb, other=-1)
+    m = inb & (slot >= 0)
+    line = tl.load(lines_in + row, mask=m, other=0).to(tl.int64)
+    m = m & (tl.load(claim + line, mask=m, other=0) == row.to(tl.int32) + 1)
     dims = tl.arange(0, BLOCK_D)
     dmask = m[:, None] & (dims[None, :] < dim)
     for hd in tl.static_range(heads):
@@ -173,8 +189,10 @@ def _admit(
         dst = line[:, None] * heads * dim + hd * dim + dims[None, :]
         tl.store(ck + dst, tl.load(out_k + src, mask=dmask).to(ck.dtype.element_ty), mask=dmask)
         tl.store(cv + dst, tl.load(out_v + src, mask=dmask).to(cv.dtype.element_ty), mask=dmask)
-    tl.store(tags + line, slot.to(tl.int32), mask=m)
+    tl.store(tags + line, slot, mask=m)
     tl.store(ref + line, tl.zeros(line.shape, tl.int8), mask=m)
+    # the winner clears the bid; a loser that reads it later sees 0, not its own row
+    tl.store(claim + line, tl.zeros(line.shape, tl.int32), mask=m)
 
 
 class _Layer:
@@ -186,6 +204,7 @@ class _Layer:
         self.tags = torch.full((n,), -1, dtype=torch.int32, device=device)
         self.ref = torch.zeros((n,), dtype=torch.int8, device=device)
         self.hand = torch.zeros((self.nsets,), dtype=torch.int32, device=device)
+        self.claim = torch.zeros((n,), dtype=torch.int32, device=device)  # bids of one step
 
 
 class HotKVCache:
@@ -194,6 +213,7 @@ class HotKVCache:
         self.device = device
         self.layers: Dict[int, _Layer] = {}
         self.miss: Optional[torch.Tensor] = None
+        self.line: Optional[torch.Tensor] = None  # the line each missed row picked
         self.hits = None
 
     def fit(self, layers: int, heads: int, dim: int, dtype, device):
@@ -201,7 +221,7 @@ class HotKVCache:
         the first ``ensure``, on every TP rank (the chunk is agreed across ranks)."""
         from sglang.srt.runtime_context import get_context, get_schedule
 
-        per_line = 2 * heads * dim * torch.finfo(dtype).bits // 8 + 5  # K, V, tag, ref
+        per_line = 2 * heads * dim * torch.finfo(dtype).bits // 8 + 9  # K, V, tag, ref, bid
         free = free_vram_bytes(device)
         want = get_schedule().chunked_prefill_size
         arena = 0
@@ -253,6 +273,7 @@ class HotKVCache:
     def ensure_miss(self, capacity, device):
         if self.miss is None or self.miss.numel() < capacity:
             self.miss = torch.full((capacity,), -1, dtype=torch.int32, device=device)
+            self.line = torch.zeros((capacity,), dtype=torch.int32, device=device)
         return self.miss
 
     def invalidate(self, layer_id, locs):
@@ -275,8 +296,10 @@ class HotKVCache:
             c.nsets, topk, heads, dim, req_to_token.stride(0), indices.stride(0),
             WAYS=WAYS, BLOCK_TOPK=bt, BLOCK_D=bd, num_warps=8,
         )
+        _pick[(batch, triton.cdiv(topk, 128))](
+            c.ref, c.hand, c.claim, miss, self.line, cu_k, c.nsets, WAYS=WAYS, BLOCK=128,
+        )
         _admit[(batch, triton.cdiv(topk, 64))](
-            c.k, c.v, c.tags, c.ref, c.hand, miss, cu_k, out_k, out_v,
-            c.nsets, topk, heads, dim,
-            WAYS=WAYS, BLOCK_TOPK=64, BLOCK_D=bd, num_warps=4,
+            c.k, c.v, c.tags, c.ref, c.claim, miss, self.line, cu_k, out_k, out_v,
+            topk, heads, dim, BLOCK_TOPK=64, BLOCK_D=bd, num_warps=4,
         )
