@@ -590,8 +590,9 @@ _sdec_tickets: dict = {}
 
 def sparse_decode(q, k, v, cu_k, n_valid, scale, max_keys):
     """Sparse-attention decode over packed K/V: row r attends keys
-    cu_k[r] .. cu_k[r] + n_valid[r] - 1. q [R, 8, 256] fp16, k/v [*, 1, 256].
-    Split-K, 32 keys per CTA. Returns [R, 8, 256] or None if unsupported."""
+    cu_k[r] .. cu_k[r] + n_valid[r] - 1. q [R, 8 * G, 256] fp16, k/v [*, G, 256]:
+    one launch per KV head G (two cards: 1 each; one card: 2).
+    Split-K, 32 keys per CTA. Returns q's shape or None if unsupported."""
     if not ENABLED:
         return None
     m = _load()
@@ -610,6 +611,13 @@ def sparse_decode(q, k, v, cu_k, n_valid, scale, max_keys):
         cu_k = cu_k.to(torch.int32)
     if n_valid.dtype != torch.int32:
         n_valid = n_valid.to(torch.int32)
-    if not m.sparse_decode(q, k, v, cu_k, n_valid, part, ml, t, out, float(scale) * 1.4426950408889634):
+    if q.dim() != 3 or k.dim() != 3 or q.shape[1] != 8 * k.shape[1]:
         return None
+    for g in range(k.shape[1]):
+        h = slice(8 * g, 8 * g + 8)
+        if not m.sparse_decode(
+            q[:, h], k[:, g : g + 1], v[:, g : g + 1], cu_k, n_valid, part, ml, t, out[:, h],
+            float(scale) * 1.4426950408889634,
+        ):
+            return None
     return out
