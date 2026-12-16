@@ -1158,6 +1158,9 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 
 class PrefillAdder:
+    # Every cut of a prompt lands on this grid or waits.
+    chunk_cut_grid: int = 1
+
     def __init__(
         self,
         page_size: int,
@@ -1212,6 +1215,7 @@ class PrefillAdder:
         self.exact_chunk_fill = (
             _use_exact_chunk_fill()
             and dllm_config is None
+            and chunk_cut_grid <= 1
             and not (
                 tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
             )

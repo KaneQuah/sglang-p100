@@ -548,6 +548,8 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # Every prompt cut lands on this grid (see init_qsa_chunk_cut_grid).
+    chunk_cut_grid: int = 1
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
