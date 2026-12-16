@@ -1169,7 +1169,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
         # before capture: graphs must see the cache tensors, never their init
-        self._hot_allocate(max_num_tokens * 4096)
+        self._hot_allocate()
         self._verify_mask = maybe_create_verify_mask(
             is_draft_runner=self.runner is not None and self.runner.is_draft_worker,
             skip_prefill=False,
@@ -2695,7 +2695,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             ids = getattr(pool.layer_router, "_layers", {})
         return list(ids)
 
-    def _hot_allocate(self, max_rows: int = 0):
+    def _hot_allocate(self):
         """Allocate every layer's hot cache before CUDA-graph capture."""
         if self._hot is None:
             return
@@ -2710,8 +2710,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             self._hot.fit(len(keys), heads, dim, dtype, self.device)
         for layer_id, key in keys.items():
             self._hot.ensure(layer_id, key, dtype)
-        if max_rows:
-            self._hot.ensure_miss(max_rows, self.device)
 
     def _hot_invalidate(self, layer, forward_batch):
         if self._hot is None:
@@ -2840,6 +2838,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
+        if self._hot is not None and layer.layer_id in self._hot.layers:
+            output = self._hot.attend(
+                layer.layer_id, q.contiguous().view(batch, -1, k_buffer.shape[-1]), k_buffer, v_buffer,
+                self.req_to_token_pool.req_to_token, row_req_pool_indices, topk_indices, valid_counts, layer.scaling,
+            )
+            return output.reshape(batch, -1)
         scratch_capacity = (
             self._cuda_graph_max_tokens * topk
             if metadata.is_cuda_graph
@@ -2853,37 +2857,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.device,
             in_graph=metadata.is_cuda_graph,
         )
-        if self._hot is not None and layer.layer_id in self._hot.layers:
-            self._hot.gather(
-                layer.layer_id,
-                k_buffer,
-                v_buffer,
-                self.req_to_token_pool.req_to_token,
-                row_req_pool_indices,
-                topk_indices,
-                sequence_lens,
-                cu_seqlens_k,
-                packed_k,
-                packed_v,
-                batch,
-                topk,
-            )
-        else:
-            qwen_sparse_kv_extraction_compact_triton(
-                k_buffer,
-                v_buffer,
-                self.req_to_token_pool.req_to_token,
-                row_req_pool_indices,
-                topk_indices,
-                sequence_lens,
-                cu_seqlens_k,
-                packed_k,
-                packed_v,
-                batch,
-                topk,
-                k_scales=None if kv_scales is None else kv_scales[0],
-                v_scales=None if kv_scales is None else kv_scales[1],
-            )
+        qwen_sparse_kv_extraction_compact_triton(
+            k_buffer,
+            v_buffer,
+            self.req_to_token_pool.req_to_token,
+            row_req_pool_indices,
+            topk_indices,
+            sequence_lens,
+            cu_seqlens_k,
+            packed_k,
+            packed_v,
+            batch,
+            topk,
+            k_scales=None if kv_scales is None else kv_scales[0],
+            v_scales=None if kv_scales is None else kv_scales[1],
+        )
         if _is_pascal() and q.dtype == torch.float16:
             # split-K CUDA decode: the Triton kernel below runs one program per
             # (row, KV head), i.e. 1-2 CTAs at decode batch 1
