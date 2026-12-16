@@ -1395,7 +1395,7 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
             return
         # exact-size pinned allocation: torch's pinned allocator rounds up to a power of two
         # (a 10.1 GiB Q8_0 n-gram shard would pin 16 GiB a rank)
-        from sglang.srt.models.qwen4_exp_ple_table import _alloc_cuda_host_table
+        from sglang.srt.layers.ple_host_table import _alloc_cuda_host_table
 
         table = _alloc_cuda_host_table((end - start, row_bytes), torch.uint8)
         n = max(0, min(end, rows_total) - start)

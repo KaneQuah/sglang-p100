@@ -273,5 +273,5 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
         out_tiled=bool(getattr(mod, "_shard_tiled", lambda: False)()),
     )
     if not is_verify:
-        lab._track_mamba_state_decode(forward_batch, conv, ssm, cache_indices, attn.layer_id)
+        lab.track_mamba_state_decode(forward_batch, conv, ssm, cache_indices, attn.layer_id)
     return out

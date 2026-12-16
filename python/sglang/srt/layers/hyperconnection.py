@@ -54,6 +54,10 @@ def _pascal_hc_mix():
     return hc_mix_supported
 
 
+_PASCAL_FUSED_MAX_ROWS = 16
+_PASCAL_FUSED_3_8 = os.environ.get("SGLANG_PASCAL_HC_FUSED_3_8", "1") != "0"
+
+
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
     hc_count: int = 4
     hidden_size: int = 64
@@ -452,8 +456,9 @@ class GatedResidual(nn.Module):
             pascal_fused is not None
             and prepared_norm is None
             and hyper_input.dim() == 2
-            # standalone: ties / beats norm + 2-kernel mix at 1-2 and 9-16 rows, loses at 3-8
-            and (0 < hyper_input.shape[0] <= 2 or 8 < hyper_input.shape[0] <= 16)
+            # one launch against norm + 2-kernel mix + the inject product (4 rows: 44 vs ~70 us)
+            and 0 < hyper_input.shape[0] <= _PASCAL_FUSED_MAX_ROWS
+            and not (2 < hyper_input.shape[0] <= 8 and not _PASCAL_FUSED_3_8)
             and hyper_input.dtype == torch.float16
             and hyper_input.is_contiguous()
             and not torch.compiler.is_compiling()
