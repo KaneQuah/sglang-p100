@@ -336,6 +336,12 @@ def fused_moe_gguf(
     if _is_musa and not native_musa:
         inactive = topk_ids < 0
     out_hidden_states = torch.empty_like(x)
+    if qweight_type >= 1000:
+        from sglang.srt.pascal import neo_moe
+
+        return neo_moe.moe(
+            x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
+        )
     if _is_pascal_gguf() and x.shape[0] <= 64:
         from sglang.srt.pascal.moe_gguf import moe_gguf, moe_supported
 
@@ -797,6 +803,20 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             if _pm.enabled():
                 # 16-byte aligned Q6_K rows for the Pascal decode kernel (+12 B a row)
                 layer.w2_qweight.data = _pm.repack_q6k_down(layer.w2_qweight.data)
+        if _is_pascal_gguf():
+            from sglang.srt.pascal import neo_moe
+
+            if neo_moe.enabled() and not getattr(layer, "_pascal_host_experts", False):
+                t1, t2 = layer.w13_qweight_type, layer.w2_qweight_type
+                new = neo_moe.take_weights(
+                    layer.w13_qweight.data, layer.w2_qweight.data, t1.weight_type, t2.weight_type
+                )
+                if new is not None:
+                    layer.w13_qweight.data, layer.w2_qweight.data, t1.weight_type, t2.weight_type = new
+                    del new
+                    torch.cuda.empty_cache()
+                    return
+                logger.info("Neo expert kernels: types %s / %s stay on the JIT kernels", t1.weight_type, t2.weight_type)
         if _is_pascal_gguf():
             from sglang.srt.pascal import moe_gguf as _pm
 
