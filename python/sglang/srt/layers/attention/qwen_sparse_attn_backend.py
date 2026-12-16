@@ -489,7 +489,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             requests = getattr(server_args, "max_running_requests", None) or getattr(
                 req_pool, "size", 1
             )
-            self._hot = kv_hot.HotKVCache(int(requests), self.device)
+            # one a pool: adaptive / lookup drafting builds a backend a step width, and
+            # a slot one of them rewrites must not stay cached for another
+            self._hot = getattr(self.token_to_kv_pool, "_pascal_hot_cache", None)
+            if self._hot is None:
+                self._hot = kv_hot.HotKVCache(int(requests), self.device)
+                self.token_to_kv_pool._pascal_hot_cache = self._hot
         self._cuda_graph_metadata: Dict[
             Tuple[ForwardMode, int], QwenSparseAttnMetadata
         ] = {}

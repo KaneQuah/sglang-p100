@@ -215,6 +215,7 @@ class HotKVCache:
         self.miss: Optional[torch.Tensor] = None
         self.line: Optional[torch.Tensor] = None  # the line each missed row picked
         self.hits = None
+        self._kept: list = []
 
     def fit(self, layers: int, heads: int, dim: int, dtype, device):
         """Fit the prefill chunk and ``lines`` to the VRAM free now; call once, before
@@ -272,6 +273,7 @@ class HotKVCache:
 
     def ensure_miss(self, capacity, device):
         if self.miss is None or self.miss.numel() < capacity:
+            self._kept.append((self.miss, self.line))  # captured graphs hold raw pointers
             self.miss = torch.full((capacity,), -1, dtype=torch.int32, device=device)
             self.line = torch.zeros((capacity,), dtype=torch.int32, device=device)
         return self.miss

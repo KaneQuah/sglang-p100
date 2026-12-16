@@ -38,7 +38,7 @@ namespace gdn_pascal {
 
 constexpr int kK = 128;  // head_k_dim
 constexpr int kV = 128;  // head_v_dim
-constexpr int kMaxT = 4;
+constexpr int kMaxT = 8;
 
 struct Params {
   const __half* qkvz;
@@ -458,14 +458,22 @@ inline void gdn_pascal_step(
   const auto stream = LaunchKernel::resolve_device(qkvz.device());
   const dim3 grid((unsigned)(HV * vs), (unsigned)N);
 #define GDN_L(NW_, VS_, T_, CT)                                         \
-  gdn_step_kernel<NW_, VS_, T_, CT><<<grid, NW_ * 32, 0, stream>>>(p); \
+  if constexpr (NW_ >= T_) {                                            \
+    gdn_step_kernel<NW_, VS_, T_, CT><<<grid, NW_ * 32, 0, stream>>>(p); \
+  } else {                                                              \
+    CHECK_HOST(false) << "gdn step: " << NW_ << " warps < " << T_ << " rows"; \
+  }                                                                     \
   break;
 #define GDN_T(NW_, VS_, CT)                    \
   switch (T) {                                 \
     case 1: GDN_L(NW_, VS_, 1, CT)              \
     case 2: GDN_L(NW_, VS_, 2, CT)              \
     case 3: GDN_L(NW_, VS_, 3, CT)              \
-    default: GDN_L(NW_, VS_, 4, CT)             \
+    case 4: GDN_L(NW_, VS_, 4, CT)              \
+    case 5: GDN_L(NW_, VS_, 5, CT)              \
+    case 6: GDN_L(NW_, VS_, 6, CT)              \
+    case 7: GDN_L(NW_, VS_, 7, CT)              \
+    default: GDN_L(NW_, VS_, 8, CT)             \
   }
 #define GDN_CFG(CT)                                                   \
   if (nw == 4 && vs == 1) { GDN_T(4, 1, CT) }                         \

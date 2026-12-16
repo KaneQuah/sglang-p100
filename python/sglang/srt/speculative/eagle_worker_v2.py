@@ -70,6 +70,11 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     SpecRuntimeState,
 )
 from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
+from sglang.srt.speculative.lookup_drafter import (
+    LookupDrafter,
+    LookupPolicy,
+    lookup_width,
+)
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -587,6 +592,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Capture draft
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
         capture_bs, _ = get_batch_sizes_to_capture(self.draft_runner)
+        # The wide lookup state only verifies: its drafts are copied, not run.
+        lookup_only = lookup_width() and self.speculative_num_steps > 1
         draft_runner_cls = (
             _select_spec_graph_runner_cls(
                 builtin_runner_cls=lambda: Device2DraftCudaGraphRunner[
@@ -598,7 +605,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                 ),
             )
-            if self.speculative_num_steps > 1
+            if self.speculative_num_steps > 1 and not lookup_only
             else None
         )
         if draft_runner_cls is not None:
@@ -772,7 +779,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
-    def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
+    def draft(
+        self,
+        batch: ScheduleBatch,
+        *,
+        with_topology: bool = False,
+        lookup: Optional[LookupDrafter] = None,
+    ):
         draft_input: EagleDraftInput = batch.spec_info
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
             draft_input,
@@ -781,7 +794,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.cuda_graph_runner,
             self.draft_runner,
             self.topk,
-            self.speculative_num_steps,
+            # a lookup chain runs no draft forward past d1
+            self.speculative_num_steps if lookup is None else 1,
             target_translator=self.target_worker.model_runner.runner_ids,
             num_draft_tokens=self.speculative_num_draft_tokens,
         )
@@ -816,7 +830,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         with canary_outside_ctx:
             # Run draft
-            if can_run_decode_cuda_graph:
+            if lookup is not None:
+                draft_tokens = lookup.tokens(
+                    batch, draft_input.topk_index, self.speculative_num_draft_tokens
+                )
+                bs = draft_tokens.shape[0]
+                parent_list = self._topk1_parents_prealloc[:bs]
+                top_scores_index = self._topk1_score_indices_prealloc[:bs]
+                draft_probs = None
+            elif can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.cuda_graph_runner.execute(forward_batch)
                 )
@@ -1659,6 +1681,23 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         # Adaptive speculative
         self.adaptive_controller: Optional[AdaptiveController] = None
+        self._lookup: Optional[LookupDrafter] = None
+        width = lookup_width()
+        if width and self._hosts_draft:
+            if (
+                self.topk != 1
+                or width != self.speculative_num_draft_tokens
+                or get_spec().speculative_use_rejection_sampling
+                or get_spec().speculative_adaptive
+                or get_parallel().pp_size > 1
+                or get_parallel().attn_dp_enabled
+            ):
+                raise ValueError(
+                    f"SGLANG_SPEC_LOOKUP_WIDTH={width} needs --speculative-eagle-topk 1, "
+                    f"--speculative-num-steps {width - 1}, --speculative-num-draft-tokens {width}, "
+                    "and no rejection sampling, adaptive speculation, PP or attention DP"
+                )
+            self.adaptive_controller = AdaptiveController(self, LookupPolicy())
         if get_spec().speculative_adaptive and self._hosts_draft:
             self.adaptive_controller = AdaptiveController(
                 self,
@@ -1748,6 +1787,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     else get_exec().graph.cuda_graph_bs_decode
                 ),
             )
+        if lookup_width() and self._hosts_draft:
+            pool = self.req_to_token_pool
+            self._lookup = LookupDrafter(
+                pool.req_to_token.shape[0],
+                pool.req_to_token.shape[1],
+                lookup_width(),
+                self.device,
+            )
 
     def forward_batch_generation(
         self,
@@ -1778,7 +1825,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
-            self.activate_step_by_batch(batch.seq_lens.shape[0])
+            width = 2
+            if self._lookup is not None and not batch.forward_mode.is_idle():
+                width = self._lookup.choose(batch)
+                self.adaptive_controller._activate(width - 1)
+            else:
+                self.activate_step_by_batch(batch.seq_lens.shape[0])
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -1812,7 +1864,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     draft_model_scope(),
                     spec_stage_span("draft"),
                 ):
-                    verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+                    verify_input: EagleVerifyInput = self.draft_worker.draft(
+                        batch, lookup=self._lookup if width > 2 else None
+                    )
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
             batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
@@ -1833,6 +1887,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     self.draft_worker._draft_extend_for_decode(
                         batch, batch_output, iteration_ids=verify_input.iteration_ids
                     )
+            if self._lookup is not None and not batch.forward_mode.is_idle():
+                self._lookup.after_verify(
+                    batch,
+                    batch.seq_lens,
+                    batch_output.next_token_ids,
+                    self.speculative_num_draft_tokens,
+                    batch_output.new_seq_lens,
+                    batch_output.next_draft_input.topk_index,
+                )
             if self._post_verify_graphs is not None:
                 # The mamba state commit may still run on a side stream.
                 self._post_verify_graphs.join()
@@ -1930,6 +1993,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
+            if self._lookup is not None and not batch.forward_mode.is_idle():
+                self._lookup.on_prefill(batch, batch_output.next_token_ids)
             return batch_output
 
     def _forward_dp_spec_prefill_coordination(
@@ -2199,8 +2264,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self.speculative_num_steps == state.speculative_num_steps:
             return
 
-        log_info_on_rank0(
-            logger,
+        (logger.debug if self._lookup is not None else logger.info)(
             "Switch adaptive runtime state: "
             f"steps {self.speculative_num_steps} -> {state.speculative_num_steps}, "
             f"draft_tokens {self.speculative_num_draft_tokens} -> "
