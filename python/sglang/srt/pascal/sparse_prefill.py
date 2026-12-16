@@ -237,7 +237,7 @@ def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
     shape is not the supported one."""
     if not ENABLED or q.dtype != torch.float16:
         return None
-    if q.dim() != 3 or q.shape[1] != 8 or q.shape[2] != 256 or k.dim() != 3 or k.shape[1] != 1:
+    if q.dim() != 3 or k.dim() != 3 or q.shape[1] != 8 * k.shape[1] or q.shape[2] != 256:
         return None
     m = _load()
     if m is None:
@@ -252,6 +252,11 @@ def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
     kv_lens = kv_lens.to(torch.int32)
     has_cu_k = cu_k is not None
     cu_k_t = cu_k.to(torch.int32) if has_cu_k else kv_lens
-    if not m.sparse_prefill(q, k, v, indices, cu_q, cu_k_t, has_cu_k, kv_lens, out, float(scale) * 1.4426950408889634):
-        return None
+    for g in range(k.shape[1]):  # one launch per KV head (one card: 2) and its 8 query heads
+        h, kv = slice(8 * g, 8 * g + 8), slice(g, g + 1)
+        if not m.sparse_prefill(
+            q[:, h], k[:, kv], v[:, kv], indices, cu_q, cu_k_t, has_cu_k, kv_lens, out[:, h],
+            float(scale) * 1.4426950408889634,
+        ):
+            return None
     return out

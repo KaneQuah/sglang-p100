@@ -6,6 +6,8 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.srt.pascal import is_pascal
+
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
@@ -269,8 +271,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         every rank. Share the target's now, so that copy is freed before the scheduler
         sizes the KV pool instead of after."""
         if envs.SGLANG_ENABLE_EMBED_REPLICATION.get() or os.environ.get(
-            "SGLANG_SHARE_DRAFT_EMBED_EARLY"
-        ):
+            "SGLANG_SHARE_DRAFT_EMBED_EARLY", "1" if is_pascal() else ""
+        ) in ("1", "true"):
             self._share_target_embed_and_head()
 
     def _share_target_embed_and_head(self):
