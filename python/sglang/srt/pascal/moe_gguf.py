@@ -197,8 +197,7 @@ L8_TYPES = frozenset((8, 16, 17, 18, 19, 20, 21, 121, 22, 23, 29))
 def l8_mv_supported(x: torch.Tensor, quant_type: int) -> bool:
     M, K = x.shape
     return (
-        quant_type in L8_TYPES and x.dtype == torch.float16 and 0 < M <= 16 and K % 256 == 0
-        and min(M, 4) * K * 9 // 2 <= 48 * 1024 and enabled()
+        quant_type in L8_TYPES and x.dtype == torch.float16 and 0 < M <= 16 and K % 256 == 0 and enabled()
     )
 
 
@@ -233,7 +232,20 @@ def l8_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch
         blocks = _SM_BLOCKS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count * mult
     if x.stride(-1) != 1:
         x = x.contiguous()
-    m = x.shape[0]
+    m, k = x.shape
+    # the kernel stages its 1 / 2 / 4 columns in shared memory (48 KB, 4.5 bytes a value); a wider x
+    # (GDN o_proj on one card: 6144) runs as pieces of K whose partial sums are added in fp32
+    cols = 1 if m == 1 else 2 if m == 2 else 4
+    kmax = 48 * 1024 * 2 // 9 // cols // 256 * 256
+    if k > kmax:
+        piece = -(-k // 256 // -(-k // kmax)) * 256
+        sb = w.shape[1] // (k // 256)
+        acc = None
+        for o in range(0, k, piece):
+            e = min(k, o + piece)
+            part = l8_mv(x[:, o:e], w[:, o // 256 * sb : e // 256 * sb], quant_type, rows).float()
+            acc = part if acc is None else acc.add_(part)
+        return acc.to(x.dtype)
     y = torch.empty((m, rows), dtype=x.dtype, device=dev)
     for s in range(0, m, 4):
         _module_mv().l8(x[s : s + 4], w, y[s : s + 4], quant_type, blocks)

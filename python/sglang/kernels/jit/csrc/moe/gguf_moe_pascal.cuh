@@ -895,9 +895,9 @@ inline void gguf_l8_mv_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::
   using namespace gguf_moe_pascal;
   auto device = SymbolicDevice{};
   auto M_s = SymbolicSize{"M"}, K_s = SymbolicSize{"K"}, N_s = SymbolicSize{"N"}, W_s = SymbolicSize{"Nw"};
-  auto RB = SymbolicSize{"rb"}, LX = SymbolicSize{"ldx"}, LY = SymbolicSize{"ldy"};
+  auto RB = SymbolicSize{"rb"}, LX = SymbolicSize{"ldx"}, LY = SymbolicSize{"ldy"}, LW = SymbolicSize{"ldw"};  // w may be a slice of wider rows
   TensorMatcher({M_s, K_s}).with_strides({LX, 1}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(x);
-  TensorMatcher({W_s, RB}).with_dtype<uint8_t>().with_device(device).verify(w);
+  TensorMatcher({W_s, RB}).with_strides({LW, 1}).with_dtype<uint8_t>().with_device(device).verify(w);
   TensorMatcher({M_s, N_s}).with_strides({LY, 1}).with_dtype<fp16_t>().with_device(device).verify(y);
   const int M = (int)M_s.unwrap(), K = (int)K_s.unwrap(), N = (int)N_s.unwrap();
   const int sbb = gguf_iq::sb_bytes_rt((int)type);
