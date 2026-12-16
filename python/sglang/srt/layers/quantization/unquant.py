@@ -1119,7 +1119,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if bias is None and x.dim() == 2 and x.shape[0] <= 2 and _pascal_small_mv():
+        if bias is None and x.dim() == 2 and x.shape[0] <= 8 and _pascal_small_mv():
             from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
 
             y = _pascal_small.hmv(x, layer.weight)

@@ -21,6 +21,7 @@ import os
 import torch
 
 logger = logging.getLogger(__name__)
+HMV_ROWS = 8
 
 _SRC = r"""
 #include <torch/extension.h>
@@ -147,7 +148,7 @@ static void hmv_launch(const torch::Tensor& w, const torch::Tensor& x, torch::Te
 
 bool hmv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   const int M = x.size(0), N = x.size(1), rows = w.size(0);
-  if (M < 1 || M > 2 || w.size(1) != N || y.size(1) != rows) return false;
+  if (M < 1 || M > 8 || w.size(1) != N || y.size(1) != rows) return false;
   if (x.stride(1) != 1 || y.stride(1) != 1 || w.stride(1) != 1) return false;
   if (x.stride(0) % 8 || w.stride(0) % 8 || reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 ||
       reinterpret_cast<uintptr_t>(w.data_ptr()) % 16)
@@ -155,7 +156,9 @@ bool hmv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   auto run = [&](auto k) {
     constexpr int K = decltype(k)::value;
     if (M == 1) hmv_launch<K, 1>(w, x, y, M, rows);
-    else hmv_launch<K, 2>(w, x, y, M, rows);
+    else if (M == 2) hmv_launch<K, 2>(w, x, y, M, rows);
+    else if (M <= 4) hmv_launch<K, 4>(w, x, y, M, rows);
+    else hmv_launch<K, 8>(w, x, y, M, rows);
   };
   switch (N) {
     case 256: run(std::integral_constant<int, 256>{}); return true;
@@ -522,7 +525,7 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_small_v8_sm{major}{minor}",
+            name=f"sglang_pascal_small_v9_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
             functions=["hmv", "route_softmax_topk", "qsa_decode", "sparse_decode"],
@@ -539,8 +542,8 @@ ENABLED = os.environ.get("SGLANG_PASCAL_SMALL", "1") != "0"
 
 
 def hmv(x: torch.Tensor, w: torch.Tensor):
-    """x [M<=2, K] @ w[R, K].T in fp16, or None."""
-    if not ENABLED or x.dtype != torch.float16 or w.dtype != torch.float16 or x.dim() != 2 or x.shape[0] > 2:
+    """x [M<=8, K] @ w[R, K].T in fp16, or None."""
+    if not ENABLED or x.dtype != torch.float16 or w.dtype != torch.float16 or x.dim() != 2 or x.shape[0] > HMV_ROWS:
         return None
     mod = _load()
     if mod is None:

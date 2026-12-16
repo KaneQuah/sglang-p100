@@ -291,7 +291,7 @@ static void launch_small(MvSegs segs, const torch::Tensor& x, int M) {
 // y_i[M, rows_i] = x[M, N] @ W_i[:rows_i].T for up to 4 Q8_0R weights in one launch; false: not applicable
 bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::Tensor> ys) {
   const int M = x.size(0), N = x.size(1), n = ws.size();
-  if (M < 1 || M > 2 || n < 1 || n > 4 || (int)ys.size() != n) return false;
+  if (M < 1 || M > 8 || n < 1 || n > 4 || (int)ys.size() != n) return false;
   if (x.stride(1) != 1 || x.stride(0) % 8 || reinterpret_cast<uintptr_t>(x.data_ptr()) % 16) return false;
   MvSegs segs{};
   segs.n = n;
@@ -306,7 +306,9 @@ bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::
   auto run = [&](auto k) {
     constexpr int K = decltype(k)::value;
     if (M == 1) launch_small<K, 1>(segs, x, M);
-    else launch_small<K, 2>(segs, x, M);
+    else if (M == 2) launch_small<K, 2>(segs, x, M);
+    else if (M <= 4) launch_small<K, 4>(segs, x, M);
+    else launch_small<K, 8>(segs, x, M);
   };
   switch (N) {
     case 256: run(std::integral_constant<int, 256>{}); return true;
@@ -471,7 +473,7 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_q8r_gemv_v7_sm{major}{minor}",
+            name=f"sglang_pascal_q8r_gemv_v8_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
             functions=["q8r_gemv", "q8r_mv", "q8r_mvg", "q8r_bmv"],
@@ -484,6 +486,7 @@ def _load():
     return _mod
 
 
+_MV_ROWS = int(os.environ.get("SGLANG_PASCAL_Q8R_MV_ROWS", "8"))
 _MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
 # 3..16 rows: decode-once kernel (q8r_bmv); SGLANG_PASCAL_Q8R_BATCH=0 -> q8r_gemv
 _BMV = os.environ.get("SGLANG_PASCAL_Q8R_BATCH", "1") != "0"
@@ -492,7 +495,7 @@ _BMV = os.environ.get("SGLANG_PASCAL_Q8R_BATCH", "1") != "0"
 def gemv_multi(x: torch.Tensor, weights, rows):
     """[x @ W_i[:rows_i].T] for up to 4 Q8_0R weights sharing x (M <= 2), one launch; None if not applicable."""
     M = x.shape[0]
-    if not (_MV_SMALL and 1 <= M <= 2 and x.dtype == torch.float16 and 1 <= len(weights) <= 4):
+    if not (_MV_SMALL and 1 <= M <= _MV_ROWS and x.dtype == torch.float16 and 1 <= len(weights) <= 4):
         return None
     mod = _load()
     if mod is None:
@@ -506,7 +509,7 @@ def gemv_multi(x: torch.Tensor, weights, rows):
 def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
     """Returns y or None when the CUDA kernel does not apply."""
     M, N = x.shape
-    if M <= 2 and _MV_SMALL and x.dtype == torch.float16:
+    if M <= _MV_ROWS and _MV_SMALL and x.dtype == torch.float16:
         mod = _load()
         if mod is not None:
             y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
