@@ -23,9 +23,12 @@ class _Pool:
     qsa_compressed_page_size = PAGE // RATIO
     index_state_dtype = torch.float32
 
-    def __init__(self):
-        self.ring = torch.full((REQS * RATIO, 1, DIM), torch.nan)
-        self.qsa_rope_position_buffer = torch.zeros(REQS * RATIO, 3, dtype=torch.long)
+    def __init__(self, ring_size=RATIO):
+        self.qsa_ring_size = ring_size
+        self.ring = torch.full((REQS * ring_size, 1, DIM), torch.nan)
+        self.qsa_rope_position_buffer = torch.zeros(
+            REQS * ring_size, 3, dtype=torch.long
+        )
         self.compressed = torch.zeros(REQS * LEN // RATIO, 1, DIM)
 
     def get_qsa_key_state_buffer(self, layer_id):
@@ -44,8 +47,8 @@ class _Pool:
 class _Harness:
     """The backend's metadata plus the indexer's key-state update, on CPU."""
 
-    def __init__(self, keys):
-        self.keys, self.pool = keys, _Pool()
+    def __init__(self, keys, ring_size=RATIO):
+        self.keys, self.pool = keys, _Pool(ring_size)
         backend = object.__new__(QwenSparseAttnBackend)
         backend.device = torch.device("cpu")
         backend.token_to_kv_pool = self.pool
@@ -64,7 +67,7 @@ class _Harness:
         indexer.normalize_compressed_keys = lambda k, pos: k + pos[:, None, None]
         self.indexer = indexer
 
-    def step(self, rows, mode, mixed=False):
+    def step(self, rows, mode, mixed=False, spec_info=None):
         """rows: (request, prefix, extend) in batch order."""
         ext = torch.tensor([e for _, _, e in rows])
         lens = torch.tensor([p + e for _, p, e in rows])
@@ -81,7 +84,7 @@ class _Harness:
             mrope_positions=None,
             input_ids=positions,
             out_cache_loc=positions,
-            spec_info=None,
+            spec_info=spec_info,
             attn_cp_metadata=None,
         )
         meta = self.backend._metadata_from_forward_batch(batch).indexer_metadata
@@ -91,11 +94,12 @@ class _Harness:
         )
 
 
+@pytest.mark.parametrize("ring_size", [RATIO, 2 * RATIO])  # plain, MTP
 @pytest.mark.parametrize("schedule", ["mixed", "alternate", "decode"])
-def test_mixed_tails_match_full_extend(schedule):
+def test_mixed_tails_match_full_extend(schedule, ring_size):
     torch.manual_seed(0)
     keys = torch.randn(REQS, LEN, 1, DIM)
-    ref, got = _Harness(keys), _Harness(keys)
+    ref, got = _Harness(keys, ring_size), _Harness(keys, ring_size)
     prompts = {1: 5, 2: 10}  # tails start on different phases of a block
     steps, chunk = 13, 8
     for r, p in prompts.items():
@@ -121,3 +125,26 @@ def test_unaligned_prefix_still_fails_outside_mixed():
         h.step([(1, 5, 1)], ForwardMode.EXTEND)
     with pytest.raises(RuntimeError):
         h.step([(1, 5, 2)], ForwardMode.EXTEND, mixed=True)
+
+
+def _verify_rows_match_full_extend(ring_size):
+    """Two-token verify steps (MTP, one draft) from every phase of a block."""
+    torch.manual_seed(0)
+    keys = torch.randn(REQS, LEN, 1, DIM)
+    ref, got = _Harness(keys, ring_size), _Harness(keys, ring_size)
+    prompts, steps = {1: 5, 2: 10}, 13
+    for r, p in prompts.items():
+        ref.step([(r, 0, p + 2 * steps)], ForwardMode.EXTEND)
+        got.step([(r, 0, p)], ForwardMode.EXTEND)
+    spec = SimpleNamespace(num_tokens_per_req=2, spec_input_tokens_per_req=None)
+    for i in range(steps):
+        rows = [(r, p + 2 * i, 2) for r, p in prompts.items()]
+        got.step(rows, ForwardMode.TARGET_VERIFY, spec_info=spec)
+    return torch.allclose(got.pool.compressed[1:], ref.pool.compressed[1:])
+
+
+def test_verify_rows_need_a_ring_past_the_block():
+    assert _verify_rows_match_full_extend(2 * RATIO)
+    # With one block of slots, a step that starts on a block's last member
+    # overwrites the block's first key before the block is compressed.
+    assert not _verify_rows_match_full_extend(RATIO)

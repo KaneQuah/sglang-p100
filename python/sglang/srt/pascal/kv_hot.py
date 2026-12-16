@@ -55,6 +55,8 @@ def tokens_per_request() -> int:
 
 def free_vram_bytes(device=None) -> int:
     """Driver-free VRAM plus what the caching allocator holds unused."""
+    if not torch.cuda.is_available():
+        return 1 << 62  # CPU tests: no VRAM limit
     free, _ = torch.cuda.mem_get_info(device)
     return int(free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
 

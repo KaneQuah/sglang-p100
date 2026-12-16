@@ -8,11 +8,11 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
     UpdateRejected,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
