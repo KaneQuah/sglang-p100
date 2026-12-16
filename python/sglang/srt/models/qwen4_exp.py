@@ -113,6 +113,7 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5GatedDeltaNet,
     Qwen3_5LinearDecoderLayer,
+    _f32_projections,
     _qwen3_5_is_moe,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
@@ -2570,7 +2571,8 @@ class Qwen4ExpAttentionDecoderLayer(
             else:
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)
-        output, _ = self.o_proj(attn_output)
+        with _f32_projections(self.o_proj.input_size_per_partition == self.o_proj.input_size):
+            output, _ = self.o_proj(attn_output)
         return output
 
     def forward(

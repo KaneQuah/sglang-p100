@@ -218,15 +218,17 @@ def pack_fused(down, up, inject, norm_weight):
 
 def hc_mix_fused(x: torch.Tensor, pack, hc: int, hs: int, eps: float):
     """x: raw residual [M, hc*hs] fp16 (M <= 16). Returns (mixed [M, hs] fp16,
-    inject logits [M, hc] fp32 = normed(x) . inject^T)."""
+    inject logits [M, hc] fp32 = normed(x) . inject^T). The mixed rows carry their
+    fp32 values as ``_f32`` for kernels that compute in fp32 (pascal/neo.py)."""
     dq, dd, uq, ud, nw = pack
     m = x.shape[0]
     dev = x.device
     part = torch.empty(hc * m * (256 + hc), dtype=torch.float32, device=dev)
     rs = torch.empty(hc * m, dtype=torch.float32, device=dev)
     out = torch.empty((m, hs), dtype=x.dtype, device=dev)
+    out._f32 = torch.empty((m, hs), dtype=torch.float32, device=dev)
     inj = torch.empty((m, hc), dtype=torch.float32, device=dev)
-    _module_fused().run(x, nw, dq, dd, uq, ud, part, rs, _bar(dev), out, inj, hc, eps, fused_grid(dev, hc))
+    _module_fused().run(x, nw, dq, dd, uq, ud, part, rs, _bar(dev), out, out._f32, inj, hc, eps, fused_grid(dev, hc))
     return out, inj
 
 

@@ -15,6 +15,7 @@ SGLANG_PASCAL_NEO_LIB: the built library; unset = off.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes as C
 import logging
 import os
@@ -105,20 +106,39 @@ def take_dense(w: torch.Tensor, quant_type: int):
 _DENSE_BYTES = {1112: 144, 1113: 176, 1114: 210, 1123: 136}
 
 
+_f32_out = False
+
+
+@contextlib.contextmanager
+def f32_out(on: bool = True):
+    """Inside, ``dense`` returns a writing step's output in fp32: no conversion, for a reader that takes both."""
+    global _f32_out
+    old, _f32_out = _f32_out, on and enabled()
+    try:
+        yield
+    finally:
+        _f32_out = old
+
+
 def dense(x: torch.Tensor, w: torch.Tensor, quant_type: int) -> torch.Tensor:
-    """x [T, K] fp16 @ w.T -> [T, rows] fp16"""
+    """x [T, K] fp16 (with ``_f32``: its fp32 values) or fp32 @ w.T -> [T, rows] fp16, or fp32 under ``f32_out``"""
     n, dev, qt = lib(), x.device, int(quant_type)
     rows, k = w.shape[0], w.shape[1] // _DENSE_BYTES[qt] * 256
-    x = x.contiguous()
-    y = torch.empty((x.shape[0], rows), dtype=x.dtype, device=dev)
+    f32 = lambda *s: torch.empty(s, dtype=torch.float32, device=dev)  # noqa: E731
+    x, x32 = x.contiguous(), x if x.dtype == torch.float32 else getattr(x, "_f32", None)
+    if x.shape[0] > STEP_T:
+        x, x32 = x.half(), None
+    keep = _f32_out and x.shape[0] <= STEP_T
+    y = None if keep else torch.empty((x.shape[0], rows), dtype=torch.float16, device=dev)
     for s in range(0, x.shape[0], MAX_T):
-        xs = x[s : s + MAX_T]
-        T = xs.shape[0]
-        xf = torch.empty((T, k), dtype=torch.float32, device=dev)
-        yf = torch.empty((T, rows), dtype=torch.float32, device=dev)
-        if n.neo_dense(qt - TYPE0, _p(w), w.shape[1], k, rows, _p(xs), _p(xf), _p(yf), _p(y[s:]), T, _st(dev)):
+        T = min(MAX_T, x.shape[0] - s)
+        xf, yf = f32(T, k) if x32 is None else x32, f32(T, rows)
+        if n.neo_dense(
+            qt - TYPE0, _p(w), w.shape[1], k, rows, None if x32 is not None else _p(x[s:]), _p(xf), _p(yf),
+            None if keep else _p(y[s:]), T, _st(dev),
+        ):
             raise RuntimeError("Neo dense kernels failed (see stderr)")
-    return y
+    return yf if keep else y
 
 
 def moe(x, w1, w2, topk_weights, topk_ids, type1: int, type2: int, out):

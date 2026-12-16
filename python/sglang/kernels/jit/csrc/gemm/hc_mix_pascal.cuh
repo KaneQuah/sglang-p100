@@ -599,6 +599,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) hc_fused_q8_kernel(
     float* __restrict__ rs_g,
     unsigned* __restrict__ bar,
     __half* __restrict__ out,
+    float* __restrict__ out32,
     float* __restrict__ inj,
     int M,
     int hc,
@@ -811,13 +812,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2) hc_fused_q8_kernel(
     float s = 0.f;
     for (int c = 0; c < hc; ++c) s += gx[c * nj + jj][m];
     out[(int64_t)m * H + jb + jj] = __float2half(s * inv_hc);
+    out32[(int64_t)m * H + jb + jj] = s * inv_hc;
   }
   HC_TS(5);
 }
 
 // combine with the fused mix's inject logits: out[m, cH+i] = res + 2 sigmoid(inj[m,c] / hc) y[m, i]
+template <typename Y>
 __global__ void hc_combine_inj_kernel(
-    const __half* __restrict__ y,
+    const Y* __restrict__ y,
     const __half* __restrict__ res,
     const float* __restrict__ inj,
     __half* __restrict__ out,
@@ -829,8 +832,14 @@ __global__ void hc_combine_inj_kernel(
   if (i8 >= K) return;
   const int c = i8 / H, i = i8 % H;
   const float a = 2.f / (1.f + __expf(-inj[m * hc + c] / (float)hc));
-  float fy[8], fr[8];
-  load8(y + (int64_t)m * H + i, fy);
+  __align__(16) float fy[8];
+  float fr[8];
+  if constexpr (sizeof(Y) == 2) {
+    load8(y + (int64_t)m * H + i, fy);
+  } else {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) *reinterpret_cast<float4*>(fy + 4 * e) = *reinterpret_cast<const float4*>(y + (int64_t)m * H + i + 4 * e);
+  }
   load8(res + (int64_t)m * K + i8, fr);
   uint4 o;
   __half2* oh = reinterpret_cast<__half2*>(&o);
@@ -973,7 +982,7 @@ namespace sglang {
 /// One-launch fused mix (cooperative): x [M, hc*2048] fp16 raw residual, nw [hc*2048] fp32
 /// (1 + norm weight), down_q [256+hc, K] int8 + down_d [256+hc, K/32] (rows 256.. = inject),
 /// up_q [K, 256] + up_d [K, 8]; part [hc*M*(256+hc)], rs [hc*M] fp32 scratch; bar [2] int32
-/// zeroed once (self-resetting); out [M, 2048] fp16; inj [M, hc] fp32 (raw inject logits).
+/// zeroed once (self-resetting); out [M, 2048] fp16 and out32 the same in fp32; inj [M, hc] fp32 (raw inject logits).
 inline void hc_fused_pascal_q8_run(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView nw,
@@ -985,6 +994,7 @@ inline void hc_fused_pascal_q8_run(
     tvm::ffi::TensorView rs,
     tvm::ffi::TensorView bar,
     tvm::ffi::TensorView out,
+    tvm::ffi::TensorView out32,
     tvm::ffi::TensorView inj,
     int64_t hc,
     double eps,
@@ -1003,6 +1013,7 @@ inline void hc_fused_pascal_q8_run(
   TensorMatcher({K_s, kR}).with_dtype<int8_t>().with_device(device).verify(up_q);
   TensorMatcher({K_s, kR / 32}).with_dtype<float>().with_device(device).verify(up_d);
   TensorMatcher({M_s, kFH}).with_dtype<fp16_t>().with_device(device).verify(out);
+  TensorMatcher({M_s, kFH}).with_dtype<float>().with_device(device).verify(out32);
   TensorMatcher({M_s, hc}).with_dtype<float>().with_device(device).verify(inj);
   TensorMatcher({2}).with_dtype<int32_t>().with_device(device).verify(bar);
   const int M = (int)M_s.unwrap(), K = (int)K_s.unwrap(), G = (int)grid;
@@ -1022,10 +1033,11 @@ inline void hc_fused_pascal_q8_run(
   float* RS = static_cast<float*>(rs.data_ptr());
   unsigned* B = static_cast<unsigned*>(bar.data_ptr());
   __half* O = static_cast<__half*>(out.data_ptr());
+  float* O32 = static_cast<float*>(out32.data_ptr());
   float* I = static_cast<float*>(inj.data_ptr());
   int Mi = M, hci = (int)hc;
   float epsf = (float)eps;
-  void* args[] = {&X, &NW, &DQ, &DS, &UQ, &US, &P, &RS, &B, &O, &I, &Mi, &hci, &epsf};
+  void* args[] = {&X, &NW, &DQ, &DS, &UQ, &US, &P, &RS, &B, &O, &O32, &I, &Mi, &hci, &epsf};
   const int cols = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : M <= 8 ? 8 : 16;
   const void* fn = cols == 1   ? (const void*)hc_fused_q8_kernel<1>
                    : cols == 2 ? (const void*)hc_fused_q8_kernel<2>
@@ -1035,7 +1047,7 @@ inline void hc_fused_pascal_q8_run(
   CHECK_CUDA(cudaLaunchCooperativeKernel(fn, dim3(G), dim3(kWarps * 32), args, 0, stream));
 }
 
-/// out [M, hc*H] = res + 2 sigmoid(inj / hc) y, y [M, H] fp16, inj [M, hc] fp32.
+/// out [M, hc*H] = res + 2 sigmoid(inj / hc) y, y [M, H] fp16 or fp32, inj [M, hc] fp32.
 inline void hc_combine_inj_pascal_run(
     tvm::ffi::TensorView y, tvm::ffi::TensorView res, tvm::ffi::TensorView inj, tvm::ffi::TensorView out, int64_t hc) {
   using namespace host;
@@ -1044,7 +1056,9 @@ inline void hc_combine_inj_pascal_run(
   auto M_s = SymbolicSize{"M"};
   auto H_s = SymbolicSize{"H"};
   auto K_s = SymbolicSize{"K"};
-  TensorMatcher({M_s, H_s}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(y);
+  const bool y32 = y.dtype().bits == 32;
+  if (y32) TensorMatcher({M_s, H_s}).with_dtype<float>().template with_device<kDLGPU>(device).verify(y);
+  else TensorMatcher({M_s, H_s}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(y);
   TensorMatcher({M_s, K_s}).with_dtype<fp16_t>().with_device(device).verify(res);
   TensorMatcher({M_s, K_s}).with_dtype<fp16_t>().with_device(device).verify(out);
   TensorMatcher({M_s, hc}).with_dtype<float>().with_device(device).verify(inj);
@@ -1052,9 +1066,12 @@ inline void hc_combine_inj_pascal_run(
   CHECK_HOST(K == hc * H && H % 8 == 0);
   if (M == 0) return;
   const auto stream = LaunchKernel::resolve_device(device.unwrap());
-  hc_combine_inj_kernel<<<dim3((K / 8 + 255) / 256, M), 256, 0, stream>>>(
-      static_cast<const __half*>(y.data_ptr()), static_cast<const __half*>(res.data_ptr()),
-      static_cast<const float*>(inj.data_ptr()), static_cast<__half*>(out.data_ptr()), (int)hc, H);
+  const dim3 grid((K / 8 + 255) / 256, M);
+  const __half* R = static_cast<const __half*>(res.data_ptr());
+  const float* I = static_cast<const float*>(inj.data_ptr());
+  __half* O = static_cast<__half*>(out.data_ptr());
+  if (y32) hc_combine_inj_kernel<float><<<grid, 256, 0, stream>>>(static_cast<const float*>(y.data_ptr()), R, I, O, (int)hc, H);
+  else hc_combine_inj_kernel<__half><<<grid, 256, 0, stream>>>(static_cast<const __half*>(y.data_ptr()), R, I, O, (int)hc, H);
   CHECK_CUDA(cudaGetLastError());
 }
 

@@ -14,6 +14,7 @@
 # ==============================================================================
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
+import contextlib
 import logging
 from typing import Iterable, Optional, Set, Tuple, Union
 
@@ -205,6 +206,7 @@ _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
 _pascal_gdn_step = None
+_f32_projections = contextlib.nullcontext  # Pascal, one card: projections of a writing step stay in fp32
 if _is_cuda:
     from sglang.srt.pascal import is_pascal as _is_pascal
 
@@ -213,6 +215,7 @@ if _is_cuda:
 
         if _pascal_gdn_step_mod.enabled():
             _pascal_gdn_step = _pascal_gdn_step_mod
+            from sglang.srt.pascal.neo import f32_out as _f32_projections
 _gdn_decode_fused_proj_conv = (
     _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 )
@@ -1032,16 +1035,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
-        projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-            hidden_states
-        )
+        with _f32_projections(self.attn_tp_size == 1):
+            projected_states_qkvz, projected_states_ba = self._forward_input_proj(
+                hidden_states
+            )
 
         if _pascal_gdn_step is not None:
+            if projected_states_ba.dtype == torch.float32:
+                projected_states_ba = projected_states_ba.half()
             fused_out = _pascal_gdn_step.try_forward(
                 self, projected_states_qkvz, projected_states_ba, forward_batch
             )
             if fused_out is not None:
-                return self.out_proj(fused_out)[0]  # already in out_proj's head order
+                with _f32_projections(self.attn_tp_size == 1):
+                    return self.out_proj(fused_out)[0]  # already in out_proj's head order
+            if projected_states_qkvz.dtype == torch.float32:
+                projected_states_qkvz = projected_states_qkvz.half()
 
         use_strided_prefill_z = False
         packed_verify = False

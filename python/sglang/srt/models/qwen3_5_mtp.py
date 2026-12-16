@@ -235,7 +235,9 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         if self.config.tie_word_embeddings:
             return
 
-        self.lm_head = target_lm_head
+        from sglang.srt.pascal.draft_head import draft_head
+
+        self.lm_head = draft_head(target_lm_head)
 
     @torch.no_grad()
     def forward(

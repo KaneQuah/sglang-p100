@@ -58,7 +58,7 @@ def _tickets(device: torch.device) -> torch.Tensor:
 
 
 def gdn_step(
-    qkvz: torch.Tensor,  # [N*T, 2*H*K + 2*HV*V] fp16
+    qkvz: torch.Tensor,  # [N*T, 2*H*K + 2*HV*V] fp16 or fp32
     ba: torch.Tensor,  # [N*T, 2*HV] fp16
     conv_state: torch.Tensor,  # [slots, qkv_dim, 3] (strided ok)
     conv_w: torch.Tensor,  # [qkv_dim, 4] fp32 contiguous
@@ -81,12 +81,13 @@ def gdn_step(
     gate_silu: bool = False,
     out_tiled: bool = False,  # heads written [r, H, V] (out_proj loaded shard-tiled), not [H, r, V]
     cfg: Optional[tuple[int, int]] = None,
+    out_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
     rows = qkvz.shape[0]
     n = rows // T
     dev = qkvz.device
     nw, vs = cfg or _cfg(rows)
-    out = torch.empty((rows, HV * 128), dtype=torch.float16, device=dev)
+    out = torch.empty((rows, HV * 128), dtype=out_dtype, device=dev)
     scratch = (
         torch.empty((rows, HV * 128), dtype=torch.float32, device=dev) if vs > 1 else out
     )
@@ -150,7 +151,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     if (
         mod.head_k_dim != 128
         or mod.head_v_dim != 128
-        or qkvz.dtype != torch.float16
+        or qkvz.dtype not in (torch.float16, torch.float32)
         or ba.dtype != torch.float16
         or qkvz.stride(-1) != 1
         or ba.stride(-1) != 1
@@ -271,6 +272,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
         inter=inter, inter_idx=inter_idx, iconv=iconv, tuples=tuples, round_beta=round_beta,
         gate_silu=getattr(mod.norm, "activation", "swish") != "sigmoid",
         out_tiled=bool(getattr(mod, "_shard_tiled", lambda: False)()),
+        out_dtype=qkvz.dtype,  # fp32 in: both projections run on Neo's fp32 kernels
     )
     if not is_verify:
         lab.track_mamba_state_decode(forward_batch, conv, ssm, cache_indices, attn.layer_id)

@@ -42,6 +42,8 @@ constexpr int kMaxT = 8;
 
 struct Params {
   const __half* qkvz;
+  const float* qkvz32;  // fp32 in and out instead (F32 kernels)
+  float* out32;
   int64_t qkvz_row;
   const __half* ba;
   int64_t ba_row;
@@ -107,15 +109,20 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 
+template <bool F32>
+__device__ __forceinline__ float rd_qkvz(const Params& p, int64_t i) {
+  return F32 ? p.qkvz32[i] : __half2float(p.qkvz[i]);
+}
+
 // Conv of one channel over T tokens; returns the fp16-rounded SiLU outputs.
-template <int T, typename ConvT>
+template <int T, typename ConvT, bool F32>
 __device__ __forceinline__ void conv_channel(const Params& p, int64_t slot, int n, int ch, float* outs, float* seq) {
   const ConvT* cs = static_cast<const ConvT*>(p.conv) + slot * p.cs_seq + (int64_t)ch * p.cs_dim;
   seq[0] = to_f<ConvT>(cs[0]);
   seq[1] = to_f<ConvT>(cs[p.cs_tok]);
   seq[2] = to_f<ConvT>(cs[2 * p.cs_tok]);
 #pragma unroll
-  for (int t = 0; t < T; ++t) seq[3 + t] = __half2float(p.qkvz[(int64_t)(n * T + t) * p.qkvz_row + ch]);
+  for (int t = 0; t < T; ++t) seq[3 + t] = rd_qkvz<F32>(p, (int64_t)(n * T + t) * p.qkvz_row + ch);
   const float4 w = *reinterpret_cast<const float4*>(p.convw + 4 * ch);
   const float b = p.convb ? p.convb[ch] : 0.f;
 #pragma unroll
@@ -129,7 +136,7 @@ __device__ __forceinline__ void conv_channel(const Params& p, int64_t slot, int 
   }
 }
 
-template <int NW, int VS, int T, typename ConvT>
+template <int NW, int VS, int T, typename ConvT, bool F32>
 __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   constexpr int R = kV / VS;      // state rows of this CTA
   constexpr int RW = R / NW;      // rows per warp
@@ -146,7 +153,9 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   if (slot < 0) {  // padded row: same skip in every CTA of the row, tickets untouched
     for (int i = tid; i < T * R; i += NW * 32) {
       const int t = i / R, r = i % R;
-      p.out[(int64_t)(n * T + t) * HVV + ohv * kV + r0 + r] = __float2half_rn(0.f);
+      const int64_t o = (int64_t)(n * T + t) * HVV + ohv * kV + r0 + r;
+      if (F32) p.out32[o] = 0.f;
+      else p.out[o] = __float2half_rn(0.f);
     }
     return;
   }
@@ -172,10 +181,10 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   // z (output gate) and the norm weight for the token this warp normalizes in phase 3
   float zf[4] = {0.f, 0.f, 0.f, 0.f}, nwf[4];
   if (warp < T) {
-    const __half* z = p.qkvz + (int64_t)(n * T + warp) * p.qkvz_row + 2 * p.H * kK + HVV + hv * kV + lane * 4;
+    const int64_t z = (int64_t)(n * T + warp) * p.qkvz_row + 2 * p.H * kK + HVV + hv * kV + lane * 4;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      zf[i] = __half2float(z[i]);
+      zf[i] = rd_qkvz<F32>(p, z + i);
       nwf[i] = p.normw[lane * 4 + i];
     }
   }
@@ -184,7 +193,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   for (int c = tid; c < 2 * kK + R; c += NW * 32) {
     const int ch = c < kK ? qoff + c : (c < 2 * kK ? koff + c - kK : voff + c - 2 * kK);
     float o[T], seq[3 + T];
-    conv_channel<T, ConvT>(p, slot, n, ch, o, seq);
+    conv_channel<T, ConvT, F32>(p, slot, n, ch, o, seq);
 #pragma unroll
     for (int t = 0; t < T; ++t) {
       if (c < kK) qs[t][c] = o[t];
@@ -314,7 +323,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
       const ConvT s1 = cs[p.cs_tok], s2 = cs[2 * p.cs_tok];
       cs[0] = s1;
       cs[p.cs_tok] = s2;
-      cs[2 * p.cs_tok] = from_f<ConvT>(__half2float(p.qkvz[(int64_t)n * p.qkvz_row + ch]));
+      cs[2 * p.cs_tok] = from_f<ConvT>(rd_qkvz<F32>(p, (int64_t)n * p.qkvz_row + ch));
     }
   }
 
@@ -359,13 +368,15 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
     for (int i = 0; i < 4; ++i) s += x[lane * 4 + i] * x[lane * 4 + i];
     s = warp_sum(s);
     const float rstd = rsqrtf(s / (float)kV + p.eps);
-    __half* y = p.out + (int64_t)(n * T + t) * HVV + ohv * kV;
+    const int64_t y = (int64_t)(n * T + t) * HVV + ohv * kV;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int c = lane * 4 + i;
       const float zz = zf[i];
       const float gz = p.gate_silu ? zz / (1.f + expf(-zz)) : 1.f / (1.f + expf(-zz));
-      y[c] = __float2half_rn(x[c] * rstd * nwf[i] * gz);
+      const float o = x[c] * rstd * nwf[i] * gz;
+      if (F32) p.out32[y + c] = o;
+      else p.out[y + c] = __float2half_rn(o);
     }
   }
 }
@@ -408,6 +419,8 @@ inline void gdn_pascal_step(
   using namespace gdn_pascal;
   Params p;
   p.qkvz = static_cast<const __half*>(qkvz.data_ptr());
+  p.qkvz32 = qkvz.dtype().bits == 32 ? static_cast<const float*>(qkvz.data_ptr()) : nullptr;
+  p.out32 = out.dtype().bits == 32 ? static_cast<float*>(out.data_ptr()) : nullptr;
   p.qkvz_row = qkvz.stride(0);
   p.ba = static_cast<const __half*>(ba.data_ptr());
   p.ba_row = ba.stride(0);
@@ -455,11 +468,13 @@ inline void gdn_pascal_step(
   p.tg_step = tg.dim() > 1 ? tg.stride(1) : 0;
   CHECK_HOST(N * HV <= tickets.size(0) / 2) << "too many rows for the ticket buffer";
   CHECK_HOST(T >= 1 && T <= kMaxT);
+  CHECK_HOST((p.qkvz32 != nullptr) == (p.out32 != nullptr)) << "gdn step: input and output of one type";
   const auto stream = LaunchKernel::resolve_device(qkvz.device());
   const dim3 grid((unsigned)(HV * vs), (unsigned)N);
 #define GDN_L(NW_, VS_, T_, CT)                                         \
   if constexpr (NW_ >= T_) {                                            \
-    gdn_step_kernel<NW_, VS_, T_, CT><<<grid, NW_ * 32, 0, stream>>>(p); \
+    if (p.qkvz32) gdn_step_kernel<NW_, VS_, T_, CT, true><<<grid, NW_ * 32, 0, stream>>>(p); \
+    else gdn_step_kernel<NW_, VS_, T_, CT, false><<<grid, NW_ * 32, 0, stream>>>(p); \
   } else {                                                              \
     CHECK_HOST(false) << "gdn step: " << NW_ << " warps < " << T_ << " rows"; \
   }                                                                     \
