@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 TYPE0 = 1000
 E, NU, K, I = 256, 8, 2048, 512
-MAX_T = 1024  # tokens a launch when reading (sizes Neo's fp16 activation scratch: 18 MB)
+MAX_T = int(os.environ.get("SGLANG_PASCAL_NEO_MAX_T", "1024"))  # tokens a launch when reading (Neo's fp16 activation scratch: 18 KB each)
 STEP_T = 16  # up to this many rows: the writing kernels
 _TYPES = {16: 66, 17: 74, 18: 98, 21: 110, 22: 82}  # bytes per 256 values
 _P, _L, _I = C.c_void_p, C.c_long, C.c_int
