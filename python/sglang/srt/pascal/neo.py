@@ -1,10 +1,14 @@
-"""Routed IQ2 / IQ3 experts through Project Neo's kernels (MIT, (c) 2026 JahadTK) on one card.
+"""GGUF weights through Project Neo's kernels (MIT, (c) 2026 JahadTK): routed IQ2 / IQ3 experts on
+one card, and dense Q4_K / Q5_K / Q6_K / IQ4_XS matrices whose input is a multiple of 2,048 wide.
 
 Against ``moe_gguf`` on a P100 (IQ3_S, 8 of 256 experts): 115 -> 59 us for one row, 717 -> 344 us for
 8, 24.6 -> 8.5 ms for a 1,024-token prompt chunk. Writing is fp32 (error 3e-7 against 2e-4).
 
 Weights are rearranged in place at load (same size): all gates, then all ups, [2, E, I, K], in Neo's
 lane-sliced layouts, so no other kernel can read them (their type becomes ``TYPE0 + Neo's type``).
+
+Dense, 1 / 2 / 8 rows and 1,024 tokens: IQ4_XS 8192 x 2048 85 / 84 / 353 us and 4.6 ms -> 47 / 44 / 77 us
+and 3.8 ms; Q4_K 12288 x 2048 34 / 55 / 173 us and 6.8 ms -> 43 / 57 / 102 us and 5.5 ms.
 
 SGLANG_PASCAL_NEO_LIB: the built library; unset = off.
 """
@@ -42,6 +46,7 @@ def lib():
         w = [_I, _P, _L, _I, _P, _L, _I, _I]
         n.neo_moe_step.argtypes = w + [_P] * 12 + [_I] * 3 + [_P]
         n.neo_moe.argtypes = w + [_P] * 12 + [_I] * 3 + [_P]
+        n.neo_dense.argtypes = [_I, _P, _L, _L, _L, _P, _P, _P, _P, _I, _P]
         if n.neo_init() or n.neo_gemm_init(MAX_T):
             raise RuntimeError("Neo kernels: no VRAM for their scratch")
         _lib = n
@@ -70,6 +75,47 @@ def take_weights(w1: torch.Tensor, w2: torch.Tensor, t1: int, t2: int):
     if a1 <= 0 or a2 <= 0:
         raise RuntimeError(f"Neo kernels: types {t1} / {t2} could not be rearranged")
     return w1, w2, TYPE0 + a1, TYPE0 + a2
+
+
+_DENSE = {12: 144, 13: 176, 14: 210, 23: 136}  # bytes per 256 values
+_DENSE_MAX_ROWS = 100_000  # the LM head stays on its own kernel: as fast up to 2 rows
+
+
+def dense_type(quant_type) -> bool:
+    return 1100 < int(quant_type) < 1200
+
+
+def take_dense(w: torch.Tensor, quant_type: int):
+    """(w, type) rearranged row by row in place, or None."""
+    quant_type = int(quant_type)
+    if not enabled() or quant_type not in _DENSE or w.dim() != 2 or not w.is_cuda or not w.is_contiguous():
+        return None
+    k = w.shape[1] // _DENSE[quant_type] * 256
+    if w.shape[1] % _DENSE[quant_type] or k % 2048 or not 0 < w.shape[0] <= _DENSE_MAX_ROWS:
+        return None
+    a = lib().neo_repack(quant_type, _p(w), k, w.shape[0], _st(w.device))
+    if a <= 0:
+        raise RuntimeError(f"Neo kernels: dense type {quant_type} could not be rearranged")
+    return w, TYPE0 + a
+
+
+_DENSE_BYTES = {1112: 144, 1113: 176, 1114: 210, 1123: 136}
+
+
+def dense(x: torch.Tensor, w: torch.Tensor, quant_type: int) -> torch.Tensor:
+    """x [T, K] fp16 @ w.T -> [T, rows] fp16"""
+    n, dev, qt = lib(), x.device, int(quant_type)
+    rows, k = w.shape[0], w.shape[1] // _DENSE_BYTES[qt] * 256
+    x = x.contiguous()
+    y = torch.empty((x.shape[0], rows), dtype=x.dtype, device=dev)
+    for s in range(0, x.shape[0], MAX_T):
+        xs = x[s : s + MAX_T]
+        T = xs.shape[0]
+        xf = torch.empty((T, k), dtype=torch.float32, device=dev)
+        yf = torch.empty((T, rows), dtype=torch.float32, device=dev)
+        if n.neo_dense(qt - TYPE0, _p(w), w.shape[1], k, rows, _p(xs), _p(xf), _p(yf), _p(y[s:]), T, _st(dev)):
+            raise RuntimeError("Neo dense kernels failed (see stderr)")
+    return y
 
 
 def moe(x, w1, w2, topk_weights, topk_ids, type1: int, type2: int, out):

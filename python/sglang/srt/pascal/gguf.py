@@ -11,6 +11,7 @@ import os
 
 import torch
 
+from sglang.srt.pascal import neo
 from sglang.srt.pascal.moe_gguf import Q6R_DENSE_ROW, repack_q6k_dense
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as _k
 
@@ -21,10 +22,18 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
     offsets = getattr(qweight, "shard_offset_map", None)
     if getattr(qweight, "shard_id", None) and offsets:
         for idx, (start, end, size) in offsets.items():
+            new = neo.take_dense(qweight.data[start:end, :size], qtype.shard_weight_type.get(idx) or 0)
+            if new is not None:
+                qtype.shard_weight_type[idx] = new[1]
+                continue
             if qtype.shard_weight_type.get(idx) == _k.Q8_0:
                 region = qweight.data[start:end, :size]
                 region.copy_(_k.repack_q8_0(region))
                 qtype.shard_weight_type[idx] = _k.Q8_0R
+        return
+    new = neo.take_dense(qweight.data, qtype.weight_type)
+    if new is not None:
+        qtype.weight_type = new[1]
         return
     if qtype.weight_type == _k.Q8_0 and qweight.dim() == 2:
         qweight.data.copy_(_k.repack_q8_0(qweight.data))
@@ -45,6 +54,9 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
 def repack_matrix(w: torch.Tensor, qt: int):
     """(w, type) of one packed GGUF matrix in the Pascal layouts: Q8_0 -> Q8_0R, Q6_K rows of
     K = 2048 -> Q6R; other types unchanged."""
+    new = neo.take_dense(w, qt)
+    if new is not None:
+        return new
     if qt == _k.Q8_0 and w.dim() == 2:
         w.copy_(_k.repack_q8_0(w))
         return w, _k.Q8_0R

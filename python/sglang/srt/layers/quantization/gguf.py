@@ -216,6 +216,12 @@ def _is_pascal_gguf() -> bool:
     return is_pascal()
 
 
+def _pascal_neo() -> bool:
+    from sglang.srt.pascal import neo
+
+    return neo.enabled()
+
+
 def _pascal_split_repack(w: torch.Tensor, qt: int):
     """Q8_0 -> Q8_0R and K = 2048 Q6_K -> Q6R for a split group (as repack_linear_weights)."""
     from sglang.srt.pascal.gguf import repack_matrix
@@ -244,6 +250,10 @@ def fused_mul_mat_gguf(
                 return y
         return x @ qweight.T
     if _is_pascal_gguf():
+        from sglang.srt.pascal import neo
+
+        if neo.dense_type(qweight_type):
+            return neo.dense(x, qweight, qweight_type)
         # Pascal Triton kernels choose fused vs dequant+cuBLAS by batch size
         # and also take the load-time repacked Q8_0 layout (sglang.srt.pascal.gguf).
         return ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
@@ -337,9 +347,9 @@ def fused_moe_gguf(
         inactive = topk_ids < 0
     out_hidden_states = torch.empty_like(x)
     if qweight_type >= 1000:
-        from sglang.srt.pascal import neo_moe
+        from sglang.srt.pascal import neo
 
-        return neo_moe.moe(
+        return neo.moe(
             x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
         )
     if _is_pascal_gguf() and x.shape[0] <= 64:
@@ -580,7 +590,9 @@ class GGUFLinearMethod(LinearMethodBase):
                 # K-quant / Q8_0 shards only: the IQ lane-8 mat-vec over 4096 rows is slower than
                 # the fp16 merge (IQ4_XS q at M=1 58 vs 41 us; Q4_K-Q6_K 28-34 us)
                 and all(
-                    t in UNQUANTIZED_TYPES or t in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K, WeightType.Q8_0)
+                    t in UNQUANTIZED_TYPES
+                    or t in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K, WeightType.Q8_0)
+                    or (t == WeightType.IQ4_XS and _pascal_neo())
                     for t in layer.qweight_type.shard_weight_type.values()
                 )
             ):
@@ -804,11 +816,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 # 16-byte aligned Q6_K rows for the Pascal decode kernel (+12 B a row)
                 layer.w2_qweight.data = _pm.repack_q6k_down(layer.w2_qweight.data)
         if _is_pascal_gguf():
-            from sglang.srt.pascal import neo_moe
+            from sglang.srt.pascal import neo
 
-            if neo_moe.enabled() and not getattr(layer, "_pascal_host_experts", False):
+            if neo.enabled() and not getattr(layer, "_pascal_host_experts", False):
                 t1, t2 = layer.w13_qweight_type, layer.w2_qweight_type
-                new = neo_moe.take_weights(
+                new = neo.take_weights(
                     layer.w13_qweight.data, layer.w2_qweight.data, t1.weight_type, t2.weight_type
                 )
                 if new is not None:
