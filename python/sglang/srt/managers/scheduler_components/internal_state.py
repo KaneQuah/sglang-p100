@@ -38,6 +38,9 @@ class SchedulerInternalStateController:
     def __init__(self, scheduler: Scheduler, record_step_time: bool) -> None:
         self.scheduler = scheduler
         self.record_step_time = record_step_time
+        # Bounds for runtime updates of the prefill scheduling knobs.
+        self._launch_chunk = getattr(scheduler, "chunked_prefill_size", None)
+        self._launch_mixed_chunk = getattr(scheduler, "is_mixed_chunk", False)
 
     # ---------------------------------------------------------------- readback
 
@@ -190,6 +193,15 @@ class SchedulerInternalStateController:
             "pp_max_micro_batch_size": _UpdateHandler(
                 self._validate_pp_micro_batch_size, _override
             ),
+            "chunked_prefill_size": _UpdateHandler(
+                self._validate_chunked_prefill_size, self._apply_schedule_knob
+            ),
+            "enable_mixed_chunk": _UpdateHandler(
+                self._validate_enable_mixed_chunk, self._apply_schedule_knob
+            ),
+            "prefill_decode_interval": _UpdateHandler(
+                self._validate_prefill_decode_interval, self._apply_schedule_knob
+            ),
             "speculative_accept_threshold_single": _UpdateHandler(
                 self._validate_accept_threshold, self._apply_accept_threshold
             ),
@@ -211,6 +223,32 @@ class SchedulerInternalStateController:
                 f"Updating {key} to {value} is rejected because it is out of "
                 f"the valid range [1, {upper}]."
             )
+
+    def _validate_chunked_prefill_size(self, key: str, value: Any) -> None:
+        # Memory was sized for the launch chunk, so it is the upper bound.
+        launched, page = self._launch_chunk, self.scheduler.page_size
+        if launched is None or not page <= value <= launched or value % page:
+            raise UpdateRejected(
+                f"Updating {key} to {value} is rejected: it must be a multiple of "
+                f"{page} no larger than the launch value ({launched})."
+            )
+
+    def _validate_enable_mixed_chunk(self, key: str, value: Any) -> None:
+        if value not in (0, 1) or (value and not self._launch_mixed_chunk):
+            raise UpdateRejected(
+                f"Updating {key} to {value} is rejected: use 0 or 1, on a server "
+                "launched with --enable-mixed-chunk."
+            )
+
+    def _validate_prefill_decode_interval(self, key: str, value: Any) -> None:
+        if value < 0 or value != int(value):
+            raise UpdateRejected(f"{key} must be a non-negative integer, got {value}.")
+
+    def _apply_schedule_knob(self, key: str, value: Any) -> Dict[str, Any]:
+        value = bool(value) if key == "enable_mixed_chunk" else int(value)
+        attr = "is_mixed_chunk" if key == "enable_mixed_chunk" else key
+        setattr(self.scheduler, attr, value)
+        return {key: value}
 
     def _validate_accept_threshold(self, key: str, value: Any) -> None:
         # A relaxed threshold stops acceptance from sampling exactly from the
