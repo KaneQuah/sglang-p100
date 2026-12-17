@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -105,7 +106,8 @@ def gdn_step(
     return out
 
 
-_logged = False
+PREFILL = os.environ.get("SGLANG_PASCAL_GDN_PREFILL", "1") != "0"
+_logged = _logged_prompt = False
 _why_seen: set = set()
 
 
@@ -135,6 +137,71 @@ def _params(mod) -> tuple:
     return cached[1:]
 
 
+@cache_once
+def _prefill_module() -> Module:
+    return load_jit(
+        "gdn_prefill_pascal",
+        cuda_files=["attention/gdn_prefill_pascal.cuh"],
+        cuda_wrappers=[("run", "gdn_prefill_pascal")],
+    )
+
+
+def gdn_prefill(
+    qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, cu, slots, norm_w,
+    *, H: int, HV: int, eps: float, scale: float, snap=None, snap_slot=None, gate_silu=False, out_tiled=False,
+) -> torch.Tensor:
+    """[rows, HV*V] for prompts cu[n]..cu[n+1]; advances both states of slots[n] in place. With ``snap_slot[n]`` >= 0
+    the recurrent state after ``snap[n]`` tokens of sequence n is also written to that slot."""
+    rows, dev, N = qkvz.shape[0], qkvz.device, slots.shape[0]
+    if snap is None:
+        snap = snap_slot = torch.full((N,), -1, dtype=torch.int32, device=dev)
+    u = torch.empty((rows, (2 * H + HV) * 128), dtype=torch.float32, device=dev)
+    g = torch.empty((rows, HV, 2), dtype=torch.float32, device=dev)
+    out = torch.empty((rows, HV * 128), dtype=qkvz.dtype, device=dev)
+    _prefill_module().run(
+        qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, cu, slots, snap, snap_slot, norm_w, u, g, out,
+        N, H, HV, _CONV_DTYPE[conv_state.dtype], int(gate_silu), int(out_tiled), float(eps), float(scale),
+    )
+    return out
+
+
+def _prompt(mod, qkvz, ba, forward_batch, lab, md, conv, ssm, H, HV):
+    rows = qkvz.shape[0]
+    real = forward_batch.global_num_token_non_padded_cpu
+    if getattr(lab, "prefill_graph_metadata", None) is not None or (real is not None and real < rows):
+        return _why("prompt in a graph or with padded rows")
+    cu, slots = md.query_start_loc, md.mamba_cache_indices
+    track = md.has_mamba_track_mask
+    plan = getattr(md, "_pascal_snap", None)  # once a forward
+    if plan is None:
+        n = cu.shape[0] - 1
+        snap = torch.full((n,), -1, dtype=torch.int32, device=cu.device)
+        at = snap
+        if track and md.track_ssm_h_dst.numel():
+            at = md.track_chunk_idx.to(torch.int32) * lab.mamba_chunk_size
+            snap = snap.index_copy(0, md.track_ssm_h_batch_src, md.track_ssm_h_dst.to(torch.int32))
+        plan = md._pascal_snap = (cu.to(torch.int32), slots[:n].to(torch.int32), at, snap)
+    cu, slots, at, snap = plan
+    if track:
+        conv[md.conv_states_mask_indices] = qkvz[md.track_conv_indices, : conv.shape[1]].transpose(1, 2).to(conv.dtype)
+    conv_w, A_log, dt_bias, norm_w = _params(mod)
+    out = gdn_prefill(
+        qkvz, ba, conv, conv_w, A_log, dt_bias, ssm, cu, slots, norm_w,
+        H=H, HV=HV, eps=mod.norm.eps, scale=128**-0.5, snap=at, snap_slot=snap,
+        gate_silu=getattr(mod.norm, "activation", "swish") != "sigmoid",
+        out_tiled=bool(getattr(mod, "_shard_tiled", lambda: False)()),
+    )
+    if track and md.track_ssm_final_src.numel():
+        ssm[md.track_ssm_final_dst] = ssm[md.track_ssm_final_src]
+    global _logged_prompt
+    if not _logged_prompt:
+        _logged_prompt = True
+        from sglang.srt.utils.log_utils import rank0_log
+
+        rank0_log("Pascal GDN prompt kernels (SGLANG_PASCAL_GDN_PREFILL=0 to disable)")
+    return out
+
+
 def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     """Fused decode / verify GDN for a Qwen3.5-style GatedDeltaNet module.
 
@@ -143,7 +210,10 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     global _logged
     mode = forward_batch.forward_mode
     is_verify = mode.is_target_verify()
-    if not (mode.is_decode() or is_verify):
+    is_prompt = not is_verify and forward_batch.logical_forward_mode.is_extend()
+    if is_prompt and (not PREFILL or is_in_prefill_graph_scope()):
+        return None
+    if not (mode.is_decode() or is_verify or is_prompt):
         return None
     if not (isinstance(qkvz, torch.Tensor) and isinstance(ba, torch.Tensor)):
         return _why("tuple projections")
@@ -192,6 +262,8 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     ):
         return _why(f"state pool ssm {ssm.dtype} {tuple(ssm.shape)} conv {conv.dtype} {tuple(conv.shape)}")
     cache_indices = md.mamba_cache_indices
+    if is_prompt:
+        return _prompt(mod, qkvz, ba, forward_batch, lab, md, conv, ssm, H, HV)
     T = 1
     inter = inter_idx = iconv = None
     tuples = None

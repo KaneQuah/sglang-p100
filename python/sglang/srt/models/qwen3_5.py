@@ -206,7 +206,7 @@ _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
 _pascal_gdn_step = None
-_f32_projections = contextlib.nullcontext  # Pascal, one card: projections of a writing step stay in fp32
+_f32_projections = lambda *_: contextlib.nullcontext()  # Pascal, one card: projections of a writing step stay in fp32
 if _is_cuda:
     from sglang.srt.pascal import is_pascal as _is_pascal
 
@@ -1035,7 +1035,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
-        with _f32_projections(self.attn_tp_size == 1):
+        with _f32_projections(self.attn_tp_size == 1, True):
             projected_states_qkvz, projected_states_ba = self._forward_input_proj(
                 hidden_states
             )

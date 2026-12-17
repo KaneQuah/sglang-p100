@@ -108,16 +108,16 @@ def take_dense(w: torch.Tensor, quant_type: int):
 _DENSE_BYTES = {1112: 144, 1113: 176, 1114: 210, 1123: 136}
 
 
-_f32_out = False
+_f32_out = 0  # rows up to which dense() answers in fp32
 
 
 @contextlib.contextmanager
-def f32_out(on: bool = True):
+def f32_out(on: bool = True, prompt: bool = False):
     """Inside, ``dense`` returns a writing step's output in fp32: no conversion, for a reader that takes both.
     Up to 8 rows of a split matrix (K > 2048) come back as [parts, T, rows], for the reader to add up over parts:
-    a launch less. The hyper-connection's combine does; ``whole`` for others."""
+    a launch less. The hyper-connection's combine does; ``whole`` for others. ``prompt``: a prompt's output too."""
     global _f32_out
-    old, _f32_out = _f32_out, on and enabled()
+    old, _f32_out = _f32_out, (MAX_T if prompt else STEP_T) if on and enabled() else 0
     try:
         yield
     finally:
@@ -134,9 +134,9 @@ def dense(x: torch.Tensor, w: torch.Tensor, quant_type: int) -> torch.Tensor:
     rows, k = w.shape[0], w.shape[1] // _DENSE_BYTES[qt] * 256
     f32 = lambda *s: torch.empty(s, dtype=torch.float32, device=dev)  # noqa: E731
     x, x32 = x.contiguous(), x if x.dtype == torch.float32 else getattr(x, "_f32", None)
-    if x.shape[0] > STEP_T:
+    if x.shape[0] > MAX_T:
         x, x32 = x.half(), None
-    keep = _f32_out and x.shape[0] <= STEP_T
+    keep = x.shape[0] <= _f32_out
     if keep and PARTS and 0 < x.shape[0] <= 8 and k > 2048:
         T = x.shape[0]
         xf, y = f32(T, k) if x32 is None else x32, f32(k // 2048, T, rows)
