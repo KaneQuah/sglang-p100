@@ -5,7 +5,8 @@
 // depthwise conv with the saved state, silu, the state window of every token, the add to the residual):
 //   g = key_n . query_n / sqrt(H);  a = sigmoid(sign(g) sqrt(max(|g|, 1e-6)));  v = a value;  x = norm(v)
 //   out = hidden + valid (v + silu(sum_j w[j] in[t + dil j])),  in = [state (S columns), x of the request's tokens]
-// One CTA per request and hyper-connection branch, 8 channels a thread; everything between loads and stores is fp32.
+// PARTS CTAs per request and hyper-connection branch: each sums the whole branch (cheap) and finishes its 256
+// channels, one a thread. Everything between loads and stores is fp32.
 
 #include <sgl_kernel/tensor.h>
 
@@ -19,7 +20,7 @@
 namespace sglang {
 namespace ple_step_pascal {
 
-constexpr int H = 2048, HC = 4, KW = 4, DIL = 3, S = (KW - 1) * DIL, NT = 256;
+constexpr int H = 2048, HC = 4, KW = 4, DIL = 3, S = (KW - 1) * DIL, NT = 256, PARTS = H / NT;
 
 __device__ __forceinline__ void load8(const __half* p, float (&f)[8]) {
   const uint4 u = __ldg(reinterpret_cast<const uint4*>(p));
@@ -49,25 +50,25 @@ __global__ void __launch_bounds__(NT) step_kernel(
     const float* __restrict__ w, const St* __restrict__ state, const int64_t* __restrict__ slots,
     const bool* __restrict__ valid, St* __restrict__ inter, const int* __restrict__ inter_idx, int64_t inter_s0,
     __half* __restrict__ out, float eps) {
-  const int c = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int c = blockIdx.x / PARTS, r = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int ch0 = c * H + tid * 8;
   __shared__ float sm[NT / 32][4 * W];
-  float v[W][8], sum[4 * W], wk[8], wq[8];
+  float sum[4 * W], wk[8], wq[8];
   load8(w + ch0, wk);
   load8(w + HC * H + ch0, wq);
 #pragma unroll
   for (int t = 0; t < W; ++t) {
     const int64_t tok = (int64_t)r * W + t;
-    float k[8], q[8];
+    float k[8], q[8], v[8];
     load8(key + tok * HC * H + ch0, k);
     load8(hid + tok * HC * H + ch0, q);
-    load8(val + tok * H + tid * 8, v[t]);
+    load8(val + tok * H + tid * 8, v);
     float kk = 0.f, qq = 0.f, vv = 0.f, kq = 0.f;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       kk += k[e] * k[e];
       qq += q[e] * q[e];
-      vv += v[t][e] * v[t][e];
+      vv += v[e] * v[e];
       kq += (k[e] * wk[e]) * (q[e] * wq[e]);
     }
     sum[4 * t] = kk;
@@ -96,38 +97,29 @@ __global__ void __launch_bounds__(NT) step_kernel(
     rn[t] = a[t] * rsqrtf(a[t] * a[t] * s[2] / H + eps);
   }
   const int64_t slot = slots[r], ir = inter_idx ? inter_idx[r] : r;
-  const St* st = state + (slot * HC * H + ch0) * S;
-  float wv[8], o[W][8];
-  load8(w + 2 * HC * H + ch0, wv);
+  const int i = (blockIdx.x % PARTS) * NT + tid, ch = c * H + i;
+  const St* st = state + (slot * HC * H + ch) * S;
+  const float wv = w[2 * HC * H + ch];
+  float in[S + W], v[W];
 #pragma unroll
-  for (int e = 0; e < 8; ++e) {
-    float in[S + W];
-#pragma unroll
-    for (int j = 0; j < S; ++j) in[j] = to_f(st[e * S + j]);
-#pragma unroll
-    for (int t = 0; t < W; ++t) in[S + t] = v[t][e] * rn[t] * wv[e];
-    const float4 cw = __ldg(reinterpret_cast<const float4*>(w + 3 * HC * H) + ch0 + e);
-#pragma unroll
-    for (int t = 0; t < W; ++t) {
-      const float y = cw.x * in[t] + cw.y * in[t + DIL] + cw.z * in[t + 2 * DIL] + cw.w * in[t + 3 * DIL];
-      const bool ok = valid[r * W + t];
-      o[t][e] = ok ? a[t] * v[t][e] + y / (1.f + __expf(-y)) : 0.f;
-      if (inter) {
-        St* d = inter + ir * inter_s0 + ((int64_t)t * HC * H + ch0 + e) * S;
-#pragma unroll
-        for (int j = 0; j < S; ++j) put(d + j, ok ? in[t + 1 + j] : 0.f);
-      }
-    }
-  }
+  for (int j = 0; j < S; ++j) in[j] = to_f(st[j]);
 #pragma unroll
   for (int t = 0; t < W; ++t) {
-    const int64_t at = ((int64_t)r * W + t) * HC * H + ch0;
-    float q[8];
-    load8(hid + at, q);
-    __align__(16) __half2 h[4];
+    v[t] = __half2float(val[((int64_t)r * W + t) * H + i]);
+    in[S + t] = v[t] * rn[t] * wv;
+  }
+  const float4 cw = __ldg(reinterpret_cast<const float4*>(w + 3 * HC * H) + ch);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) h[i] = __floats2half2_rn(q[2 * i] + o[t][2 * i], q[2 * i + 1] + o[t][2 * i + 1]);
-    *reinterpret_cast<uint4*>(out + at) = *reinterpret_cast<const uint4*>(h);
+  for (int t = 0; t < W; ++t) {
+    const int64_t tok = (int64_t)r * W + t, at = tok * HC * H + ch;
+    const float y = cw.x * in[t] + cw.y * in[t + DIL] + cw.z * in[t + 2 * DIL] + cw.w * in[t + 3 * DIL];
+    const bool ok = valid[tok];
+    out[at] = __float2half_rn(__half2float(hid[at]) + (ok ? a[t] * v[t] + y / (1.f + __expf(-y)) : 0.f));
+    if (inter) {
+      St* d = inter + ir * inter_s0 + ((int64_t)t * HC * H + ch) * S;
+#pragma unroll
+      for (int j = 0; j < S; ++j) put(d + j, ok ? in[t + 1 + j] : 0.f);
+    }
   }
 }
 
@@ -148,7 +140,7 @@ inline void ple_step_pascal_run(
       valid.numel() == R * W && state.size(1) == HC * H && state.size(2) == S);
   const auto stream = LaunchKernel::resolve_device(key.device());
 #define PLE_RUN(w_, St)                                                                                          \
-  step_kernel<w_, St><<<dim3(HC, R), NT, 0, stream>>>(                                                           \
+  step_kernel<w_, St><<<dim3(HC * PARTS, R), NT, 0, stream>>>(                                                           \
       static_cast<const __half*>(key.data_ptr()), static_cast<const __half*>(hidden.data_ptr()),                 \
       static_cast<const __half*>(value.data_ptr()), static_cast<const float*>(w.data_ptr()),                     \
       static_cast<const St*>(state.data_ptr()), static_cast<const int64_t*>(slots.data_ptr()),                   \
