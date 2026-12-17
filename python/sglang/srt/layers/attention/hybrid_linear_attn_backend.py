@@ -1727,10 +1727,10 @@ def _reconstruct_ssm_from_tuples(
         u_cache,
         k_cache,
         g_cache,
-        pool_indices.to(torch.int64),
-        dest_indices.to(torch.int64),
-        cache_indices.to(torch.int64),
-        step_indices.to(torch.int32),
+        *(
+            t if t.dtype in (torch.int32, torch.int64) else t.to(torch.int64)
+            for t in (pool_indices, dest_indices, cache_indices, step_indices)
+        ),
         V,
         K,
         ssm_states.shape[1],
@@ -2429,6 +2429,18 @@ def commit_ple_states_after_verify(
         )
 
     ngram_pool = router.part_view(NGRAM_PART)
+    if src_indices_raw is None and len(state_pairs) == 1:
+        from sglang.srt.pascal import ple_step
+
+        if ple_step.commit(
+            short_conv_pool,
+            ngram_pool,
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+        ):
+            return
     if (
         ngram_pool is not None
         and ngram_pool.context is not None

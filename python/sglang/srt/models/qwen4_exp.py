@@ -251,6 +251,7 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
     intermediate_state_indices: torch.Tensor | None = None
+    context_stored: bool = False  # the per-token contexts are in the pool already
 
 
 class _BreakablePLEBatch:
@@ -342,6 +343,10 @@ def _prepare_ple_batch(
     physical_tokens = input_ids.shape[0]
     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
     tokens = input_ids[:processed_tokens]
+    if mode.is_target_verify() and ngram_size == 3 and not pp_spec_stable_rows_enabled():
+        batch = _pascal_verify_batch(forward_batch, mode, tokens, physical_tokens, ngram_eos_token_id)
+        if batch is not None:
+            return batch
     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
     packed_query_start_loc = None
 
@@ -488,10 +493,57 @@ def _prepare_ple_batch(
     )
 
 
+def _pascal_verify_batch(forward_batch, mode, tokens, physical_tokens, eos) -> Optional[_PLEBatch]:
+    """``_prepare_ple_batch`` of a verify step in one launch, or None."""
+    from sglang.srt.pascal import ple_step
+
+    W, T = int(forward_batch.spec_info.draft_token_num), tokens.shape[0]
+    if not ple_step._enabled() or W <= 0 or T % W:
+        return None
+    router = get_token_to_kv_pool().layer_router
+    router.wait_for_part(NGRAM_PART)
+    out = ple_step.prep(
+        tokens,
+        forward_batch.extend_seq_lens if forward_batch.forward_mode.is_target_verify() else None,
+        get_attn_backend().forward_state_slots(T // W, None).working,
+        forward_batch.out_cache_loc,
+        router.part_view(NGRAM_PART),
+        W,
+        eos,
+    )
+    if out is None:
+        return None
+    lengths, valid_rows, req_indices, token_offsets, valid_tokens, state_indices, context, windows = out
+    batch = _PLEBatch(
+        mode=mode,
+        use_decode_fast_path=False,
+        physical_tokens=physical_tokens,
+        processed_tokens=T,
+        lengths=lengths,
+        valid_rows=valid_rows,
+        tokens_per_seq=W,
+        req_indices=req_indices,
+        token_offsets=token_offsets,
+        valid_tokens=valid_tokens,
+        state_indices=state_indices,
+        query_start_loc=None,
+        ngram_context=context,
+        ngram_eos_token_id=eos,
+        context_stored=True,
+    )
+    get_req_to_token_pool().ple_window_cache = (batch, windows, None)
+    return batch
+
+
 def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -> None:
     """Commit the shared N-gram history after every PLE layer consumed it."""
 
-    if batch is None or batch.ngram_context is None or not batch.processed_tokens:
+    if (
+        batch is None
+        or batch.ngram_context is None
+        or not batch.processed_tokens
+        or batch.context_stored
+    ):
         return
 
     ngram = get_token_to_kv_pool().layer_router.part_view(NGRAM_PART)

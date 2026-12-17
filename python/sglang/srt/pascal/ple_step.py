@@ -76,3 +76,61 @@ def step(ple, hidden, embeddings, batch, state: torch.Tensor, inter: Optional[to
         batch.tokens_per_seq, ple.norm_key.eps, _TYPES[state.dtype],
     )
     return out
+
+
+# ---- bookkeeping around the step (kernels/jit/csrc/mamba/ple_glue_pascal.cuh) ----
+
+
+@cache_once
+def _glue():
+    return load_jit(
+        "ple_glue_pascal",
+        cuda_files=["mamba/ple_glue_pascal.cuh"],
+        cuda_wrappers=[("prep", "ple_prep_pascal"), ("commit", "ple_commit_pascal")],
+    )
+
+
+_INTS = (torch.int32, torch.int64)
+
+
+def _opt(t: Optional[torch.Tensor], n: int, like: torch.Tensor) -> torch.Tensor:
+    return like.new_empty(0) if t is None else t.reshape(-1)[:n].contiguous()
+
+
+def prep(tokens, lens, slots, loc, ngram, W: int, eos: int):
+    """The verify step's layout: (lengths, valid_rows, req_indices, token_offsets, valid_tokens, state_indices,
+    context [R, 2 + W], windows [T, 3]), with every token's context stored in the pool; None: not applicable."""
+    h, inter = ngram.context, ngram.intermediate_context
+    T, dev = tokens.shape[0], tokens.device
+    if not (_enabled() and T and W <= 16 and inter is not None and h.shape[1] == 2 and h.is_contiguous()):
+        return None
+    R = T // W
+    if inter.shape[0] < R or inter.shape[1] < W or not inter.is_contiguous():
+        return None
+    args = tokens.contiguous(), _opt(lens, R, tokens), slots[:R].contiguous(), _opt(loc, T, tokens)
+    if any(a.dtype not in _INTS for a in args):
+        return None
+    i64 = lambda *s: torch.empty(s, dtype=torch.int64, device=dev)  # noqa: E731
+    flag = lambda n: torch.empty(n, dtype=torch.bool, device=dev)  # noqa: E731
+    req, off, ln, slot, ctx, win, rows, toks = i64(T), i64(T), i64(R), i64(R), i64(R, 2 + W), i64(T, 3), flag(R), flag(T)
+    _glue().prep(*args, h, req, off, ln, slot, ctx, win, rows, toks, inter, inter.stride(0), int(eos), W)
+    return ln, rows, req, off, toks, slot, ctx, win
+
+
+def commit(conv, ngram, dst, steps, dst2, steps2) -> bool:
+    """The accepted token's conv window and context into slot ``dst`` (and ``dst2``), or False."""
+    if not _enabled() or conv is None or ngram is None or conv.conv_state is None or ngram.context is None:
+        return False
+    s, i, c, ci = conv.conv_state, conv.intermediate_conv_state, ngram.context, ngram.intermediate_context
+    if i is None or ci is None or c.shape[1] != 2 or not all(t.is_contiguous() for t in (s, i, c, ci)):
+        return False
+    if s.dtype != i.dtype or s.shape[2] * s.shape[3] * s.element_size() % 16 or ci.shape[:2] != i.shape[1:3]:
+        return False
+    if c.shape[0] != s.shape[1] or (dst2 is None) != (steps2 is None):
+        return False
+    args = [dst, steps, steps.new_empty(0) if dst2 is None else dst2, steps.new_empty(0) if steps2 is None else steps2]
+    if any(a.dtype not in _INTS or not a.is_cuda for a in args):
+        return False
+    if steps.numel():
+        _glue().commit(s, i, c, ci, *(a.contiguous() for a in args))
+    return True
