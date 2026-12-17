@@ -33,12 +33,15 @@ __device__ __forceinline__ float2 h2f(unsigned u) {
   return __half22float2(*reinterpret_cast<const __half2*>(&u));
 }
 
-// one query row (all 8 heads of its KV head) a CTA
+__device__ __forceinline__ float i8(unsigned w, int i) { return (float)((int)(w << (24 - 8 * i)) >> 24); }
+
+// one query row (all 8 heads of its KV head) a CTA. Q8: k / v are q8_0 rows, 256 int8 with a scale per 32 in ksc / vsc
+template <bool Q8>
 __global__ void __launch_bounds__(256, 2) spf_kernel(
     const __half* __restrict__ q, long qs0, const __half* __restrict__ k, const __half* __restrict__ v,
     long ks0, long vs0, const int* __restrict__ idx, long is0, long is1, const int* __restrict__ cu_q,
     const int* __restrict__ cu_k, const int* __restrict__ kv_lens, int nb, int topk, __half* __restrict__ out,
-    long os0, float scale) {
+    long os0, float scale, const __half* __restrict__ ksc, const __half* __restrict__ vsc) {
   constexpr int TK = 32, H = 8, D = 256;
   const int row = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
   int lo = 0, hi = nb - 1;
@@ -74,10 +77,23 @@ __global__ void __launch_bounds__(256, 2) spf_kernel(
   const int vkey = tid >> 3, vch = (tid & 7) * 32;  // V loader: key, first dim
   uint4 kr[4], vr[4];
   int tok, vtok;
+  float kz = 1.f, vz = 1.f;
   auto load = [&](int j0) {
     tok = j0 + lane < lim ? __ldg(irow + (long)(j0 + lane) * is1) : -1;
     vtok = j0 + vkey < lim ? __ldg(irow + (long)(j0 + vkey) * is1) : -1;
     const uint4 z = make_uint4(0, 0, 0, 0);
+    if (Q8) {
+      const uint4* kp = reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(k) + (kb + tok) * D + 32 * w);
+      const uint4* vp = reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(v) + (kb + vtok) * D + vch);
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        kr[u] = tok >= 0 ? __ldg(kp + u) : z;
+        vr[u] = vtok >= 0 ? __ldg(vp + u) : z;
+      }
+      kz = tok >= 0 ? __half2float(ksc[(kb + tok) * 8 + w]) : 0.f;
+      vz = vtok >= 0 ? __half2float(vsc[(kb + vtok) * 8 + (tid & 7)]) : 0.f;
+      return;
+    }
     const uint4* kp = reinterpret_cast<const uint4*>(k + (kb + tok) * ks0 + 32 * w);
     const uint4* vp = reinterpret_cast<const uint4*>(v + (kb + vtok) * vs0 + vch);
 #pragma unroll
@@ -95,19 +111,26 @@ __global__ void __launch_bounds__(256, 2) spf_kernel(
     const uint4 kc[4] = {kr[0], kr[1], kr[2], kr[3]};
     const uint4 vc[4] = {vr[0], vr[1], vr[2], vr[3]};
     const int ctok = tok;
+    const float ckz = kz, cvz = vz;
     if (j0 + TK < lim) load(j0 + TK);
     float sp[H];
 #pragma unroll
     for (int h = 0; h < H; ++h) sp[h] = 0.f;
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      const unsigned* p = reinterpret_cast<const unsigned*>(&kc[u]);
+      const unsigned* p = reinterpret_cast<const unsigned*>(&kc[Q8 ? u >> 1 : u]);
       float kf[8];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const float2 f = h2f(p[i]);
-        kf[2 * i] = f.x;
-        kf[2 * i + 1] = f.y;
+        if (Q8) {
+          const unsigned b = p[2 * (u & 1) + (i >> 1)];
+          kf[2 * i] = i8(b, 2 * (i & 1));
+          kf[2 * i + 1] = i8(b, 2 * (i & 1) + 1);
+        } else {
+          const float2 f = h2f(p[i]);
+          kf[2 * i] = f.x;
+          kf[2 * i + 1] = f.y;
+        }
       }
 #pragma unroll
       for (int h = 0; h < H; ++h) {
@@ -125,7 +148,7 @@ __global__ void __launch_bounds__(256, 2) spf_kernel(
     }
     __syncthreads();  // previous tile's V (aliases ps) is read
 #pragma unroll
-    for (int h = 0; h < H; ++h) ps[w][h][lane] = sp[h];
+    for (int h = 0; h < H; ++h) ps[w][h][lane] = Q8 ? sp[h] * ckz : sp[h];
     __syncthreads();
     {  // warp w: head w's scores and online softmax
       float s = 0.f;
@@ -150,7 +173,17 @@ __global__ void __launch_bounds__(256, 2) spf_kernel(
     {
       uint4* vd = reinterpret_cast<uint4*>(&vsh[vkey][vch]);
 #pragma unroll
-      for (int u = 0; u < 4; ++u) vd[u] = vc[u];
+      for (int u = 0; u < 4; ++u) {
+        if (Q8) {
+          const unsigned* p = reinterpret_cast<const unsigned*>(&vc[u >> 1]) + 2 * (u & 1);
+          __half2* d = reinterpret_cast<__half2*>(vd + u);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            d[i] = __floats2half2_rn(i8(p[i >> 1], 2 * (i & 1)) * cvz, i8(p[i >> 1], 2 * (i & 1) + 1) * cvz);
+        } else {
+          vd[u] = vc[u];
+        }
+      }
     }
     __syncthreads();
     {
@@ -194,15 +227,33 @@ bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Te
   if (R == 0) return true;
   if (nb < 1) return false;
   auto st = at::cuda::getCurrentCUDAStream();
-  spf_kernel<<<R, 256, 0, st>>>(reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
+  spf_kernel<false><<<R, 256, 0, st>>>(reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
       reinterpret_cast<const __half*>(k.data_ptr()), reinterpret_cast<const __half*>(v.data_ptr()), k.stride(0), v.stride(0),
       idx.data_ptr<int>(), idx.stride(0), idx.stride(-1), cu_q.data_ptr<int>(), has_cu_k ? cu_k.data_ptr<int>() : nullptr,
-      kv_lens.data_ptr<int>(), nb, topk, reinterpret_cast<__half*>(out.data_ptr()), out.stride(0), (float)scale);
+      kv_lens.data_ptr<int>(), nb, topk, reinterpret_cast<__half*>(out.data_ptr()), out.stride(0), (float)scale, nullptr, nullptr);
   return true;
+}
+
+// pack: K [total, 256] int8, V, K scales [total, 8] fp16, V scales (kernels/jit/csrc/attention/hot_attn_pascal.cuh)
+void sparse_prefill_q8(torch::Tensor q, torch::Tensor pack, int64_t total, torch::Tensor idx, torch::Tensor cu_q,
+                       torch::Tensor cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale) {
+  TORCH_CHECK(q.scalar_type() == at::kHalf && q.dim() == 3 && q.size(1) == 8 && q.size(2) == 256 && q.stride(2) == 1 && q.stride(1) == 256);
+  TORCH_CHECK(q.stride(0) % 8 == 0 && idx.scalar_type() == at::kInt && cu_q.scalar_type() == at::kInt && cu_k.scalar_type() == at::kInt);
+  TORCH_CHECK(kv_lens.scalar_type() == at::kInt && pack.numel() >= total * 544 && out.stride(2) == 1 && out.stride(1) == 256);
+  const int R = q.size(0);
+  if (R == 0) return;
+  auto st = at::cuda::getCurrentCUDAStream();
+  char* p = reinterpret_cast<char*>(pack.data_ptr());
+  spf_kernel<true><<<R, 256, 0, st>>>(reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
+      reinterpret_cast<const __half*>(p), reinterpret_cast<const __half*>(p + total * 256), 0, 0,
+      idx.data_ptr<int>(), idx.stride(0), idx.stride(-1), cu_q.data_ptr<int>(), cu_k.data_ptr<int>(),
+      kv_lens.data_ptr<int>(), (int)cu_q.size(0) - 1, (int)idx.size(-1), reinterpret_cast<__half*>(out.data_ptr()), out.stride(0),
+      (float)scale, reinterpret_cast<const __half*>(p + total * 512), reinterpret_cast<const __half*>(p + total * 528));
 }
 """
 
-_CPP = """bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, bool has_cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale);"""
+_CPP = """bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, bool has_cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale);
+void sparse_prefill_q8(torch::Tensor q, torch::Tensor pack, int64_t total, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale);"""
 
 _mod = None
 _failed = False
@@ -218,10 +269,10 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_sparse_prefill_v1_sm{major}{minor}",
+            name=f"sglang_pascal_sparse_prefill_v2_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
-            functions=["sparse_prefill"],
+            functions=["sparse_prefill", "sparse_prefill_q8"],
             extra_cuda_cflags=["-O3", "--use_fast_math", "-Xptxas", "-v"] if os.environ.get("SPF_VERBOSE") else ["-O3", "--use_fast_math"],
             verbose=bool(os.environ.get("SPF_VERBOSE")),
         )
@@ -260,3 +311,11 @@ def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
         ):
             return None
     return out
+
+
+def sparse_prefill_q8(q, pack, total, indices, cu_q, cu_k, kv_lens, scale, out):
+    """One KV head and its 8 query heads over the q8_0 rows of kv_hot.HotKVCache.pack."""
+    i32 = torch.int32
+    _load().sparse_prefill_q8(
+        q, pack, total, indices.to(i32), cu_q.to(i32), cu_k.to(i32), kv_lens.to(i32), out, float(scale) * 1.4426950408889634
+    )

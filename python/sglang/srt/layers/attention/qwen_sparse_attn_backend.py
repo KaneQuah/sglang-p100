@@ -2147,10 +2147,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Pack and attend one KV head after the other: half the scratch of packing both. The
         scratch grows with the context, so its size is rounded up: a freed block then serves the
         next chunks too, instead of every chunk needing a slightly larger one."""
-        from sglang.srt.pascal.sparse_prefill import sparse_prefill
+        from sglang.srt.pascal.sparse_prefill import sparse_prefill, sparse_prefill_q8
 
         total, dim, heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1]
-        one = (total * dim * q.element_size() + 255) // 256 * 256
+        hot = self._hot if self._hot is not None and layer.layer_id in self._hot.layers and dim == 256 else None
+        one = (total * (272 if hot else dim * q.element_size()) + 255) // 256 * 256
         step = 16 << 20
         size = (2 * one + step - 1) // step * step
         if size > _PACK_MAX_BYTES:
@@ -2163,6 +2164,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         out = torch.empty_like(q)
         for g in range(heads):
             kv, h = slice(g, g + 1), slice(8 * g, 8 * g + 8)
+            if hot:  # rows from the cache in VRAM, only the ones it has no room for from host RAM
+                q_ = q.contiguous()[:, h]
+                hot.pack(layer.layer_id, k_cache, v_cache, req_to_token, req_indices, cu_k, total, g, scratch)
+                sparse_prefill_q8(q_, scratch, total, indices, cu_q, cu_k, kv_lens, layer.scaling, out[:, h])
+                continue
             packed_k, packed_v = pack_qsa_prefill_kv(
                 k=k_cache[:, kv], v=v_cache[:, kv], req_to_token=req_to_token, req_indices=req_indices,
                 cu_k=cu_k, total_k=total, max_k=max_seqlen, output_dtype=q.dtype, out=scratch,

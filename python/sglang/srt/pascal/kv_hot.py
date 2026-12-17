@@ -8,12 +8,18 @@ CLOCK cache hit 99.8 / 95.0 / 92.1% at 32k / 128k / 512k context (Qwen4 IQ3_S,
 One cache per full-attention layer, shared by all requests, 8-way set associative,
 keyed by the pool slot (``set = slot % nsets``). Each decode step:
 
-  1. ``put``: K/V written this step (slots out_cache_loc) replace what the cache held
-     for those slots, so a slot handed to a new token never serves stale K/V. Prompt
-     chunks only drop the slots (``invalidate``).
+  1. ``put``: K/V written this step (slots out_cache_loc), a prompt's too, replace what the
+     cache held for those slots, so a slot handed to a new token never serves stale K/V.
   2. ``attend`` (kernels/jit/csrc/attention/hot_attn_pascal.cuh), three launches: look up
      every selected token; copy the misses from host RAM over the least recently used
      lines that this step does not read; attend with K / V read in place.
+
+A prompt chunk attends to all of its requests' tokens (``pack``): rows come from the cache and only
+the ones it has no room for cross PCIe. Reading them all from host RAM for every 1,024-token chunk
+took 190 ms of a 1.4 s step at 50k tokens (PCIe Gen2).
+
+Lines are q8_0: int8 and an fp16 scale per 32 values, 1,096 bytes a token and layer (Qwen4: 2 KV heads of 256)
+instead of 2,056. The pool in host RAM stays fp16.
 
 Every step is a fixed set of launches on fixed tensors (CUDA-graph capturable), and
 stream order is the only synchronisation needed.
@@ -22,10 +28,8 @@ Env: SGLANG_PASCAL_KV_HOT=0 disables it; SGLANG_PASCAL_KV_HOT_TOKENS lines per
 running request per layer (default 32768). Memory is fitted when the cache is
 allocated (``plan``), from the VRAM free then: first the prefill chunk is halved
 (down to 2048) until its activations (~190 KB a token) plus decode graphs fit 70% of
-free VRAM; then the cache takes what is left after 1.25 GiB for the QSA prefill pack,
-and never less than half of what is left (SGLANG_PASCAL_KV_HOT_PACK_GB sets that 1.25; 0 = all of it).
-The pack is carved from a host-expert staging slot when it fits one (the shared prefill
-arena, see host_experts), so the reserve is reduced by one slot's size.
+free VRAM; then the cache takes what is left after the scratch of ``pack`` (544 B a context token;
+SGLANG_PASCAL_KV_HOT_PACK_GB sets it), and never less than half of what is left.
 A cache smaller than asked for logs a warning; SGLANG_PASCAL_KV_HOT_STRICT=1 makes it an error.
 """
 
@@ -63,22 +67,30 @@ def free_vram_bytes(device=None) -> int:
     return int(free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
 
 
-GRAPHS_BYTES = int(0.35 * (1 << 30))  # decode CUDA graphs and their scratch
+GRAPHS_BYTES = int(0.3 * (1 << 30))  # decode CUDA graphs and their scratch
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
-# QSA prefill pack (SGLANG_QSA_PACK_MAX_GB 1) + margin. SGLANG_PASCAL_KV_HOT_PACK_GB=0 gives the
-# cache all of what is left instead (the pack then reads selected K/V in place when VRAM is short):
-# for a VRAM-tight single card whose freed bytes should go to weights, not to pack room.
-PACK_BYTES = int(float(os.environ.get("SGLANG_PASCAL_KV_HOT_PACK_GB", "1.25")) * (1 << 30))
+PACK_TOKEN = 544  # ``pack`` scratch: one KV head of every token of a request, q8_0
 
 
-def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: int, arena: int = 0):
+def pack_bytes() -> int:
+    """VRAM kept for the scratch of ``pack``: one context, or SGLANG_PASCAL_KV_HOT_PACK_GB."""
+    gb = os.environ.get("SGLANG_PASCAL_KV_HOT_PACK_GB")
+    if gb:
+        return int(float(gb) * (1 << 30))
+    from sglang.srt.runtime_context import get_server_args
+
+    ctx = getattr(get_server_args(), "context_length", None) or 131072
+    return ctx * PACK_TOKEN + (32 << 20)
+
+
+def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: int, arena: int = 0, pack: int = 0):
     """(chunk, lines per layer) that fit ``free`` bytes of VRAM. ``arena``: bytes of the
     prefill arena (already allocated, so not in ``free``) the QSA pack can use."""
     if chunk and chunk > 0:
         while chunk > 2048 and GRAPHS_BYTES + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
             chunk //= 2
     left = free - GRAPHS_BYTES - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN
-    reserve = max(PACK_BYTES - arena, 0)
+    reserve = max(pack - arena, 0)
     budget = max(left - reserve, left * 0.5 if reserve else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
     return chunk, max(WAYS, min(wanted_lines, fit) // WAYS * WAYS)
@@ -104,19 +116,29 @@ def _module():
     return load_jit(
         "hot_attn_pascal",
         cuda_files=["attention/hot_attn_pascal.cuh"],
-        cuda_wrappers=[("run", "hot_attn_pascal_run"), ("put", "hot_put_pascal_run")],
+        cuda_wrappers=[("run", "hot_attn_pascal_run"), ("put", "hot_put_pascal_run"), ("pack", "hot_pack_pascal_run")],
     )
 
 
 class _Layer:
-    def __init__(self, lines, heads, dim, dtype, device):
+    def __init__(self, lines, heads, dim, device):
         self.nsets = lines // WAYS
         n = self.nsets * WAYS
-        self.k = torch.zeros((n, heads, dim), dtype=dtype, device=device)
-        self.v = torch.zeros((n, heads, dim), dtype=dtype, device=device)
+        self.k, self.v = (torch.zeros((n, heads, dim), dtype=torch.int8, device=device) for _ in "kv")
+        self.ks, self.vs = (torch.zeros((n, heads, dim // 32), dtype=torch.float16, device=device) for _ in "kv")
         self.tags = torch.full((n,), -1, dtype=torch.int32, device=device)
         self.stamp = torch.zeros((n,), dtype=torch.int32, device=device)  # step of the last read
         self.clock = torch.ones((1,), dtype=torch.int32, device=device)
+        self.lock = torch.zeros((self.nsets,), dtype=torch.int32, device=device)
+        self.rows = (self.k, self.v, self.ks, self.vs)
+        self.state = (self.tags, self.stamp, self.clock)
+
+
+def line_bytes(heads: int, dim: int) -> int:
+    return 2 * heads * (dim + dim // 16) + 8  # K, V with their scales, tag, stamp
+
+
+_fitted = 0  # lines a layer of the first cache; a draft model's cache gets as many, kept free by the first
 
 
 class HotKVCache:
@@ -131,7 +153,14 @@ class HotKVCache:
         the first ``ensure``, on every TP rank (the chunk is agreed across ranks)."""
         from sglang.srt.runtime_context import get_context, get_schedule
 
-        per_line = 2 * heads * dim * torch.finfo(dtype).bits // 8 + 8  # K, V, tag, stamp
+        global _fitted
+        if _fitted:
+            self.lines = _fitted
+            return
+        from sglang.srt.runtime_context import get_server_args
+
+        layers += int(bool(getattr(get_server_args(), "speculative_algorithm", None)))  # the draft model's layer
+        per_line = line_bytes(heads, dim)
         free = free_vram_bytes(device)
         want = get_schedule().chunked_prefill_size
         arena = 0
@@ -139,7 +168,7 @@ class HotKVCache:
             from sglang.srt.pascal import host_experts
 
             arena = host_experts.arena_bytes()
-        chunk, lines = plan(free, want, self.lines, layers, per_line, arena=arena)
+        chunk, lines = plan(free, want, self.lines, layers, per_line, arena=arena, pack=pack_bytes())
         from sglang.srt.runtime_context import get_parallel
 
         if get_parallel().launch_world_size > 1:
@@ -155,6 +184,7 @@ class HotKVCache:
             "prefill chunk %s -> %s; prefill arena %.0f MiB", free / (1 << 30), self.lines, lines,
             layers, want, chunk, arena / 2**20,
         )
+        _fitted = lines
         if lines < self.lines:
             msg = (
                 f"KV hot cache got {lines} of the {self.lines} tokens/layer asked for "
@@ -171,11 +201,11 @@ class HotKVCache:
         """Allocate a layer's cache; call outside CUDA-graph capture."""
         if layer_id not in self.layers:
             _, heads, dim = k_buffer.shape
-            self.layers[layer_id] = _Layer(self.lines, heads, dim, dtype, k_buffer.device)
+            self.layers[layer_id] = _Layer(self.lines, heads, dim, k_buffer.device)
             if len(self.layers) == 1:
-                mb = 2 * self.lines * heads * dim * torch.finfo(dtype).bits / 8 / 2**20
+                mb = self.lines * line_bytes(heads, dim) / 2**20
                 logger.info(
-                    "KV hot cache in VRAM: %d tokens/layer (%.0f MiB a layer)",
+                    "KV hot cache in VRAM: %d tokens/layer as q8_0 (%.1f MiB a layer)",
                     self.lines, mb,
                 )
         return self.layers[layer_id]
@@ -190,15 +220,20 @@ class HotKVCache:
         )
 
     def put(self, layer_id, locs, k, v):
-        """Keys / values [n, G * 256] written to the pool slots ``locs`` by this step. A writing step's few go
-        straight into the cache (reading them back from host RAM made the next kernels ~1.4x slower); else the
-        slots are only dropped."""
+        """Keys / values [n, G * 256] written to the pool slots ``locs`` by this step go straight into the cache."""
         c = self.layers.get(layer_id)
         n = 0 if locs is None else locs.numel()
-        if c is None or not 0 < n <= PUT_MAX or k.dtype != c.k.dtype:
+        if c is None or n == 0 or k.dtype != torch.float16 or k.shape[0] < n:
             return self.invalidate(layer_id, locs)
+        if n > PUT_MAX:
+            self.invalidate(layer_id, locs)
         shape = (n, *c.k.shape[1:])
-        _module().put(locs, k.reshape(shape).contiguous(), v.reshape(shape).contiguous(), c.k, c.v, c.tags, c.stamp, c.clock)
+        _module().put(locs, k[:n].reshape(shape).contiguous(), v[:n].reshape(shape).contiguous(), *c.rows, *c.state)
+
+    def pack(self, layer_id, k, v, req_to_token, req_indices, cu_k, total: int, g: int, out):
+        """KV head ``g`` of every token of the requests, as q8_0 rows in the uint8 scratch ``out`` [>= total * 544]."""
+        c, i32 = self.layers[layer_id], torch.int32
+        _module().pack(k, v, *c.rows, *c.state, req_to_token, req_indices.to(i32), cu_k.to(i32), out, total, g)
 
     def attend(self, layer_id, q, k, v, req_to_token, req_indices, indices, n_valid, scale):
         """Attention of q [R, 8 G, 256] over the first n_valid[r] selected positions of each row."""
@@ -208,7 +243,7 @@ class HotKVCache:
         scratch = torch.empty((n * 2064,), dtype=torch.float32, device=q.device)
         out = torch.empty_like(q)
         _module().run(
-            q, k, v, c.k, c.v, c.tags, c.stamp, c.clock, indices.to(i32), req_to_token, req_indices.to(i32), n_valid.to(i32),
+            q, k, v, *c.rows, *c.state, c.lock, indices.to(i32), req_to_token, req_indices.to(i32), n_valid.to(i32),
             torch.empty((rows * topk,), dtype=i32, device=q.device), scratch[: n * 2048], scratch[n * 2048 :],
             self.tickets, out, float(scale),
         )
