@@ -1888,7 +1888,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
-        self._hot_invalidate(layer, forward_batch)
+        self._hot_invalidate(layer, forward_batch, (k, v) if save_kv_cache else None)
         if getattr(
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
