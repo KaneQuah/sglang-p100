@@ -11,7 +11,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <immintrin.h>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <thread>
@@ -77,3 +82,72 @@ extern "C" void ple_host_gather(void* p) {
 }
 
 extern "C" void* ple_host_gather_fn() { return reinterpret_cast<void*>(&ple_host_gather); }
+
+// ---- mailbox: writing steps skip the driver's callback thread (kernels/jit/csrc/memory/host_rows.cuh) ----
+// A kernel writes the ids and bumps req, then spins on resp; this thread polls req, copies the rows and
+// answers. ~400 us a step -> the time the rows themselves take.
+struct Mailbox {  // pinned; req and resp on cache lines of their own
+  std::atomic<uint32_t> req;
+  uint32_t n;
+  uint32_t pad0[14];
+  std::atomic<uint32_t> resp;
+  uint32_t timeouts;  // set by the kernel
+  uint32_t pad1[14];
+};
+
+struct Server {
+  Args a;
+  Mailbox* box;
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> served{0}, ns{0};
+  std::thread t;
+};
+
+static void serve(Server* s) {
+  using clk = std::chrono::steady_clock;
+  uint32_t last = s->box->req.load(std::memory_order_acquire), warned = 0;
+  auto seen = clk::now();
+  bool idle = false;
+  for (uint32_t spins = 0; !s->stop.load(std::memory_order_relaxed); ++spins) {
+    const uint32_t r = s->box->req.load(std::memory_order_acquire);
+    if (r != last) {
+      const auto t0 = clk::now();
+      s->a.n = s->box->n;
+      prefetch(s->a, 0, s->a.n);
+      copy(s->a, 0, s->a.n);
+      s->box->resp.store(r, std::memory_order_release);
+      last = r;
+      seen = clk::now();
+      idle = false;
+      s->served += 1;
+      s->ns += std::chrono::duration_cast<std::chrono::nanoseconds>(seen - t0).count();
+      if (s->box->timeouts != warned) {
+        warned = s->box->timeouts;
+        std::fprintf(stderr, "PLE rows: the GPU gave up waiting for the host %u times; output is wrong\n", warned);
+      }
+      continue;
+    }
+    _mm_pause();
+    // nothing written for 100 ms: nap between polls
+    if ((spins & 1023) == 0) idle = clk::now() - seen > std::chrono::milliseconds(100);
+    if (idle) std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+}
+
+extern "C" void* ple_server_start(const Args* a, void* box) {
+  Server* s = new Server;
+  s->a = *a;
+  s->box = static_cast<Mailbox*>(box);
+  s->t = std::thread(serve, s);
+  return s;
+}
+extern "C" double ple_server_us(void* p) {  // mean host time a request
+  Server* s = static_cast<Server*>(p);
+  return s->served ? s->ns / 1e3 / s->served : 0;
+}
+extern "C" void ple_server_stop(void* p) {
+  Server* s = static_cast<Server*>(p);
+  s->stop = true;
+  s->t.join();
+  delete s;
+}

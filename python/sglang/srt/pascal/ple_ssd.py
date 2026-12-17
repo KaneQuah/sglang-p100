@@ -5,6 +5,10 @@ gather from a memory-mapped file directly. Each lookup therefore runs, in stream
 
   ids (device) --D2H--> pinned ids --host node: ple_host_gather--> pinned rows --H2D--> device rows
 
+Writing steps (up to SMALL_ROWS ids) skip the driver's callback thread and the copy back: one kernel posts the
+ids in a pinned mailbox and waits, a polling host thread copies the rows, the next kernel reads them from pinned
+memory (SGLANG_PASCAL_PLE_MAILBOX=0: off). The thread spins while steps keep coming and naps otherwise.
+
 The host node is a cuLaunchHostFunc callback (csrc/ple_host_gather.cpp), so CUDA graphs capture
 the whole sequence and decode replays it like any other kernel. The rows come from the page cache
 when hot and fault in from the SSD otherwise; nothing of the table is pinned or copied at load.
@@ -12,6 +16,7 @@ when hot and fault in from the SSD otherwise; nothing of the table is pinned or 
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import logging
 import mmap
@@ -20,6 +25,8 @@ import subprocess
 from typing import Dict, Optional
 
 import torch
+
+from sglang.kernels.jit.utils import cache_once, load_jit
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +68,14 @@ def _cuda() -> ctypes.CDLL:
     return _CUDA
 
 
+SMALL_ROWS = 2048
+
+
+@cache_once
+def _ask_module():
+    return load_jit("host_rows", cuda_files=["memory/host_rows.cuh"], cuda_wrappers=[("ask", "host_rows_ask")])
+
+
 class _Args(ctypes.Structure):
     _fields_ = [
         ("ids", ctypes.c_void_p),
@@ -89,6 +104,31 @@ class SsdRowGather:
         self._args: Dict[int, _Args] = {}
         self._alloc(max_rows)
         self._advise_random()
+        self._server = None
+        if os.environ.get("SGLANG_PASCAL_PLE_MAILBOX", "1") != "0":
+            # buffers of its own: _alloc may replace the others
+            self.box = torch.zeros(32, dtype=torch.int32, pin_memory=True)
+            self.box_ids = torch.zeros(SMALL_ROWS, dtype=torch.int64, pin_memory=True)
+            self.box_rows = torch.zeros((SMALL_ROWS, self.row_bytes), dtype=torch.uint8, pin_memory=True)
+            self.asked = torch.zeros(1, dtype=torch.int32, device=device)
+            args = _Args(
+                self.box_ids.data_ptr(), 0, self.table.data_ptr(), int(self.table.shape[0]),
+                self.row_bytes, self.vstart, self.box_rows.data_ptr(), 1,
+            )
+            lib = _lib()
+            lib.ple_server_start.restype = ctypes.c_void_p
+            lib.ple_server_start.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.ple_server_us.restype = ctypes.c_double
+            lib.ple_server_us.argtypes = [ctypes.c_void_p]
+            lib.ple_server_stop.argtypes = [ctypes.c_void_p]
+            self._server = lib.ple_server_start(ctypes.addressof(args), self.box.data_ptr())
+            atexit.register(self._stop)
+
+    def _stop(self) -> None:
+        if self._server:
+            logger.info("PLE mailbox: %.0f us of host time a request", _lib().ple_server_us(self._server))
+            _lib().ple_server_stop(self._server)
+            self._server = None
 
     def _alloc(self, n: int) -> None:
         # Fixed buffers: captured graphs keep their addresses (grown only outside capture).
@@ -121,9 +161,13 @@ class SsdRowGather:
         return a
 
     def __call__(self, flat_ids: torch.Tensor):
-        """-> (device rows [n, row_bytes] uint8, local ids [n] = 0..n-1). Rows of ids outside this
+        """-> (rows [n, row_bytes] uint8 in device or pinned memory, local ids [n] = 0..n-1). Rows of ids outside this
         rank's shard are zero."""
         n = flat_ids.numel()
+        if self._server and n <= SMALL_ROWS:
+            ids = flat_ids.to(torch.int64).contiguous()
+            _ask_module().ask(ids, self.asked, self.box_ids.data_ptr(), self.box.data_ptr())
+            return self.box_rows[:n], self.arange[:n]
         if n > self.cap:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(f"PLE SSD gather: {n} rows > {self.cap} during graph capture")
