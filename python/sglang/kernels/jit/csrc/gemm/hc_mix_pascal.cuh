@@ -825,7 +825,8 @@ __global__ void hc_combine_inj_kernel(
     const float* __restrict__ inj,
     __half* __restrict__ out,
     int hc,
-    int H) {
+    int H,
+    int parts = 1) {
   const int m = blockIdx.y;
   const int K = hc * H;
   const int i8 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
@@ -839,6 +840,17 @@ __global__ void hc_combine_inj_kernel(
   } else {
 #pragma unroll
     for (int e = 0; e < 2; ++e) *reinterpret_cast<float4*>(fy + 4 * e) = *reinterpret_cast<const float4*>(y + (int64_t)m * H + i + 4 * e);
+    for (int p = 1; p < parts; ++p) {  // split-K sums of the projection (pascal/neo.py parts_out)
+      const float4* a = reinterpret_cast<const float4*>(y + ((int64_t)p * gridDim.y + m) * H + i);
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const float4 v = a[e];
+        fy[4 * e] += v.x;
+        fy[4 * e + 1] += v.y;
+        fy[4 * e + 2] += v.z;
+        fy[4 * e + 3] += v.w;
+      }
+    }
   }
   load8(res + (int64_t)m * K + i8, fr);
   uint4 o;
@@ -1047,7 +1059,7 @@ inline void hc_fused_pascal_q8_run(
   CHECK_CUDA(cudaLaunchCooperativeKernel(fn, dim3(G), dim3(kWarps * 32), args, 0, stream));
 }
 
-/// out [M, hc*H] = res + 2 sigmoid(inj / hc) y, y [M, H] fp16 or fp32, inj [M, hc] fp32.
+/// out [M, hc*H] = res + 2 sigmoid(inj / hc) y, y [M, H] fp16 or fp32 (or [P, M, H] fp32, added over P), inj [M, hc] fp32.
 inline void hc_combine_inj_pascal_run(
     tvm::ffi::TensorView y, tvm::ffi::TensorView res, tvm::ffi::TensorView inj, tvm::ffi::TensorView out, int64_t hc) {
   using namespace host;
@@ -1057,7 +1069,9 @@ inline void hc_combine_inj_pascal_run(
   auto H_s = SymbolicSize{"H"};
   auto K_s = SymbolicSize{"K"};
   const bool y32 = y.dtype().bits == 32;
-  if (y32) TensorMatcher({M_s, H_s}).with_dtype<float>().template with_device<kDLGPU>(device).verify(y);
+  const int parts = y.dim() == 3 ? (int)y.size(0) : 1;
+  if (y.dim() == 3) TensorMatcher({parts, M_s, H_s}).with_dtype<float>().template with_device<kDLGPU>(device).verify(y);
+  else if (y32) TensorMatcher({M_s, H_s}).with_dtype<float>().template with_device<kDLGPU>(device).verify(y);
   else TensorMatcher({M_s, H_s}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).verify(y);
   TensorMatcher({M_s, K_s}).with_dtype<fp16_t>().with_device(device).verify(res);
   TensorMatcher({M_s, K_s}).with_dtype<fp16_t>().with_device(device).verify(out);
@@ -1070,8 +1084,8 @@ inline void hc_combine_inj_pascal_run(
   const __half* R = static_cast<const __half*>(res.data_ptr());
   const float* I = static_cast<const float*>(inj.data_ptr());
   __half* O = static_cast<__half*>(out.data_ptr());
-  if (y32) hc_combine_inj_kernel<float><<<grid, 256, 0, stream>>>(static_cast<const float*>(y.data_ptr()), R, I, O, (int)hc, H);
-  else hc_combine_inj_kernel<__half><<<grid, 256, 0, stream>>>(static_cast<const __half*>(y.data_ptr()), R, I, O, (int)hc, H);
+  if (y32) hc_combine_inj_kernel<float><<<grid, 256, 0, stream>>>(static_cast<const float*>(y.data_ptr()), R, I, O, (int)hc, H, parts);
+  else hc_combine_inj_kernel<__half><<<grid, 256, 0, stream>>>(static_cast<const __half*>(y.data_ptr()), R, I, O, (int)hc, H, 1);
   CHECK_CUDA(cudaGetLastError());
 }
 

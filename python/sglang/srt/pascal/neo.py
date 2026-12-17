@@ -28,6 +28,7 @@ TYPE0 = 1000
 E, NU, K, I = 256, 8, 2048, 512
 MAX_T = int(os.environ.get("SGLANG_PASCAL_NEO_MAX_T", "1024"))  # tokens a launch when reading (Neo's fp16 activation scratch: 18 KB each)
 BLOCK_T = int(os.environ.get("SGLANG_PASCAL_NEO_BLOCK_T", "8"))  # rows the fused MoE block takes; 0 = off
+PARTS = os.environ.get("SGLANG_PASCAL_NEO_PARTS", "1") != "0"  # projections leave their split sums to the combine
 STEP_T = 16  # up to this many rows: the writing kernels
 _TYPES = {16: 66, 17: 74, 18: 98, 21: 110, 22: 82}  # bytes per 256 values
 _P, _L, _I = C.c_void_p, C.c_long, C.c_int
@@ -49,6 +50,7 @@ def lib():
         n.neo_moe_step.argtypes = w + [_P] * 12 + [_I] * 3 + [_P]
         n.neo_moe.argtypes = w + [_P] * 12 + [_I] * 3 + [_P]
         n.neo_dense.argtypes = [_I, _P, _L, _L, _L, _P, _P, _P, _P, _I, _P]
+        n.neo_dense_parts.argtypes = [_I, _P, _L, _L, _L, _P, _P, _P, _I, _P]
         n.neo_block_in.argtypes = [_P, _L] + [_P] * 7 + [_I, _P]
         n.neo_block_out.argtypes = [_P, _L] + [_P] * 4 + [_I, _P]
         if n.neo_init() or n.neo_gemm_init(MAX_T):
@@ -111,13 +113,19 @@ _f32_out = False
 
 @contextlib.contextmanager
 def f32_out(on: bool = True):
-    """Inside, ``dense`` returns a writing step's output in fp32: no conversion, for a reader that takes both."""
+    """Inside, ``dense`` returns a writing step's output in fp32: no conversion, for a reader that takes both.
+    Up to 8 rows of a split matrix (K > 2048) come back as [parts, T, rows], for the reader to add up over parts:
+    a launch less. The hyper-connection's combine does; ``whole`` for others."""
     global _f32_out
     old, _f32_out = _f32_out, on and enabled()
     try:
         yield
     finally:
         _f32_out = old
+
+
+def whole(y: torch.Tensor) -> torch.Tensor:
+    return y.sum(0) if y.dim() == 3 else y
 
 
 def dense(x: torch.Tensor, w: torch.Tensor, quant_type: int) -> torch.Tensor:
@@ -129,6 +137,14 @@ def dense(x: torch.Tensor, w: torch.Tensor, quant_type: int) -> torch.Tensor:
     if x.shape[0] > STEP_T:
         x, x32 = x.half(), None
     keep = _f32_out and x.shape[0] <= STEP_T
+    if keep and PARTS and 0 < x.shape[0] <= 8 and k > 2048:
+        T = x.shape[0]
+        xf, y = f32(T, k) if x32 is None else x32, f32(k // 2048, T, rows)
+        if n.neo_dense_parts(
+            qt - TYPE0, _p(w), w.shape[1], k, rows, None if x32 is not None else _p(x), _p(xf), _p(y), T, _st(dev),
+        ):
+            raise RuntimeError("Neo dense kernels failed (see stderr)")
+        return y
     y = None if keep else torch.empty((x.shape[0], rows), dtype=torch.float16, device=dev)
     for s in range(0, x.shape[0], MAX_T):
         T = min(MAX_T, x.shape[0] - s)

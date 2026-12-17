@@ -710,7 +710,9 @@ class GatedResidual(nn.Module):
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         assert block_output.shape[-1] == self.hidden_size
         if block_output.dtype == torch.float32 and hyper_input.dtype == torch.float16:
-            block_output = block_output.half()  # Pascal fp32 projections (pascal/neo.py)
+            from sglang.srt.pascal.neo import whole
+
+            block_output = whole(block_output).half()  # Pascal fp32 projections (pascal/neo.py)
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
 

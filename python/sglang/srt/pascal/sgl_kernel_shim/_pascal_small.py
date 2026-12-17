@@ -190,12 +190,9 @@ __global__ void route_kernel(const T* __restrict__ s, long stride_s, int M, int 
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  float e[NPL], sum = 0.f;
+  float sum = 0.f;
 #pragma unroll
-  for (int i = 0; i < NPL; ++i) {
-    e[i] = __expf(v[i] - mx);
-    sum += e[i];
-  }
+  for (int i = 0; i < NPL; ++i) sum += __expf(v[i] - mx);
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
   float selw = 0.f, tot = 0.f;
@@ -207,19 +204,21 @@ __global__ void route_kernel(const T* __restrict__ s, long stride_s, int M, int 
 #pragma unroll
     for (int i = 0; i < NPL; ++i)
       if (v[i] > bv) { bv = v[i]; bi = lane + 32 * i; }
+    float top = bv;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    const unsigned at = __ballot_sync(0xffffffffu, bv == top);
+    if (at & (at - 1)) {  // several lanes hold it: the lowest id
+      if (bv != top) bi = 0x7fffffff;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) bi = min(bi, __shfl_xor_sync(0xffffffffu, bi, o));
+    } else {
+      bi = __shfl_sync(0xffffffffu, bi, __ffs(at) - 1);
     }
-    // winner's probability
-    float p = 0.f;
 #pragma unroll
     for (int i = 0; i < NPL; ++i)
-      if (lane + 32 * i == bi) { p = e[i] / sum; v[i] = -INFINITY; }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+      if (lane + 32 * i == bi) v[i] = -INFINITY;
+    const float p = __expf(top - mx) / sum;
     tot += p;
     if (lane == k) { selw = p; seli = bi; }
   }
