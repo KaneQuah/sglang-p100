@@ -1745,6 +1745,21 @@ class Qwen4ExpPLELayer(nn.Module):
 
         return F.silu(conv_output[batch.req_indices, batch.token_offsets])
 
+    def pascal_step(self, hidden_states, forward_batch, batch) -> Optional[torch.Tensor]:
+        """hidden_states + this layer's output for a verify step, or None before anything ran."""
+        from sglang.srt.pascal import ple_step
+
+        short_conv = get_token_to_kv_pool().layer_router.read(self.layer_id, SHORT_CONV_PART)
+        view, lid = short_conv.view, short_conv.view_layer_id
+        return ple_step.step(
+            self,
+            hidden_states,
+            lambda: self.ple_embedding(batch, forward_batch),
+            batch,
+            view.layer_cache(lid),
+            view.layer_intermediate_cache(lid),
+        )
+
     def forward_idle(self, forward_batch: ForwardBatch) -> None:
         if self._prefetch_state is not None:
             self._consume_prefetched_embeddings(forward_batch)
@@ -1971,6 +1986,13 @@ class Qwen4ExpPLELayer(nn.Module):
                 torch.zeros_like(output),
             )
         return _pad_token_rows(output, batch.physical_tokens)
+
+
+def pascal_pack_mixes(model: nn.Module) -> None:
+    if os.environ.get("SGLANG_PASCAL_HC_Q8", "1") != "0":
+        packed = sum(m.pascal_pack_q8() for m in model.modules() if isinstance(m, GatedResidual))
+        if packed:
+            logger.info("Pascal: %d hyper-connection mixes use Q8_0 weights", packed)
 
 
 class _MixStreams:
@@ -2262,6 +2284,12 @@ class Qwen4ExpLayerExtensionMixin:
             full_rows = cp_gather_after_forward(residual, forward_batch)
             embedding = self.ple(full_rows, forward_batch, ple_batch)
             return residual + cp_shard_hidden_states(embedding, forward_batch)
+        from sglang.srt.pascal import ple_step
+
+        if self.ple._prefetch_state is None and ple_step.supported(self.ple, residual, ple_batch):
+            out = self.ple.pascal_step(residual, forward_batch, ple_batch)
+            if out is not None:
+                return out
         return residual + self.ple(residual, forward_batch, ple_batch)
 
     def _prepare_attn_stage(
@@ -3423,15 +3451,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
-        if os.environ.get("SGLANG_PASCAL_HC_Q8", "1") != "0":
-            from sglang.srt.layers.hyperconnection import GatedResidual
-
-            packed = sum(
-                m.pascal_pack_q8() for m in self.modules() if isinstance(m, GatedResidual)
-            )
-            if packed:
-                logger.info("Pascal: %d hyper-connection mixes use Q8_0 weights", packed)
-
+        pascal_pack_mixes(self)
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:

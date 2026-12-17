@@ -21,7 +21,8 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
-from sglang.srt.models.qwen4_exp import Qwen4ExpModel
+from sglang.srt.models.qwen4_exp import Qwen4ExpModel, pascal_pack_mixes
+from sglang.srt.pascal import is_pascal
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
 
@@ -123,10 +124,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        input_embeds = self.pre_fc_norm_embedding(input_embeds)
         orig_shape = hidden_states.shape
         if self._hnorm_per_stream:
             norm = self.pre_fc_norm_hidden
+            if hidden_states.is_cuda and hidden_states.dtype == torch.float16 and is_pascal():
+                return self._pascal_fuse(input_embeds, hidden_states)
             h = hidden_states.view(*orig_shape[:-1], self.hc_count, self.hidden_size).float()
             h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + norm.variance_epsilon)
             w = 1.0 + norm.weight.float().view(self.hc_count, self.hidden_size)
@@ -136,8 +139,32 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             decoder_view = hidden_states.view(
                 *hidden_states.shape[:-1], self.hc_count, self.hidden_size
             )
+        input_embeds = self.fc_embedding(input_embeds)
         encoder_inputs = self.fc_hidden(decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
+
+    def _pascal_fuse(self, input_embeds: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
+        from sglang.srt.pascal.sgl_kernel_shim import _pascal_small
+
+        def mul(x, lin):  # up to 16 rows: ~20 us for 8 against cuBLAS's ~60
+            n = _pascal_small.HMV_ROWS
+            if x.shape[0] <= 2 * n:
+                y = [_pascal_small.hmv(x[i : i + n], lin.weight) for i in range(0, x.shape[0], n)]
+                if y and all(t is not None for t in y):
+                    return y[0] if len(y) == 1 else torch.cat(y)
+            return lin(x)
+
+        norm, hs = self.pre_fc_norm_hidden, self.hidden_size
+        h = grouped_gemma_rmsnorm(hidden_states.contiguous(), norm.weight, hs, norm.variance_epsilon)
+        y = mul(h.view(-1, hs), self.fc_hidden).view(-1, self.hc_count, hs)
+        e = mul(input_embeds.contiguous().view(-1, hs), self.fc_embedding)
+        return (e.unsqueeze(-2) + y).view(hidden_states.shape)
+
+    def load_weights(self, weights, is_mtp: bool = False):
+        loaded = super().load_weights(weights, is_mtp)
+        pascal_pack_mixes(self)
+        return loaded
 
     def _fuse_standard(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
