@@ -2675,7 +2675,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
-        self._hot_invalidate(layer, forward_batch)
+        self._hot_invalidate(layer, forward_batch, (k, v) if save_kv_cache else None)
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices
@@ -2711,12 +2711,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         for layer_id, key in keys.items():
             self._hot.ensure(layer_id, key, dtype)
 
-    def _hot_invalidate(self, layer, forward_batch):
+    def _hot_invalidate(self, layer, forward_batch, kv=None):
         if self._hot is None:
             return
         if not self._hot.layers and not torch.cuda.is_current_stream_capturing():
             self._hot_allocate()
-        self._hot.invalidate(layer.layer_id, forward_batch.out_cache_loc)
+        if kv is not None:
+            self._hot.put(layer.layer_id, forward_batch.out_cache_loc, *kv)
+        else:
+            self._hot.invalidate(layer.layer_id, forward_batch.out_cache_loc)
 
     def _forward_paged_attention(
         self,

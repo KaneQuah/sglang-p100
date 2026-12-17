@@ -8,8 +8,9 @@ CLOCK cache hit 99.8 / 95.0 / 92.1% at 32k / 128k / 512k context (Qwen4 IQ3_S,
 One cache per full-attention layer, shared by all requests, 8-way set associative,
 keyed by the pool slot (``set = slot % nsets``). Each decode step:
 
-  1. ``invalidate``: slots written this step (out_cache_loc) are dropped, so a slot
-     that the allocator hands to a new token never serves stale K/V.
+  1. ``put``: K/V written this step (slots out_cache_loc) replace what the cache held
+     for those slots, so a slot handed to a new token never serves stale K/V. Prompt
+     chunks only drop the slots (``invalidate``).
   2. ``attend`` (kernels/jit/csrc/attention/hot_attn_pascal.cuh), three launches: look up
      every selected token; copy the misses from host RAM over the least recently used
      lines that this step does not read; attend with K / V read in place.
@@ -41,6 +42,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 logger = logging.getLogger(__name__)
 
 WAYS = 8
+PUT_MAX = 16
 
 
 def enabled() -> bool:
@@ -102,7 +104,7 @@ def _module():
     return load_jit(
         "hot_attn_pascal",
         cuda_files=["attention/hot_attn_pascal.cuh"],
-        cuda_wrappers=[("run", "hot_attn_pascal_run")],
+        cuda_wrappers=[("run", "hot_attn_pascal_run"), ("put", "hot_put_pascal_run")],
     )
 
 
@@ -186,6 +188,17 @@ class HotKVCache:
         _invalidate[(triton.cdiv(n, 128),)](
             c.tags, c.stamp, c.clock, locs, n, c.nsets, WAYS=WAYS, BLOCK=128
         )
+
+    def put(self, layer_id, locs, k, v):
+        """Keys / values [n, G * 256] written to the pool slots ``locs`` by this step. A writing step's few go
+        straight into the cache (reading them back from host RAM made the next kernels ~1.4x slower); else the
+        slots are only dropped."""
+        c = self.layers.get(layer_id)
+        n = 0 if locs is None else locs.numel()
+        if c is None or not 0 < n <= PUT_MAX or k.dtype != c.k.dtype:
+            return self.invalidate(layer_id, locs)
+        shape = (n, *c.k.shape[1:])
+        _module().put(locs, k.reshape(shape).contiguous(), v.reshape(shape).contiguous(), c.k, c.v, c.tags, c.stamp, c.clock)
 
     def attend(self, layer_id, q, k, v, req_to_token, req_indices, indices, n_valid, scale):
         """Attention of q [R, 8 G, 256] over the first n_valid[r] selected positions of each row."""

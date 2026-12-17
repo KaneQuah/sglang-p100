@@ -17,7 +17,7 @@ for H, TK, lines in ((2, 2051, 8), (2, 2051, 2048), (2, 2051, 4096), (1, 2051, 1
     for step in range(120):
         B = 1 + step % 8 if step % 3 else 2; n = 9000 + step; base = 37 * (step // 6); req = torch.arange(B, device=dev).int() % 3
         slots = r2t[0, n - 4 : n].long(); K[slots] = torch.randn(4, H, D, device=dev).half(); V[slots] = torch.randn(4, H, D, device=dev).half()
-        c.invalidate(0, slots)
+        c.put(0, slots, K[slots].flatten(1), V[slots].flatten(1)) if step % 4 else c.invalidate(0, slots)
         idx = torch.stack([(torch.randperm(2900, device=dev)[:TK] * 3 + base + b).clamp(max=n - 1).sort().values for b in range(B)]).int().contiguous()
         nv = torch.full((B,), TK, dtype=torch.int32, device=dev); nv[0] = TK - step % 97
         q = (torch.randn(B, 8 * H, D, device=dev) * 2).half()

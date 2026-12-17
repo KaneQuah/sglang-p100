@@ -1,5 +1,6 @@
 // Attention of writing steps over K/V cached in VRAM (kv_hot.py), P100: the selected keys are read in place.
 //
+//   put     the keys written this step (at most 16) go into lines straight from VRAM; a new step starts (clock + 1).
 //   look    tag lookup of every selected token: cells[r, t] = its cache line, or ~slot (host row); stamps hits.
 //   admit   a miss takes the least recently stamped line of its set (CAS on the stamp: one writer a line, never a
 //           line this step reads) and copies the row from the host; a set with no free line leaves ~slot.
@@ -31,6 +32,50 @@ __global__ void look_kernel(const int* __restrict__ idx, long is, const int* __r
   cells[(long)r * topk + t] = w >= 0 ? base + w : ~slot;
 }
 
+// the least recently stamped line of a set that this step does not read, now stamped; -1: none
+__device__ __forceinline__ int take_line(int* stamp, int base, int now) {
+  for (int tries = 0; tries < 16; ++tries) {
+    int best = -1, bs = 0x7fffffff;
+    for (int w = 0; w < WAYS; ++w) {
+      const int s = reinterpret_cast<volatile int*>(stamp)[base + w];
+      if (s != now && s < bs) { bs = s; best = w; }
+    }
+    if (best < 0) return -1;
+    if (atomicCAS(stamp + base + best, bs, now) == bs) return base + best;
+  }
+  return -1;
+}
+
+// one CTA, a warp a token; k, v [n, G, 256]
+template <typename Loc>
+__global__ void put_kernel(const Loc* __restrict__ locs, const uint4* __restrict__ k, const uint4* __restrict__ v,
+                           uint4* __restrict__ ck, uint4* __restrict__ cv, int* __restrict__ tags, int* __restrict__ stamp,
+                           int* __restrict__ clock, int n, int nsets, int G) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+  if (tid == 0) *clock += 1;
+  for (int i = warp; i < n; i += nw) {  // the slots' old rows go first
+    const int slot = (int)locs[i];
+    if (slot < 0 || lane >= WAYS) continue;
+    const int l = slot % nsets * WAYS + lane;
+    if (tags[l] == slot) { tags[l] = -1; stamp[l] = 0; }
+  }
+  __threadfence();
+  __syncthreads();
+  const int now = *reinterpret_cast<volatile int*>(clock);
+  for (int i = warp; i < n; i += nw) {
+    const int slot = (int)locs[i];
+    if (slot < 0) continue;
+    int line = lane == 0 ? take_line(stamp, slot % nsets * WAYS, now) : 0;
+    line = __shfl_sync(0xffffffffu, line, 0);
+    if (line < 0) continue;  // read from the host
+    for (int g = 0; g < G; ++g) {
+      ck[((long)line * G + g) * 32 + lane] = k[((long)i * G + g) * 32 + lane];
+      cv[((long)line * G + g) * 32 + lane] = v[((long)i * G + g) * 32 + lane];
+    }
+    if (lane == 0) tags[line] = slot;
+  }
+}
+
 // a warp a token
 __global__ void admit_kernel(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* __restrict__ ck, uint4* __restrict__ cv,
                              const int* __restrict__ nk, int* __restrict__ tags, int* __restrict__ stamp, const int* __restrict__ clock,
@@ -51,18 +96,7 @@ __global__ void admit_kernel(const uint4* __restrict__ k, const uint4* __restric
     const int slot = ~__shfl_sync(0xffffffffu, miss[i >> 5], i & 31);
     if (slot < 0) continue;
     const int base = (slot % nsets) * WAYS;
-    int line = -1;
-    if (lane == 0) {
-      for (int tries = 0; tries < 16 && line < 0; ++tries) {
-        int best = -1, bs = 0x7fffffff;
-        for (int w = 0; w < WAYS; ++w) {
-          const int s = reinterpret_cast<volatile int*>(stamp)[base + w];
-          if (s != now && s < bs) { bs = s; best = w; }
-        }
-        if (best < 0) break;
-        if (atomicCAS(stamp + base + best, bs, now) == bs) line = base + best;
-      }
-    }
+    int line = lane == 0 ? take_line(stamp, base, now) : 0;
     line = __shfl_sync(0xffffffffu, line, 0);
     if (line < 0) continue;
 #pragma unroll 2
@@ -258,6 +292,33 @@ inline void hot_attn_pascal_run(
       static_cast<const __half*>(k.data_ptr()), static_cast<const __half*>(v.data_ptr()), I(cells), I(nk),
       static_cast<float*>(part.data_ptr()), static_cast<float*>(ml.data_ptr()), static_cast<unsigned*>(tickets.data_ptr()),
       static_cast<__half*>(out.data_ptr()), topk, G, (float)(scale * 1.4426950408889634));
+  CHECK_CUDA(cudaGetLastError());
+}
+
+/// locs [n] int32 / int64 (< 0: skip), k, v [n, G, 256] fp16, n <= 16; the rest as above.
+inline void hot_put_pascal_run(
+    tvm::ffi::TensorView locs, tvm::ffi::TensorView k, tvm::ffi::TensorView v, tvm::ffi::TensorView ck, tvm::ffi::TensorView cv,
+    tvm::ffi::TensorView tags, tvm::ffi::TensorView stamp, tvm::ffi::TensorView clock) {
+  using namespace host;
+  using namespace hot_attn_pascal;
+  auto device = SymbolicDevice{};
+  const auto f16 = DLDataType{kDLFloat, 16, 1};
+  auto N = SymbolicSize{"n"}, G_ = SymbolicSize{"G"}, L = SymbolicSize{"L"};
+  TensorMatcher({N, G_, 256}).with_dtype(f16).with_device(device).verify(k);
+  TensorMatcher({N, G_, 256}).with_dtype(f16).with_device(device).verify(v);
+  TensorMatcher({L, G_, 256}).with_dtype(f16).with_device(device).verify(ck);
+  TensorMatcher({L, G_, 256}).with_dtype(f16).with_device(device).verify(cv);
+  const int n = (int)N.unwrap();
+  CHECK_HOST(n >= 1 && n <= 16 && locs.numel() == n);
+  const auto st = LaunchKernel::resolve_device(device.unwrap());
+  const auto go = [&](auto* l) {
+    put_kernel<<<1, 256, 0, st>>>(
+        l, static_cast<const uint4*>(k.data_ptr()), static_cast<const uint4*>(v.data_ptr()), static_cast<uint4*>(ck.data_ptr()),
+        static_cast<uint4*>(cv.data_ptr()), static_cast<int*>(tags.data_ptr()), static_cast<int*>(stamp.data_ptr()),
+        static_cast<int*>(clock.data_ptr()), n, (int)(L.unwrap() / WAYS), (int)G_.unwrap());
+  };
+  if (locs.dtype().bits == 64) go(static_cast<const int64_t*>(locs.data_ptr()));
+  else go(static_cast<const int*>(locs.data_ptr()));
   CHECK_CUDA(cudaGetLastError());
 }
 
