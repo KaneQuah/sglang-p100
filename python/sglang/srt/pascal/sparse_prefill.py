@@ -10,6 +10,10 @@ shared memory), thread = output dim for P.V; the next tile's K and V rows are
 loaded into registers while the current tile is used. The CTA finds its
 request by binary search on ``cu_q``, so no host sync for ``max_q``.
 
+Over 112 rows a port of Project Neo's ``k_qsa_attend_c`` (``spc_kernel``) runs
+instead, about 30% faster: 1,024 rows x 2,051 keys of one KV head take 3.5 ms
+against 5.2-5.6 ms. ``SGLANG_PASCAL_SPARSE_PREFILL_NEO=0`` turns it off.
+
 ``SGLANG_PASCAL_SPARSE_PREFILL=0`` keeps the Triton kernels.
 """
 
@@ -23,6 +27,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_PASCAL_SPARSE_PREFILL", "1") != "0"
+NEO = os.environ.get("SGLANG_PASCAL_SPARSE_PREFILL_NEO", "1") != "0"
 
 _SRC = r"""
 #include <torch/extension.h>
@@ -210,8 +215,226 @@ __global__ void __launch_bounds__(256, 2) spf_kernel(
   }
 }
 
+// spc_kernel is k_qsa_attend_c of Project Neo 0.9.0 (engine/src/attnc.cu, MIT License, Copyright (c) 2026 JahadTK) for this file's
+// layouts: one query row and the 8 heads of its KV head in 64 threads, four blocks an SM. Keys go in groups of SC: first all
+// their scores (thread = 4 heads x 2 keys x 32 dims, q in registers, the 8 partial dots of a score added by recursive halving),
+// then one softmax update, then p.v (thread = 8 heads x 4 dims). fp32 sums. Changes from Neo: rows without a cell table (K and V
+// int8 or fp16, scales apart), exp2, the output written here instead of by a combine kernel.
+// buf + S are 16 KB: four blocks use all 64 KB of an SM, another shared variable would leave three.
+__device__ __forceinline__ float sel(bool c, float a, float b) { return c ? a : b; }
+
+template <bool Q8>
+__global__ void __launch_bounds__(64, 4) spc_kernel(
+    const __half* __restrict__ q, long qs0, const __half* __restrict__ k, const __half* __restrict__ v,
+    long ks0, long vs0, const int* __restrict__ idx, long is0, long is1, const int* __restrict__ cu_q,
+    const int* __restrict__ cu_k, const int* __restrict__ kv_lens, int nb, int topk, __half* __restrict__ out,
+    long os0, float scale, const __half* __restrict__ ksc, const __half* __restrict__ vsc) {
+  constexpr int D = 256, SC = 256, NW = Q8 ? 2 : 4;  // NW: 16-byte loads of 32 values
+  const int qrow = blockIdx.x, tid = threadIdx.x;
+  int lo = 0, hi = nb - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (__ldg(cu_q + mid) <= qrow) lo = mid; else hi = mid - 1;
+  }
+  const int qb = __ldg(cu_q + lo), qe = __ldg(cu_q + lo + 1);
+  if (qrow >= qe) return;
+  const long kb = cu_k ? (long)__ldg(cu_k + lo) : 0L;
+  const int* irow = idx + (long)qrow * is0;
+  int n = max(0, min(topk, qrow - qb + __ldg(kv_lens + lo) - (qe - qb) + 1));
+  if (n > 0 && __ldg(irow + (long)(n - 1) * is1) < 0) {  // valid indices come before the -1 padding: count them
+    int a = 0, b = n - 1;  // a entries are known valid, entry b is not
+    while (a < b) {
+      const int mid = (a + b) >> 1;
+      if (__ldg(irow + (long)mid * is1) >= 0) a = mid + 1; else b = mid;
+    }
+    n = a;
+  }
+  __shared__ __align__(16) float buf[8][D];  // a tile of 8 K or V rows; block b of 32 values rotated by 4 b values
+  __shared__ __align__(16) float S[SC][8];   // scores, then weights, [key][head]
+  const int hh = tid >> 5, kp = (tid >> 3) & 3, ds = tid & 7, r = tid >> 3;
+  float acc[8][4], M[4], L[4];  // M, L: running max and sum of heads 4 hh .. + 3
+#pragma unroll
+  for (int h = 0; h < 8; ++h)
+#pragma unroll
+    for (int d = 0; d < 4; ++d) acc[h][d] = 0.f;
+#pragma unroll
+  for (int h = 0; h < 4; ++h) M[h] = -INFINITY, L[h] = 0.f;
+
+  if (n > 0) {
+    float4 qr[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint4 u = __ldg(reinterpret_cast<const uint4*>(q + (long)qrow * qs0 + (4 * hh + h) * D + ds * 32) + i);
+        const float2 a = h2f(u.x), b = h2f(u.y), c = h2f(u.z), d = h2f(u.w);
+        qr[h][2 * i] = make_float4(a.x * scale, a.y * scale, b.x * scale, b.y * scale);
+        qr[h][2 * i + 1] = make_float4(c.x * scale, c.y * scale, d.x * scale, d.y * scale);
+      }
+    unsigned rot[8];  // byte offset in a row of buf of values 4 i .. of block ds
+#pragma unroll
+    for (int i = 0; i < 8; ++i) rot[i] = (ds * 32 + ((4 * i + 4 * ds) & 31)) * 4;
+    struct Raw {
+      uint4 w[NW];
+      unsigned d;
+    };
+    auto cell = [&](int j) { return kb + __ldg(irow + (long)min(j + r, n - 1) * is1); };  // past the end: scores unused
+    auto load = [&](long p, int val, Raw& x) {
+      const uint4* s;
+      if (Q8) {
+        s = reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(val ? v : k) + p * D + 32 * ds);
+        x.d = __ldg(reinterpret_cast<const unsigned short*>(val ? vsc : ksc) + p * 8 + ds);
+      } else {
+        s = reinterpret_cast<const uint4*>((val ? v : k) + p * (val ? vs0 : ks0) + 32 * ds);
+      }
+#pragma unroll
+      for (int i = 0; i < NW; ++i) x.w[i] = __ldg(s + i);
+    };
+    auto store = [&](const Raw& x) {
+      char* bp = reinterpret_cast<char*>(buf[r]);
+      if (Q8) {
+        // int8 times its scale without a conversion, exact: (32768 + u) d - (32768 + 128) d with u = value + 128
+        const float d = __half2float(__ushort_as_half((unsigned short)x.d)), e = d * -32896.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const uint4& w = x.w[i >> 2 & (NW - 1)];
+          const unsigned u = ((i & 3) == 0 ? w.x : (i & 3) == 1 ? w.y : (i & 3) == 2 ? w.z : w.w) ^ 0x80808080u;
+          *reinterpret_cast<float4*>(bp + rot[i]) =
+              make_float4(fmaf(__uint_as_float(__byte_perm(u, 0x47000000u, 0x7404)), d, e),
+                          fmaf(__uint_as_float(__byte_perm(u, 0x47000000u, 0x7414)), d, e),
+                          fmaf(__uint_as_float(__byte_perm(u, 0x47000000u, 0x7424)), d, e),
+                          fmaf(__uint_as_float(__byte_perm(u, 0x47000000u, 0x7434)), d, e));
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const uint4& w = x.w[i >> 1 & (NW - 1)];
+          const float2 a = h2f(i & 1 ? w.z : w.x), b = h2f(i & 1 ? w.w : w.y);
+          *reinterpret_cast<float4*>(bp + rot[i]) = make_float4(a.x, a.y, b.x, b.y);
+        }
+      }
+    };
+    for (int s0 = 0; s0 < n; s0 += SC) {
+      const int ns = min(SC, n - s0);
+#pragma unroll 1
+      for (int val = 0; val < 2; ++val) {  // K: scores and the softmax update; V: the sums
+        Raw raw;
+        long c1 = cell(s0 + 8);
+        load(cell(s0), val, raw);
+        const int od = r * 32 + ((4 * ds + 4 * r) & 31);  // values: this thread's 4 of a row
+        int j0 = 0;
+        do {
+          __syncthreads();
+          store(raw);
+          __syncthreads();
+          // straight-line code up to the next store: the compiler waits for outstanding loads at a branch
+          load(c1, val, raw);
+          c1 = cell(s0 + j0 + 16);
+          if (val == 0) {
+            const char *a = reinterpret_cast<const char*>(buf[2 * kp]), *b = a + D * 4;
+            float sc[2][4];  // [key][head]
+#pragma unroll
+            for (int h = 0; h < 4; ++h) sc[0][h] = sc[1][h] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const float4 x = *reinterpret_cast<const float4*>(a + rot[i]), y = *reinterpret_cast<const float4*>(b + rot[i]);
+#pragma unroll
+              for (int h = 0; h < 4; ++h) {
+                const float4 w = qr[h][i];
+                sc[0][h] = fmaf(w.w, x.w, fmaf(w.z, x.z, fmaf(w.y, x.y, fmaf(w.x, x.x, sc[0][h]))));
+                sc[1][h] = fmaf(w.w, y.w, fmaf(w.z, y.z, fmaf(w.y, y.y, fmaf(w.x, y.x, sc[1][h]))));
+              }
+            }
+            const bool b0 = ds & 1, b1 = ds & 2, b2 = ds & 4;  // recursive halving over the 8 blocks
+            float e[4], f[2];
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+              e[h] = sel(b0, sc[1][h], sc[0][h]) + __shfl_xor_sync(0xffffffffu, sel(b0, sc[0][h], sc[1][h]), 1);
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+              f[h] = sel(b1, e[2 + h], e[h]) + __shfl_xor_sync(0xffffffffu, sel(b1, e[h], e[2 + h]), 2);
+            const float s = sel(b2, f[1], f[0]) + __shfl_xor_sync(0xffffffffu, sel(b2, f[0], f[1]), 4);
+            const int j = j0 + 2 * kp + b0;
+            S[j][4 * hh + 2 * b1 + b2] = j < ns ? s : -INFINITY;
+          } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const float4 x = *reinterpret_cast<const float4*>(&buf[j][od]);
+              const float4 pa = *reinterpret_cast<const float4*>(&S[j0 + j][0]), pb = *reinterpret_cast<const float4*>(&S[j0 + j][4]);
+              const float p[8] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w};
+#pragma unroll
+              for (int h = 0; h < 8; ++h) {
+                acc[h][0] = fmaf(p[h], x.x, acc[h][0]);
+                acc[h][1] = fmaf(p[h], x.y, acc[h][1]);
+                acc[h][2] = fmaf(p[h], x.z, acc[h][2]);
+                acc[h][3] = fmaf(p[h], x.w, acc[h][3]);
+              }
+            }
+          }
+          j0 += 8;
+        } while (j0 < ns);
+        __syncthreads();
+        if (val == 0) {  // softmax update: warp hh does heads 4 hh .. + 3, lane l the keys l, l + 32, ..
+          const int lane = tid & 31, nr = (ns + 7) & ~7;
+          float mx[4], ps[4], mn[4], cr[4];
+#pragma unroll
+          for (int h = 0; h < 4; ++h) mx[h] = -INFINITY, ps[h] = 0.f;
+          for (int j = lane; j < nr; j += 32) {
+            const float4 x = *reinterpret_cast<const float4*>(&S[j][4 * hh]);
+            mx[0] = fmaxf(mx[0], x.x), mx[1] = fmaxf(mx[1], x.y), mx[2] = fmaxf(mx[2], x.z), mx[3] = fmaxf(mx[3], x.w);
+          }
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], o));
+            mn[h] = fmaxf(M[h], mx[h]);
+          }
+          for (int j = lane; j < nr; j += 32) {
+            float4 x = *reinterpret_cast<const float4*>(&S[j][4 * hh]);
+            x.x = exp2f(x.x - mn[0]), x.y = exp2f(x.y - mn[1]), x.z = exp2f(x.z - mn[2]), x.w = exp2f(x.w - mn[3]);
+            *reinterpret_cast<float4*>(&S[j][4 * hh]) = x;
+            ps[0] += x.x, ps[1] += x.y, ps[2] += x.z, ps[3] += x.w;
+          }
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ps[h] += __shfl_xor_sync(0xffffffffu, ps[h], o);
+            cr[h] = exp2f(M[h] - mn[h]);
+            L[h] = L[h] * cr[h] + ps[h];
+            M[h] = mn[h];
+          }
+          if (lane == 0) *reinterpret_cast<float4*>(&buf[0][4 * hh]) = make_float4(cr[0], cr[1], cr[2], cr[3]);
+          __syncthreads();
+          const float4 ca = *reinterpret_cast<const float4*>(&buf[0][0]), cb = *reinterpret_cast<const float4*>(&buf[0][4]);
+          const float cc[8] = {ca.x, ca.y, ca.z, ca.w, cb.x, cb.y, cb.z, cb.w};
+#pragma unroll
+          for (int h = 0; h < 8; ++h)
+#pragma unroll
+            for (int d = 0; d < 4; ++d) acc[h][d] *= cc[h];
+        }
+      }
+    }
+  }
+  if ((tid & 31) == 0) *reinterpret_cast<float4*>(&buf[0][4 * hh]) = make_float4(L[0], L[1], L[2], L[3]);
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < 8; ++h) {
+    const float l = buf[0][h], il = l > 0.f ? 1.f / l : 0.f;
+    __half2* o = reinterpret_cast<__half2*>(out + (long)qrow * os0 + h * D + 4 * tid);
+    o[0] = __floats2half2_rn(acc[h][0] * il, acc[h][1] * il);
+    o[1] = __floats2half2_rn(acc[h][2] * il, acc[h][3] * il);
+  }
+}
+
+// up to 112 rows (two blocks on each of 56 SMs) spf_kernel is done in one wave and is faster
+template <bool Q8, class... A>
+void launch(bool neo, int R, cudaStream_t st, A... a) {
+  if (neo && R > 112) spc_kernel<Q8><<<R, 64, 0, st>>>(a...);
+  else spf_kernel<Q8><<<R, 256, 0, st>>>(a...);
+}
+
 bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, torch::Tensor cu_q,
-                    torch::Tensor cu_k, bool has_cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale) {
+                    torch::Tensor cu_k, bool has_cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale, bool neo) {
   // q [R, 8, 256], k/v [*, 1, 256] fp16; idx [R, (1,) topk] int32; cu_q [B+1], cu_k [B], kv_lens [B] int32
   if (q.scalar_type() != at::kHalf || k.scalar_type() != at::kHalf || v.scalar_type() != at::kHalf) return false;
   if (q.dim() != 3 || q.size(1) != 8 || q.size(2) != 256 || q.stride(2) != 1 || q.stride(1) != 256) return false;
@@ -227,16 +450,16 @@ bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Te
   if (R == 0) return true;
   if (nb < 1) return false;
   auto st = at::cuda::getCurrentCUDAStream();
-  spf_kernel<false><<<R, 256, 0, st>>>(reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
+  launch<false>(neo, R, st, reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
       reinterpret_cast<const __half*>(k.data_ptr()), reinterpret_cast<const __half*>(v.data_ptr()), k.stride(0), v.stride(0),
-      idx.data_ptr<int>(), idx.stride(0), idx.stride(-1), cu_q.data_ptr<int>(), has_cu_k ? cu_k.data_ptr<int>() : nullptr,
+      (const int*)idx.data_ptr<int>(), (long)idx.stride(0), (long)idx.stride(-1), cu_q.data_ptr<int>(), has_cu_k ? cu_k.data_ptr<int>() : nullptr,
       kv_lens.data_ptr<int>(), nb, topk, reinterpret_cast<__half*>(out.data_ptr()), out.stride(0), (float)scale, nullptr, nullptr);
   return true;
 }
 
 // pack: K [total, 256] int8, V, K scales [total, 8] fp16, V scales (kernels/jit/csrc/attention/hot_attn_pascal.cuh)
 void sparse_prefill_q8(torch::Tensor q, torch::Tensor pack, int64_t total, torch::Tensor idx, torch::Tensor cu_q,
-                       torch::Tensor cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale) {
+                       torch::Tensor cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale, bool neo) {
   TORCH_CHECK(q.scalar_type() == at::kHalf && q.dim() == 3 && q.size(1) == 8 && q.size(2) == 256 && q.stride(2) == 1 && q.stride(1) == 256);
   TORCH_CHECK(q.stride(0) % 8 == 0 && idx.scalar_type() == at::kInt && cu_q.scalar_type() == at::kInt && cu_k.scalar_type() == at::kInt);
   TORCH_CHECK(kv_lens.scalar_type() == at::kInt && pack.numel() >= total * 544 && out.stride(2) == 1 && out.stride(1) == 256);
@@ -244,16 +467,16 @@ void sparse_prefill_q8(torch::Tensor q, torch::Tensor pack, int64_t total, torch
   if (R == 0) return;
   auto st = at::cuda::getCurrentCUDAStream();
   char* p = reinterpret_cast<char*>(pack.data_ptr());
-  spf_kernel<true><<<R, 256, 0, st>>>(reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
+  launch<true>(neo, R, st, reinterpret_cast<const __half*>(q.data_ptr()), q.stride(0),
       reinterpret_cast<const __half*>(p), reinterpret_cast<const __half*>(p + total * 256), 0, 0,
-      idx.data_ptr<int>(), idx.stride(0), idx.stride(-1), cu_q.data_ptr<int>(), cu_k.data_ptr<int>(),
+      (const int*)idx.data_ptr<int>(), (long)idx.stride(0), (long)idx.stride(-1), cu_q.data_ptr<int>(), cu_k.data_ptr<int>(),
       kv_lens.data_ptr<int>(), (int)cu_q.size(0) - 1, (int)idx.size(-1), reinterpret_cast<__half*>(out.data_ptr()), out.stride(0),
       (float)scale, reinterpret_cast<const __half*>(p + total * 512), reinterpret_cast<const __half*>(p + total * 528));
 }
 """
 
-_CPP = """bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, bool has_cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale);
-void sparse_prefill_q8(torch::Tensor q, torch::Tensor pack, int64_t total, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale);"""
+_CPP = """bool sparse_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, bool has_cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale, bool neo);
+void sparse_prefill_q8(torch::Tensor q, torch::Tensor pack, int64_t total, torch::Tensor idx, torch::Tensor cu_q, torch::Tensor cu_k, torch::Tensor kv_lens, torch::Tensor out, double scale, bool neo);"""
 
 _mod = None
 _failed = False
@@ -269,7 +492,7 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_sparse_prefill_v2_sm{major}{minor}",
+            name=f"sglang_pascal_sparse_prefill_v4_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
             functions=["sparse_prefill", "sparse_prefill_q8"],
@@ -307,7 +530,7 @@ def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
         h, kv = slice(8 * g, 8 * g + 8), slice(g, g + 1)
         if not m.sparse_prefill(
             q[:, h], k[:, kv], v[:, kv], indices, cu_q, cu_k_t, has_cu_k, kv_lens, out[:, h],
-            float(scale) * 1.4426950408889634,
+            float(scale) * 1.4426950408889634, NEO,
         ):
             return None
     return out
@@ -317,5 +540,5 @@ def sparse_prefill_q8(q, pack, total, indices, cu_q, cu_k, kv_lens, scale, out):
     """One KV head and its 8 query heads over the q8_0 rows of kv_hot.HotKVCache.pack."""
     i32 = torch.int32
     _load().sparse_prefill_q8(
-        q, pack, total, indices.to(i32), cu_q.to(i32), cu_k.to(i32), kv_lens.to(i32), out, float(scale) * 1.4426950408889634
+        q, pack, total, indices.to(i32), cu_q.to(i32), cu_k.to(i32), kv_lens.to(i32), out, float(scale) * 1.4426950408889634, NEO
     )
