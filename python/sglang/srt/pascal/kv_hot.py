@@ -28,7 +28,8 @@ Env: SGLANG_PASCAL_KV_HOT=0 disables it; SGLANG_PASCAL_KV_HOT_TOKENS lines per
 running request per layer (default 32768). Memory is fitted when the cache is
 allocated (``plan``), from the VRAM free then: first the prefill chunk is halved
 (down to 2048) until its activations (~190 KB a token) plus decode graphs fit 70% of
-free VRAM; then the cache takes what is left after the scratch of ``pack`` (544 B a context token;
+free VRAM (graphs: ``graphs_bytes`` of the largest step); then the cache takes what is left after a spare
+(SGLANG_PASCAL_KV_HOT_SPARE_MB) and the scratch of ``pack`` (544 B a context token;
 SGLANG_PASCAL_KV_HOT_PACK_GB sets it), and never less than half of what is left.
 A cache smaller than asked for logs a warning; SGLANG_PASCAL_KV_HOT_STRICT=1 makes it an error.
 """
