@@ -7,9 +7,11 @@ state switching and graph pruning, and the server-args resolution.
 """
 
 import json
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from sglang.srt.arg_groups.overrides import (
     max_speculative_num_draft_tokens,
@@ -28,6 +30,7 @@ from sglang.srt.speculative.adaptive_spec_params import (
     resolve_candidate_steps_from_config,
     write_gate_config,
 )
+from sglang.srt.speculative.lookup_drafter import LookupDrafter, LookupPolicy
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -181,6 +184,56 @@ class TestGateController(CustomTestCase):
         self.assertEqual(worker.applied, [0, 1, 0, 1])
 
 
+def _lookup_width(width):
+    return mock.patch.dict(os.environ, {"SGLANG_SPEC_LOOKUP_WIDTH": str(width)})
+
+
+class TestGateWithLookup(CustomTestCase):
+    def _controller(self, threshold, graph_bs=tuple(range(1, 9))):
+        with _lookup_width(8):
+            worker = _FakeWorker(initial_steps=7)
+            ctl = AdaptiveController(worker, LookupPolicy(threshold))
+        ctl.register(_state(7))
+        ctl.init_states(cuda_graph_bs=list(graph_bs))
+        return worker, ctl
+
+    def test_gate_off_is_unchanged(self):
+        worker, ctl = self._controller(0)
+        bs = list(range(1, 9))
+        self.assertEqual(worker.build_calls, [(1, 2, bs), (3, 4, bs)])
+        self.assertFalse(any(ctl.params.gated(b) for b in range(1, 20)))
+
+    def test_states_and_graph_sizes(self):
+        worker, ctl = self._controller(4)
+        self.assertEqual(
+            worker.build_calls,
+            [(0, 1, [5, 6, 7, 8]), (1, 2, [1, 2, 3, 4]), (3, 4, [1, 2, 3, 4])],
+        )
+        self.assertEqual([ctl.params.get_steps_for_batch(b) for b in (4, 5)], [1, 0])
+
+    def test_same_threshold_as_the_gate_without_lookup(self):
+        for graphs in ([1, 2, 4, 8, 12, 16], list(range(1, 9)), None):
+            for t in (1, 4, 5, 16):
+                lookup = LookupPolicy(t)
+                plain = AdaptiveSpeculativeParams(1, cfg_path=write_gate_config(t, 1))
+                lookup.set_cuda_graph_bs(graphs)
+                plain.set_cuda_graph_bs(graphs)
+                for b in range(1, 21):
+                    self.assertEqual(
+                        lookup.gated(b), plain.get_steps_for_batch(b) == 0, (graphs, t, b)
+                    )
+
+    def test_crossing_keeps_the_matches(self):
+        with _lookup_width(8):
+            d = LookupDrafter(4, 64, 8, "cpu")
+            batch = SimpleNamespace(reqs=[SimpleNamespace(rid="a")])
+            d.match = {"a": 12}
+            self.assertEqual(d.choose(batch), 8)
+            self.assertEqual(d.choose(batch, gated=True), 1)
+            self.assertEqual(d.choose(batch), 8)
+            self.assertEqual(d.count, {1: 1, 2: 0, 4: 0, 8: 2})
+
+
 class TestGateServerArgs(CustomTestCase):
     def _args(self, **kw):
         args = ServerArgs(model_path="dummy")
@@ -240,6 +293,18 @@ class TestGateServerArgs(CustomTestCase):
                 resolution_result(args, "speculative_adaptive_config"), f.name
             )
             self.assertEqual(max_speculative_num_draft_tokens(args), 4)
+
+    def test_lookup_drafting_applies_the_gate_itself(self):
+        args = self._args(
+            speculative_num_steps=7,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=8,
+        )
+        with envs.SGLANG_SPEC_MAX_RUNNING.override(4), _lookup_width(8):
+            handle_speculative_decoding(args)
+        # LookupPolicy gates; adaptive speculation would be refused next to it
+        self.assertFalse(resolution_result(args, "speculative_adaptive"))
+        self.assertEqual(resolution_result(args, "speculative_num_steps"), 7)
 
     def test_env_off_leaves_adaptive_off(self):
         args = self._args(

@@ -1844,6 +1844,14 @@ def _enable_max_running_gate(server_args: ServerArgs) -> None:
             "decides the per-batch-size steps."
         )
         return
+    from sglang.srt.speculative.lookup_drafter import lookup_width
+
+    if lookup_width():
+        logger.info(
+            f"SGLANG_SPEC_MAX_RUNNING={max_running}: lookup drafting applies the gate "
+            "itself (LookupPolicy), one-token steps above it."
+        )
+        return
     from sglang.srt.speculative.adaptive_spec_params import write_gate_config
 
     spec_steps = cfg.speculative_num_steps or 1

@@ -114,11 +114,12 @@ def triton_chain(d, N, T, inter=None, inter_idx=None, iconv=None):
     return y.reshape(N * T, HV * D)
 
 
-def fused(d, N, T, inter=None, inter_idx=None, iconv=None, cfg=None, verify=None):
-    return gdn_step(d["qkvz"], d["ba"], d["conv"], d["convw16"].float().contiguous(),
+def fused(d, N, T, inter=None, inter_idx=None, iconv=None, cfg=None, verify=None, f32=False):
+    return gdn_step(d["qkvz"].float() if f32 else d["qkvz"], d["ba"], d["conv"], d["convw16"].float().contiguous(),
                     d["A_log"], d["dt_bias"], d["ssm"], d["slots"], d["normw"].float(),
                     H=H, HV=HV, T=T, eps=EPS, scale=SCALE, inter=inter, inter_idx=inter_idx,
-                    iconv=iconv, round_beta=(inter is None), cfg=cfg, verify=verify)
+                    iconv=iconv, round_beta=(inter is None), cfg=cfg, verify=verify,
+                    out_dtype=torch.float32 if f32 else torch.float16)
 
 
 def rel(a, b):
@@ -204,6 +205,12 @@ def run(N, T, conv_dtype, verify=False):
                 f"{torch.equal(df['ssm'], base['ssm'])} "
                 f"{bench(lambda i: fused(L[i], N, T, L[i]['inter'], idx, L[i]['iconv'], cfg=cfg, verify=True)):.1f} us")
         res.append(f"  triton {bench(lambda i: triton_chain(L[i], N, T, L[i]['inter'], idx, L[i]['iconv'])):.1f} us")
+        # fp32 in and out: what the writing steps run (KV hot cache, one card)
+        df = clone(base)
+        i_f, ic_f = mk()
+        yf = fused(df, N, T, i_f, idx, ic_f, verify=True, f32=True)
+        res.append(f"  fp32 out {rel(yf, o64):.2e} states {rel(i_f[il], s64):.2e} "
+                   f"win-eq {torch.equal(ic_f[il], ict[il])} pool-untouched {torch.equal(df['ssm'], base['ssm'])}")
         # padded row check
         dp = clone(base)
         dp["slots"][0] = -1

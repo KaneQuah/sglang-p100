@@ -11,10 +11,15 @@ newest match result that has already arrived: nothing waits for the GPU.
 
 Start with ``--speculative-num-steps W-1 --speculative-num-draft-tokens W``, which
 sizes every pool for the wide step, and ``SGLANG_SPEC_LOOKUP_WIDTH=W``.
+
+With ``SGLANG_SPEC_MAX_RUNNING=T`` a batch of more than T requests takes width 1: a
+one-token verify, no drafts. History and matching go on, so drafting resumes as
+soon as the batch shrinks.
 """
 
 from __future__ import annotations
 
+import bisect
 import logging
 import os
 from collections import deque
@@ -59,7 +64,7 @@ class LookupDrafter:
         self.have: dict[int, tuple] = {}  # slot -> (rid, tokens on the GPU)
         self.pending: deque = deque()
         self.match: dict[str, int] = {}
-        self.count = dict.fromkeys(widths(), 0)
+        self.count = dict.fromkeys([1, *widths()], 0)
 
     # -- history ---------------------------------------------------------------
     def on_prefill(self, batch, next_token_ids: torch.Tensor) -> None:
@@ -92,13 +97,14 @@ class LookupDrafter:
         event.record()
         self.pending.append((event, host, [r.rid for r in batch.reqs]))
 
-    def choose(self, batch) -> int:
-        """Width of this step: the one at least half of the requests want."""
+    def choose(self, batch, gated: bool = False) -> int:
+        """Width of this step: the one at least half of the requests want; 1 if ``gated``."""
         while self.pending and self.pending[0][0].query():
             _, host, rids = self.pending.popleft()
             self.match = dict(zip(rids, host.tolist()))
         want = sorted(self._want(self.match.get(r.rid, 0)) for r in batch.reqs)
         width = want[len(want) // 2] if len(want) % 2 else want[len(want) // 2 - 1]
+        width = 1 if gated else width
         self.count[width] += 1
         if sum(self.count.values()) % 1000 == 0:
             logger.info("Lookup drafting, steps by width: %s", self.count)
@@ -117,20 +123,32 @@ class LookupDrafter:
 
 
 class LookupPolicy:
-    """AdaptiveController policy: builds the narrower states beside the startup one."""
+    """AdaptiveController policy: builds the narrower states beside the startup one.
 
-    def __init__(self):
-        self.candidate_steps = [w - 1 for w in widths()[:-1]]
+    ``max_running`` (SGLANG_SPEC_MAX_RUNNING) > 0 adds the width-1 state for larger batches. Like
+    the gate without lookup, it compares the batch size padded to the next captured graph size."""
+
+    def __init__(self, max_running: int = 0):
+        self.max_running = max_running
+        self.candidate_steps = [0] * (max_running > 0) + [w - 1 for w in widths()[:-1]]
         self._bs: Optional[list[int]] = None
 
     def set_cuda_graph_bs(self, cuda_graph_bs) -> None:
-        self._bs = cuda_graph_bs
+        self._bs = sorted(cuda_graph_bs) if cuda_graph_bs else None
+
+    def gated(self, batch_size: int) -> bool:
+        if self.max_running <= 0:
+            return False
+        i = bisect.bisect_left(self._bs or [], batch_size)
+        return (self._bs[i] if self._bs and i < len(self._bs) else batch_size) > self.max_running
 
     def cuda_graph_bs_for_step(self, step: int):
-        return self._bs
+        if self._bs is None or self.max_running <= 0:
+            return self._bs
+        return [b for b in self._bs if self.gated(b) == (step == 0)]
 
     def get_steps_for_batch(self, batch_size: int) -> int:
-        return 1
+        return 0 if self.gated(batch_size) else 1
 
     def on_verify_complete(self, num_correct_drafts_per_req, batch_size):
         return None
