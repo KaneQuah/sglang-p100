@@ -1169,7 +1169,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
         # before capture: graphs must see the cache tensors, never their init
-        self._hot_allocate()
+        self._hot_allocate(max_num_tokens)
         self._verify_mask = maybe_create_verify_mask(
             is_draft_runner=self.runner is not None and self.runner.is_draft_worker,
             skip_prefill=False,
@@ -2701,8 +2701,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             ids = getattr(pool.layer_router, "_layers", {})
         return list(ids)
 
-    def _hot_allocate(self):
-        """Allocate every layer's hot cache before CUDA-graph capture."""
+    def _hot_allocate(self, rows: int = 0):
+        """Allocate every layer's hot cache before CUDA-graph capture of up to ``rows`` tokens a step."""
         if self._hot is None:
             return
         dtype = getattr(getattr(self.runner, "model_config", None), "dtype", torch.float16)
@@ -2713,7 +2713,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 keys[layer_id] = key
         if keys and not self._hot.layers:
             _, heads, dim = next(iter(keys.values())).shape
-            self._hot.fit(len(keys), heads, dim, dtype, self.device)
+            self._hot.fit(len(keys), heads, dim, dtype, self.device, rows)
         for layer_id, key in keys.items():
             self._hot.ensure(layer_id, key, dtype)
 

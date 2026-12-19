@@ -93,7 +93,7 @@ class SsdRowGather:
     """Gathers rows of ``table`` (a CPU tensor over a memory-mapped file: this rank's vocabulary
     shard, [rows, row_bytes] uint8) for global ids into a device buffer, in stream order."""
 
-    def __init__(self, table: torch.Tensor, vstart: int, device: torch.device, max_rows: int = 1 << 18):
+    def __init__(self, table: torch.Tensor, vstart: int, device: torch.device, max_rows: int = 0):
         assert table.dtype == torch.uint8 and table.dim() == 2 and not table.is_cuda
         self.table = table  # keeps the mapping alive
         self.vstart = int(vstart)
@@ -102,10 +102,11 @@ class SsdRowGather:
         self.threads = int(os.environ.get("SGLANG_QWEN4_GGUF_TABLE_SSD_THREADS", "16"))
         self._fn = _lib().ple_host_gather_fn()
         self._args: Dict[int, _Args] = {}
-        self._alloc(max_rows)
+        mailbox = os.environ.get("SGLANG_PASCAL_PLE_MAILBOX", "1") != "0"
+        self._alloc(max_rows or self._prompt_rows(mailbox))
         self._advise_random()
         self._server = None
-        if os.environ.get("SGLANG_PASCAL_PLE_MAILBOX", "1") != "0":
+        if mailbox:
             # buffers of its own: _alloc may replace the others
             self.box = torch.zeros(32, dtype=torch.int32, pin_memory=True)
             self.box_ids = torch.zeros(SMALL_ROWS, dtype=torch.int64, pin_memory=True)
@@ -123,6 +124,15 @@ class SsdRowGather:
             lib.ple_server_stop.argtypes = [ctypes.c_void_p]
             self._server = lib.ple_server_start(ctypes.addressof(args), self.box.data_ptr())
             atexit.register(self._stop)
+
+    @staticmethod
+    def _prompt_rows(mailbox: bool) -> int:
+        """Rows of one prompt chunk: 16 a token (Qwen4), 256 bytes each in VRAM. Without the mailbox captured graphs
+        read these buffers, which then must never be replaced by larger ones."""
+        from sglang.srt.runtime_context import get_schedule
+
+        chunk = get_schedule().chunked_prefill_size if mailbox else None
+        return min(1 << 18, 1 << (16 * (chunk + 64) - 1).bit_length()) if chunk and chunk > 0 else 1 << 18
 
     def _stop(self) -> None:
         if self._server:

@@ -717,6 +717,9 @@ class KVCacheConfigurator:
                 "(fixed per-request SWA ring capacity)."
             )
 
+        from sglang.srt.pascal import vram
+
+        vram.mark("pools")
         logger.info(
             f"Memory pool end. "
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
@@ -3849,6 +3852,9 @@ class KVCacheConfigurator:
             # has no ping-pong to absorb it.
             additional_ratio = MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER
 
+        wanted = envs.SGLANG_MAMBA_SLOTS_PER_REQUEST.get()
+        if wanted > 0:
+            return min(max(wanted, 1 + max(additional_ratio, 1)), base + additional_ratio)
         return base + additional_ratio
 
     def _apply_token_constraints(self, token_capacity: int) -> int:

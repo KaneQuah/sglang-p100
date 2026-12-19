@@ -54,6 +54,21 @@ def apply_interleaved_rope(x: torch.Tensor, mrope_section: list) -> torch.Tensor
     return x_t
 
 
+def context_rows(full: float) -> int:
+    """Rows of a cos / sin table. Pascal: no more than the context can use (a 1M table is 256 MiB of VRAM)."""
+    from sglang.srt.pascal import is_pascal
+
+    if not is_pascal():
+        return full
+    from sglang.srt.runtime_context import get_server_args
+
+    try:
+        context = getattr(get_server_args(), "context_length", None)
+    except Exception:  # no server (unit tests)
+        context = None
+    return min(int(full), context + 1024) if context else full
+
+
 class MRotaryEmbedding(RotaryEmbedding):
     """Rotary Embedding with Multimodal Sections."""
 
@@ -545,7 +560,8 @@ class YaRNScalingMRotaryEmbedding(MRotaryEmbedding):
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor, dtype=torch.float32
+            context_rows(self.max_position_embeddings * self.scaling_factor),
+            dtype=torch.float32,
         )
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
         cos = freqs.cos() * self.mscale
