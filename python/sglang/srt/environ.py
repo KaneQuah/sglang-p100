@@ -2086,6 +2086,13 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
+    # Batch-size gate over adaptive spec: draft while a decode batch holds at most
+    # this many requests, decode without drafts (steps=0) above it. 0 = off.
+    # Turns --speculative-adaptive on with a two-slot config (adaptive_spec_params.
+    # gate_config) unless --speculative-adaptive-config names a file. Under
+    # SGLANG_SPEC_LOOKUP_WIDTH the lookup policy applies the same gate instead.
+    # Off by default: on two P100s (Qwen4 Q4_K_XL, MTP) gating cost 7-11% at 4 and 8 chats.
+    SGLANG_SPEC_MAX_RUNNING = EnvInt(0)
     # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".

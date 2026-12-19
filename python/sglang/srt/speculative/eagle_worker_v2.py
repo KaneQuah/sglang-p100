@@ -1697,7 +1697,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     f"--speculative-num-steps {width - 1}, --speculative-num-draft-tokens {width}, "
                     "and no rejection sampling, adaptive speculation, PP or attention DP"
                 )
-            self.adaptive_controller = AdaptiveController(self, LookupPolicy())
+            self.adaptive_controller = AdaptiveController(
+                self, LookupPolicy(envs.SGLANG_SPEC_MAX_RUNNING.get())
+            )
         if get_spec().speculative_adaptive and self._hosts_draft:
             self.adaptive_controller = AdaptiveController(
                 self,
@@ -1827,7 +1829,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
         else:
             width = 2
             if self._lookup is not None and not batch.forward_mode.is_idle():
-                width = self._lookup.choose(batch)
+                width = self._lookup.choose(
+                    batch,
+                    gated=self.adaptive_controller.params.gated(len(batch.reqs)),
+                )
                 self.adaptive_controller._activate(width - 1)
             else:
                 self.activate_step_by_batch(batch.seq_lens.shape[0])
