@@ -68,6 +68,7 @@ def free_vram_bytes(device=None) -> int:
 
 
 GRAPHS_BYTES = int(0.3 * (1 << 30))  # decode CUDA graphs and their scratch
+SPARE_BYTES = int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "160")) << 20
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
 PACK_TOKEN = 544  # ``pack`` scratch: one KV head of every token of a request, q8_0
 
@@ -89,7 +90,8 @@ def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: 
     if chunk and chunk > 0:
         while chunk > 2048 and GRAPHS_BYTES + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
             chunk //= 2
-    left = free - GRAPHS_BYTES - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN
+    # SPARE: VRAM left for what is allocated after the fit (draft/verify graphs, prompt logprobs)
+    left = free - GRAPHS_BYTES - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - SPARE_BYTES
     reserve = max(pack - arena, 0)
     budget = max(left - reserve, left * 0.5 if reserve else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
