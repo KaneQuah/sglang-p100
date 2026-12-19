@@ -87,6 +87,43 @@ Without `--enable-mixed-chunk` too, `POST /set_internal_state` (admin key) chang
 Not tested: answer quality at 100k with an interval, KV in host RAM with an interval, one card, four cards, more than
 two chats during a document.
 
+## One card with the Neo kernels (IQ3_XXS)
+
+GSQ IQ3_XXS fits one card without expert spillover when the KV lives in host RAM. These settings use the
+[Neo kernel library](README.md#neo-kernels-optional-faster); build it first. Figures are from
+[BENCHMARKS.md](BENCHMARKS.md#neo-kernels-and-lookup-drafting-iq3_xxs-2026-12-19).
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+SGLANG_PASCAL_NEO_LIB=<build dir>/libneo_ops.so \
+SGLANG_QWEN4_GGUF_HOST_EMBED=1 \
+SGLANG_PASCAL_KV_HOST=1 SGLANG_PASCAL_KV_HOST_GB=3 SGLANG_PASCAL_KV_HOT_TOKENS=65536 \
+SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 SGLANG_SPEC_LOOKUP_WIDTH=8 \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python -m sglang.launch_server \
+  --model-path model-00001-of-00002.gguf --tokenizer-path <dir> \
+  --load-format gguf --quantization gguf --dtype float16 --tp 1 --ep-size 1 \
+  --language-model-only --ple-offload-embedding --context-length 131072 \
+  --mem-fraction-static 0.975 --chunked-prefill-size 1024 --prefill-decode-interval 16 \
+  --cuda-graph-max-bs-decode 2 --disable-prefill-cuda-graph --skip-server-warmup \
+  --max-mamba-cache-size 8 --max-running-requests 2 \
+  --speculative-algorithm NEXTN --speculative-num-steps 7 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8
+```
+
+| Chats at once | Lookup drafting | Change from the line above | Total tok/s |
+|---|---|---|---|
+| 1-2 | on | none | 94.8 / 129.2, code edit 170-173 |
+| 4 | **off** | unset `SGLANG_SPEC_LOOKUP_WIDTH`, `--speculative-num-steps 1 --speculative-num-draft-tokens 2 --cuda-graph-max-bs-decode 4 --max-mamba-cache-size 12 --max-running-requests 4` (measured with `KV_HOT_TOKENS=16384`) | 145.5 |
+| 4 | on | `--cuda-graph-max-bs-decode 8 --max-mamba-cache-size 26 --max-running-requests 8` | 124.7 |
+
+- **`SGLANG_SPEC_LOOKUP_WIDTH=8`** drafts from repeated text on top of MTP (it needs `--speculative-eagle-topk 1` and
+  the step and draft-token flags above). It pays on edits and on 1-2 chats. **Leave it off for 3 or more chats.**
+- **`SGLANG_PASCAL_KV_HOT_SPARE_MB`** (default 160) is the VRAM left free when the KV hot cache is sized, for what is
+  allocated afterwards (draft and verify graphs, prompt logprobs). A larger value means a smaller hot cache: 384
+  against 160 read a 60k document at 830 against 861 tok/s. Raise it if the server runs out of memory after start-up.
+- The server logs the hot cache it got. In this setup it is 28576 tokens a layer, less than the 65536 asked for.
+- **Two cards:** the library changes little (see BENCHMARKS.md), so it is optional there.
+
 ## One card: RAM spillover
 
 Use the card in the x16 slot. Spillover streams expert weights over PCIe, and the x4 slot would be about 4x

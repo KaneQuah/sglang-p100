@@ -137,6 +137,50 @@ The single-card IQ3_S, Q4_K_XL and Q5_K_S short-prompt numbers from 12-13 are in
 
 Open question: decode after an 8k prompt is slower than short-prompt decode on the same server. It is 13% slower on two cards (Q4_K_XL 89 vs 102) and 44% slower for single-card IQ2_S (33 vs 59). Not investigated yet.
 
+## Neo kernels and lookup drafting, IQ3_XXS (2026-12-19)
+
+Branch `p100` at `7542dbc4`, GSQ IQ3_XXS (YaRN x4 model directory, `--context-length 131072`), cards at 150 W.
+[Library build](README.md#neo-kernels-optional-faster).
+
+Total tok/s is completion tokens over wall time, prompts included: 12 short prompts of 300 tokens, N at a time.
+Code edit returns a 6,000-character Python file with one rename (about 1,600 tokens, decode rate, 2 runs).
+Read 60k is prompt tokens over time to first token for one cold 60k-token document. One run a row.
+
+### One card
+
+Settings: [CONFIGS.md § One card with the Neo kernels](CONFIGS.md#one-card-with-the-neo-kernels-iq3_xxs). MTP is 1 step
+of 2 tokens; "lookup 8" is `SGLANG_SPEC_LOOKUP_WIDTH=8` with 7 steps of 8 tokens.
+
+| Drafting | 1 chat | 2 chats | 4 chats | 8 chats | code edit | read 60k |
+|---|---|---|---|---|---|---|
+| none | 75.1 | 114.6 | 123.8 | 126.2 | - | - |
+| MTP | - | - | **145.5** | - | - | - |
+| MTP + lookup 8 | 94.8 | 129.2 | 124.7 | - | 170-173 | 861 |
+
+The "none" and "MTP" rows ran with `SGLANG_PASCAL_KV_HOT_TOKENS=16384`, 12 mamba slots and 8 / 4 running requests.
+The 4-chat lookup row ran with 26 slots and 8 running requests.
+
+With and without the library, same day, same settings (MTP + lookup 8, 2 running requests), using a library built
+from this repository:
+
+| Library | 1 chat | 2 chats | code edit | read 60k |
+|---|---|---|---|---|
+| yes | 92.3 | 128.6 | 167-173 | 863 |
+| no | 69.2 | 87.6 | 101-116 | 598 |
+
+### Two cards, with and without the library
+
+`--tp 2 --ep-size 1 --chunked-prefill-size 2048 --prefill-decode-interval 16 --max-mamba-cache-size 15`, KV placement
+automatic, MTP 1 step (`--mem-fraction-static 0.92`) or lookup 8 (`0.84`), `NCCL_P2P_LEVEL=PHB`,
+`SGLANG_QWEN4_GGUF_HOST_EMBED=1`.
+
+| Drafting | Library | 1 chat | read 60k |
+|---|---|---|---|
+| MTP | no | 105.7 | 1133 |
+| MTP | yes | 105.2 | 1161 |
+| MTP + lookup 8 | no | 106.3 | 1128 |
+| MTP + lookup 8 | yes | 104.9 | 1160 |
+
 ## PCIe traffic
 
 Sampled once a second with `nvidia-smi dmon -s tu` during the long-context and single-card runs, and split into prefill and decode using the server log. The NVML counters are short samples, so read medians and p90, not single seconds. The analyser is `pcie_analyze.py`, next to the raw data.

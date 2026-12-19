@@ -82,6 +82,45 @@ llama.cpp normalizes `nextn.hnorm` per hc stream; that is the default for GGUF
 8 requests x 2 verify tokens = 16 rows, the widest the GGUF mat-vec kernels
 take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 
+## Neo kernels (optional, faster)
+
+[Project Neo](https://github.com/JahadTK/Project-Neo) (MIT, (c) 2026 JahadTK) is a P100 engine with fast CUDA kernels
+for GGUF weights. This branch can run them inside SGLang. They are not part of the Python install: you build one
+library and point `SGLANG_PASCAL_NEO_LIB` at it. Without it the branch still works and uses its own kernels, which are
+slower on one card: on IQ3_XXS, 69 against 92 tok/s for one chat and 598 against 863 tok/s reading a 60k document.
+
+What the library takes over (`python/sglang/srt/pascal/neo.py`):
+
+- routed IQ2 / IQ3 experts, and the whole MoE block of a writing step;
+- dense Q4_K / Q5_K / Q6_K / IQ4_XS matrices whose input is a multiple of 2,048 wide.
+
+On IQ3_S with 8 of 256 experts, the expert step takes 59 us for one row instead of 115, and 344 instead of 717 for 8;
+a 1,024-token prompt chunk takes 8.5 ms instead of 24.6. Matrices it has no kernel for stay on the branch's kernels
+(the server log says `Neo expert kernels: types X / Y stay on the JIT kernels`). Measured server speeds:
+[BENCHMARKS.md](BENCHMARKS.md#neo-kernels-and-lookup-drafting-iq3_xxs-2026-12-19).
+
+### Build
+
+Needs git, CMake 3.24+, a CUDA 12.x toolkit (13 dropped sm_60) and g++-13. From the repository root:
+
+```bash
+python/sglang/srt/pascal/neo_ops/build.sh "$PWD/neo-build"
+export SGLANG_PASCAL_NEO_LIB=$PWD/neo-build/libneo_ops.so
+```
+
+The script clones Project Neo into `neo-build/`, checks out commit `f57bd1f`, applies
+`matvec-keep-parts.patch`, builds Neo's static libraries and links them with our C entry points (`neo_ops.cu`).
+It takes about 3 minutes with 4 jobs. `NVCC`, `CXX_HOST`, `JOBS` and `NEO_REPO` (a local clone instead of GitHub)
+override the defaults. Neo's licence is copied next to the library; keep it there if you pass the library on.
+
+Do not build with `--use_fast_math` or flush-to-zero: the kernels read quantized weights as denormal floats.
+
+### Use
+
+Export `SGLANG_PASCAL_NEO_LIB` before `sglang.launch_server`; unset it to turn the library off. Weights are
+rearranged in VRAM at load (same size). Only sm_60 (P100) has been built and tested. Settings:
+[CONFIGS.md § One card with the Neo kernels](CONFIGS.md#one-card-with-the-neo-kernels-iq3_xxs).
+
 ## Measured (2026-12-08)
 
 **Current numbers are in [BENCHMARKS.md](BENCHMARKS.md)** (2026-12-14, `d39750d8`): 1 and 2 cards, Q4_K_XL / Q5_K_S /
