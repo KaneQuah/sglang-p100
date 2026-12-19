@@ -2180,6 +2180,12 @@ class Envs:
     # still writes. Requires --enable-hierarchical-cache. Off keeps the
     # donated GPU slot and the previous ratio.
     SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT = EnvBool(False)
+    # State slots counted per running request when --max-mamba-cache-size caps
+    # max_running_requests. 0: the strategy's own number (extra_buffer_lazy with
+    # SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK: 3). At least the live and tracking slots (2 there):
+    # more requests then run at once, and fewer finished prefixes keep a state to resume from.
+    # Admission counts slots itself, so a request that finds none waits.
+    SGLANG_MAMBA_SLOTS_PER_REQUEST = EnvInt(0)
 
     # ===================================================================
     # CUDA graphs and execution buffers

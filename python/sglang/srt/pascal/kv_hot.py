@@ -42,6 +42,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.pascal import vram
 
 logger = logging.getLogger(__name__)
 
@@ -67,10 +68,17 @@ def free_vram_bytes(device=None) -> int:
     return int(free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
 
 
-GRAPHS_BYTES = int(0.3 * (1 << 30))  # decode CUDA graphs and their scratch
-SPARE_BYTES = int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "160")) << 20
+GRAPHS_BYTES = int(0.3 * (1 << 30))  # decode CUDA graphs and their scratch, when their rows are not known
+SPARE_BYTES = int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "112")) << 20
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
 PACK_TOKEN = 544  # ``pack`` scratch: one KV head of every token of a request, q8_0
+
+
+def graphs_bytes(rows: int) -> int:
+    """VRAM the decode / verify graphs take after the fit: kernel code, scratch and logits. ``rows``: tokens of the
+    largest step. Measured on one P100 (Qwen4, MiB): 102 for 8 rows; with lookup widths 2, 4 and 8, 191 for 16 and
+    313 for 32."""
+    return (48 << 20) + rows * (9 << 20) if rows else GRAPHS_BYTES
 
 
 def pack_bytes() -> int:
@@ -84,14 +92,15 @@ def pack_bytes() -> int:
     return ctx * PACK_TOKEN + (32 << 20)
 
 
-def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: int, arena: int = 0, pack: int = 0):
+def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: int, arena: int = 0, pack: int = 0,
+         graphs: int = GRAPHS_BYTES):
     """(chunk, lines per layer) that fit ``free`` bytes of VRAM. ``arena``: bytes of the
     prefill arena (already allocated, so not in ``free``) the QSA pack can use."""
     if chunk and chunk > 0:
-        while chunk > 2048 and GRAPHS_BYTES + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
+        while chunk > 2048 and graphs + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
             chunk //= 2
     # SPARE: VRAM left for what is allocated after the fit (draft/verify graphs, prompt logprobs)
-    left = free - GRAPHS_BYTES - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - SPARE_BYTES
+    left = free - graphs - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - SPARE_BYTES
     reserve = max(pack - arena, 0)
     budget = max(left - reserve, left * 0.5 if reserve else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
@@ -150,9 +159,9 @@ class HotKVCache:
         self.layers: Dict[int, _Layer] = {}
         self.tickets = torch.zeros((4096,), dtype=torch.int32, device=device)
 
-    def fit(self, layers: int, heads: int, dim: int, dtype, device):
+    def fit(self, layers: int, heads: int, dim: int, dtype, device, rows: int = 0):
         """Fit the prefill chunk and ``lines`` to the VRAM free now; call once, before
-        the first ``ensure``, on every TP rank (the chunk is agreed across ranks)."""
+        the first ``ensure``, on every TP rank (the chunk is agreed across ranks). ``rows``: see ``graphs_bytes``."""
         from sglang.srt.runtime_context import get_context, get_schedule
 
         global _fitted
@@ -170,7 +179,8 @@ class HotKVCache:
             from sglang.srt.pascal import host_experts
 
             arena = host_experts.arena_bytes()
-        chunk, lines = plan(free, want, self.lines, layers, per_line, arena=arena, pack=pack_bytes())
+        chunk, lines = plan(free, want, self.lines, layers, per_line, arena=arena, pack=pack_bytes(),
+                            graphs=graphs_bytes(rows))
         from sglang.srt.runtime_context import get_parallel
 
         if get_parallel().launch_world_size > 1:
@@ -183,9 +193,10 @@ class HotKVCache:
             get_context().override("pascal.kv_hot.fit", chunked_prefill_size=chunk)
         logger.info(
             "KV hot cache fitted to %.2f GiB free VRAM: %d -> %d tokens/layer, %d layers; "
-            "prefill chunk %s -> %s; prefill arena %.0f MiB", free / (1 << 30), self.lines, lines,
-            layers, want, chunk, arena / 2**20,
+            "prefill chunk %s -> %s; prefill arena %.0f MiB; %.0f MiB kept for graphs of %d rows", free / (1 << 30), self.lines, lines,
+            layers, want, chunk, arena / 2**20, graphs_bytes(rows) / 2**20, rows,
         )
+        vram.mark("before the hot cache")
         _fitted = lines
         if lines < self.lines:
             msg = (

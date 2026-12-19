@@ -50,6 +50,7 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
+from sglang.srt.pascal import vram
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -354,6 +355,7 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
+        vram.mark_peak(f"prompt {forward_batch.input_ids.shape[0]} rows")
         return ret
 
     def _execute_extend_cp(

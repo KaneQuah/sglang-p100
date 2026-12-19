@@ -422,7 +422,8 @@ def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: tor
 # Above this many activation rows, dequantize once and use cuBLAS hgemm.
 # (P100: fused Q8_0R beats dequant+cuBLAS up to ~24 rows; other types: ~16)
 FUSED_MAX_M = 24
-_DEQUANT_MAX_ROWS = 16384  # rows expanded to fp16 at a time (64 MB at 2,048 columns)
+_DEQUANT_MAX_ROWS = 16384  # up to here a weight is expanded to fp16 at once (64 MB at 2,048 columns)
+_HEAD_PART = 4096  # rows of a larger one (LM head) expanded at a time
 # Q4_K, Q5_K, Q6_K, IQ4_NL: dense M<=16 mat-vec through the CUDA vecdot kernel.
 _VEC_CUDA_TYPES = {12, 13, 14, 20}
 _L8_CUDA_TYPES = frozenset((16, 17, 18, 19, 21, 22, 23, 29))
@@ -462,8 +463,8 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
             return x @ w.T
         # LM head over many rows (prompt logprobs): 970 MB of fp16 at once does not fit
         y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
-        for r in range(0, rows, _DEQUANT_MAX_ROWS):
-            part = weight[r : min(rows, r + _DEQUANT_MAX_ROWS)]
+        for r in range(0, rows, _HEAD_PART):
+            part = weight[r : min(rows, r + _HEAD_PART)]
             y[:, r : r + part.shape[0]] = x @ dequantize(part, quant_type, part.shape[0], N, x.dtype).T
         return y
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
