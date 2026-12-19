@@ -7,7 +7,8 @@ correctness.
 
 Token history, matching and proposals live on the GPU, one row a request slot.
 The host only picks the step width (2, 4 or ``SGLANG_SPEC_LOOKUP_WIDTH``), from the
-newest match result that has already arrived: nothing waits for the GPU.
+newest match result that has already arrived: nothing waits for the GPU. Which result
+has arrived differs between the cards of a TP group, so rank 0's choice goes to all.
 
 Start with ``--speculative-num-steps W-1 --speculative-num-draft-tokens W``, which
 sizes every pool for the wide step, and ``SGLANG_SPEC_LOOKUP_WIDTH=W``.
@@ -57,7 +58,9 @@ def _module():
 
 
 class LookupDrafter:
-    def __init__(self, slots: int, context_len: int, width: int, device):
+    def __init__(self, slots: int, context_len: int, width: int, device, tp_group=None):
+        self.tp_group = tp_group if tp_group is not None and tp_group.world_size > 1 else None
+        self.disagreed = 0  # steps where this rank alone would have picked another width
         self.width, self.k = width, width - 2
         self.hist = torch.zeros((slots, context_len + 2 * width), dtype=torch.int32, device=device)
         self.next = torch.zeros((slots, self.k), dtype=torch.int32, device=device)
@@ -104,11 +107,20 @@ class LookupDrafter:
             self.match = dict(zip(rids, host.tolist()))
         want = sorted(self._want(self.match.get(r.rid, 0)) for r in batch.reqs)
         width = want[len(want) // 2] if len(want) % 2 else want[len(want) // 2 - 1]
-        width = 1 if gated else width
+        width = 1 if gated else self._agree(width)
         self.count[width] += 1
         if sum(self.count.values()) % 1000 == 0:
-            logger.info("Lookup drafting, steps by width: %s", self.count)
+            logger.info("Lookup drafting, steps by width: %s, overruled by rank 0: %d", self.count, self.disagreed)
         return width
+
+    def _agree(self, width: int) -> int:
+        """Rank 0's width. Ranks running different widths would hang in the next collective."""
+        if self.tp_group is None:
+            return width
+        box = torch.tensor([width], dtype=torch.int32)
+        torch.distributed.broadcast(box, src=self.tp_group.ranks[0], group=self.tp_group.cpu_group)
+        self.disagreed += int(box) != width
+        return int(box)
 
     def _want(self, match: int) -> int:
         tiers = widths()

@@ -1796,6 +1796,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 pool.req_to_token.shape[1],
                 lookup_width(),
                 self.device,
+                tp_group=get_parallel().tp_group,
             )
 
     def forward_batch_generation(
