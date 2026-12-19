@@ -1,0 +1,21 @@
+--- a/engine/src/matvec.cu
++++ b/engine/src/matvec.cu
+@@ -854,6 +854,9 @@
+     static const bool on = env_int("NEO_MVS_9", 1) != 0;
+     return on;
+ }
++}  // namespace
++thread_local bool ls_keep_parts = false;  // SGLang: leave the split-K sums in scratch().part, the caller adds them
++namespace {
+ template <int T>
+ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int nc, int ldy, int mode,
+                cudaStream_t st) {
+@@ -905,7 +908,7 @@
+         switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) default: throw std::runtime_error("ls matvec: bad ncols"); }
+ #undef C
+     }
+-    if (nch > 1 && !cnt)
++    if (nch > 1 && !cnt && !ls_keep_parts)
+         k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, nch, nc, (int)nr, y, ldy,
+                                                                                 (int)r0, mode);
+ }
