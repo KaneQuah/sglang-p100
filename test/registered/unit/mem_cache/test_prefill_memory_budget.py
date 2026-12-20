@@ -1007,14 +1007,19 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         cache.evict_for_alloc = lambda demand: None
         return allocator, cache, state_free
 
-    def test_fixed_pool_ignores_state_slots_without_pinned_device_slots(self):
+    def test_fixed_pool_waits_for_state_slots_without_pinned_device_slots(self):
+        """A pool with no free or evictable slot admits no one and parks a
+        continuing chunk that needs a slot: taking it would raise."""
         allocator, cache, _ = self._fixture(
             has_pinned=False, free_slots=0, evictable_mamba=0
         )
         budget = PrefillBudget(allocator, cache)
-        self.assertFalse(budget.has_state_slots)
-        self.assertTrue(budget.admits_more())
-        self.assertTrue(budget.prepare_state_slots(1))
+        self.assertTrue(budget.has_state_slots)
+        self.assertFalse(budget.admits_more())
+        self.assertFalse(budget.prepare_state_slots(1))
+        chunk = dict(extend_input_len=8, max_new_tokens=4, chunk_limit=16)
+        self.assertIsNone(budget.fit_chunk(None, state_slots=1, **chunk))
+        self.assertEqual(budget.fit_chunk(None, state_slots=0, **chunk), 16)
 
     def test_fixed_pool_state_slot_budget_tracks_unpinned_evictables_and_reservations(
         self,

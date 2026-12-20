@@ -206,12 +206,12 @@ class PrefillBudget:
         self.allocator = allocator
         self.tree_cache = tree_cache
         self._state = allocator.state
-        # Fixed pools only need admission-time state-slot accounting when an
-        # external linker can pin and defer releasing evicted state slots.
-        self.has_state_slots = (
-            isinstance(self._state, StateStorage)
-            and isinstance(tree_cache, UnifiedRadixCache)
-            and tree_cache.has_pinned_device_slots
+        # Count state slots at admission for fixed pools too. max_running_requests
+        # alone does not keep the pool from running out: the 2-3 slots a request of
+        # extra_buffer_lazy / SGLANG_MAMBA_SLOTS_PER_REQUEST leave out the cached
+        # state a resumed chat is copied from, and a shortfall at allocation is fatal.
+        self.has_state_slots = isinstance(self._state, StateStorage) and isinstance(
+            tree_cache, UnifiedRadixCache
         )
         self.pending_state_slots = 0
         # Logical token alignment width: one allocator page, or a full CP group.
@@ -399,6 +399,9 @@ class PrefillBudget:
         request_rows: int = 0,
         chunk_align: int | None = None,
     ) -> int | None:
+        # A continuing chunk may need a new tracking slot: it waits for one.
+        if state_slots and not self.prepare_state_slots(state_slots):
+            return None
         return chunk_limit
 
     def reserve(
