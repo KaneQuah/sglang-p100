@@ -28,7 +28,7 @@ with `NCCL_P2P_LEVEL=PHB SGLANG_QWEN4_GGUF_HOST_EMBED=1`.
 |---|---|---|
 | Chat, agents, coding, 1-8 streams | Q4_K_XL + MTP (`--speculative-algorithm NEXTN --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2 --max-running-requests 8`) | Code and edit prompts: 143 / 190 / 242 / 289 tok/s at 1 / 2 / 4 / 8 streams. Prose: 126 / 167 / 218 / 266. 8k prefill 1199 tok/s (1245 plain) |
 | Best quality | Q5_K_S + MTP, `--max-running-requests 4 --max-mamba-cache-size 20` | Code and edit prompts: 138 / 181 / 228 tok/s at 1 / 2 / 4 streams. Plain decode at 8 streams: 252 |
-| Most KV in VRAM | GSQ IQ3_S, plain | 523k KV tokens. Decode 86 / 135 / 166 / 204. MTP loses at 8 streams; the fix (`SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND=1` + steps=0 gate) is on branch `p100-mtp-gate`, not merged here |
+| Most KV in VRAM | GSQ IQ3_S, plain | 523k KV tokens. Decode 86 / 135 / 166 / 204. MTP loses at 8 streams; `SGLANG_SPEC_MAX_RUNNING` can stop drafting there (not measured on IQ3_S) |
 | Long context, up to 128k | Any quant on default flags, plus `--context-length N` | KV moves to host RAM automatically, with a VRAM hot cache. Q4_K_XL is fastest here: 84 tok/s at 1 stream and 110 total at 8 streams at 128k, prefill 1005 tok/s |
 | Long context, 512k-1M | **GSQ IQ3_S**, default flags plus `--context-length 1048576 --chunked-prefill-size 8192` | Only IQ3_S leaves VRAM for the full hot cache. 1 stream: 62 tok/s at 512k, 52 at 1M; 8 streams total 70 / 42. Prefill 618 / 389 tok/s. Q4_K_XL and Q5_K_S get about a tenth of the hot cache: prefill falls to 425 / 283 tok/s at 512k and 121 at 1M (Q4), and 8 streams OOM (Q4 at 1M, Q5 at 512k). Use `--max-running-requests 4` if you must run them that long |
 
@@ -91,7 +91,7 @@ two chats during a document.
 
 GSQ IQ3_XXS fits one card without expert spillover when the KV lives in host RAM. These settings use the
 [Neo kernel library](README.md#neo-kernels-optional-faster); build it first. Figures are from
-[BENCHMARKS.md](BENCHMARKS.md#neo-kernels-and-lookup-drafting-iq3_xxs-2026-12-19).
+[BENCHMARKS.md](BENCHMARKS.md#after-the-vram-and-prompt-attention-work-2026-12-20).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 \
@@ -110,18 +110,24 @@ python -m sglang.launch_server \
   --speculative-algorithm NEXTN --speculative-num-steps 7 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8
 ```
 
-| Chats at once | Lookup drafting | Change from the line above | Total tok/s |
+| Chats at once | Change from the line above | Total tok/s | Hot cache, tokens a layer |
 |---|---|---|---|
-| 1-2 | on | none | 94.8 / 129.2, code edit 170-173 |
-| 4 | **off** | unset `SGLANG_SPEC_LOOKUP_WIDTH`, `--speculative-num-steps 1 --speculative-num-draft-tokens 2 --cuda-graph-max-bs-decode 4 --max-mamba-cache-size 12 --max-running-requests 4` (measured with `KV_HOT_TOKENS=16384`) | 145.5 |
-| 4 | on | `--cuda-graph-max-bs-decode 8 --max-mamba-cache-size 26 --max-running-requests 8` | 124.7 |
+| 1-2 | none | 92.3 / 128.4, code edit 168-172 | 62232 |
+| 4 | `--cuda-graph-max-bs-decode 4 --max-mamba-cache-size 12 --max-running-requests 4 --mamba-radix-cache-strategy extra_buffer_lazy` | 158.1, code edit 167-168 | 25880 |
+| 8 | unset `SGLANG_SPEC_LOOKUP_WIDTH`, set `SGLANG_MAMBA_SLOTS_PER_REQUEST=2`, `--speculative-num-steps 1 --speculative-num-draft-tokens 2 --cuda-graph-max-bs-decode 8 --max-mamba-cache-size 18 --max-running-requests 8 --mamba-radix-cache-strategy extra_buffer_lazy` | 157.2 at 4 chats, 170.3 at 8 | 8760 |
 
+- **Which to take:** the 4-chat line for long conversations, because its hot cache is three times larger. With 8 chats on it,
+  four wait (first token after about 7.5 s). The 8-chat line runs all eight (0.65 s).
 - **`SGLANG_SPEC_LOOKUP_WIDTH=8`** drafts from repeated text on top of MTP (it needs `--speculative-eagle-topk 1` and
-  the step and draft-token flags above). It pays on edits and on 1-2 chats. **Leave it off for 3 or more chats.**
-- **`SGLANG_PASCAL_KV_HOT_SPARE_MB`** (default 160) is the VRAM left free when the KV hot cache is sized, for what is
-  allocated afterwards (draft and verify graphs, prompt logprobs). A larger value means a smaller hot cache: 384
-  against 160 read a 60k document at 830 against 861 tok/s. Raise it if the server runs out of memory after start-up.
-- The server logs the hot cache it got. In this setup it is 28576 tokens a layer, less than the 65536 asked for.
+  the step and draft-token flags above). It pays on edits; on fresh text it makes no difference up to 4 chats.
+- **`extra_buffer_lazy`** needs 3 state slots a chat instead of 4 (with `SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1`).
+  `SGLANG_MAMBA_SLOTS_PER_REQUEST=2` allows 2: more chats at once, fewer finished prefixes to resume from.
+- **`SGLANG_PASCAL_KV_HOT_SPARE_MB`** (default 112) is the VRAM left free when the KV hot cache is sized, for what is
+  allocated afterwards. Free VRAM fell to about 60 MB in our tests without an error. Raise the value if the server runs
+  out of memory after start-up; the hot cache gets smaller.
+- **`SGLANG_PASCAL_SPARSE_PREFILL_NEO=0`** goes back to the older prompt attention kernel (about 2.5% slower on a 60k read).
+- **`SGLANG_SPEC_MAX_RUNNING=N`** stops drafting above N running requests. Off by default: on two cards it cost 7-21%.
+- The server logs the hot cache it got.
 - **Two cards:** the library changes little (see BENCHMARKS.md), so it is optional there.
 
 ## One card: RAM spillover

@@ -52,7 +52,7 @@ Total tok/s at 1 / 2 / 4 / 8 streams:
 | IQ3_S | MTP | 104 / 134 / 170 / 160 | 116 / 156 / 188 / 175 | 118 / 154 / 188 / 174 | 1030 |
 
 - On Q4_K_XL and Q5_K_S, MTP wins at every stream count.
-- On IQ3_S, MTP loses to plain at 8 streams. The gated fix is on unmerged branch `p100-mtp-gate`.
+- On IQ3_S, MTP loses to plain at 8 streams. `SGLANG_SPEC_MAX_RUNNING` can stop drafting there (not measured on IQ3_S).
 - Q5_K_S with MTP fits 4 streams (`--max-running-requests 4 --max-mamba-cache-size 20`).
 - Within 2% of the 12-12 numbers (`91a9942`).
 
@@ -180,6 +180,29 @@ automatic, MTP 1 step (`--mem-fraction-static 0.92`) or lookup 8 (`0.84`), `NCCL
 | MTP | yes | 105.2 | 1161 |
 | MTP + lookup 8 | no | 106.3 | 1128 |
 | MTP + lookup 8 | yes | 104.9 | 1160 |
+
+### After the VRAM and prompt attention work (2026-12-20)
+
+Same tests, with the KV hot cache given the VRAM it can use and prompt attention on a port of Neo's kernel.
+"Chats + document" is a cold 60k document (two 30k ones in the last row) arriving beside running chats.
+
+| One card, IQ3_XXS ([settings](CONFIGS.md#one-card-with-the-neo-kernels-iq3_xxs)) | 1 chat | 2 chats | 4 chats | 8 chats | code edit | read 60k | chats + document |
+|---|---|---|---|---|---|---|---|
+| 1-2 chats, lookup 8 | 92.3 | 128.4 | - | - | 168-172 | 891 | - |
+| 4 chats, lookup 8 | - | - | 158.1 | - | 167-168 | 874 | 3 chats at 45.0 tok/s, longest gap 1.3 s |
+| 8 chats, MTP | - | - | 157.2 | 170.3 | - | - | 6 chats at 71.3 tok/s, longest gap 1.3 s |
+
+Two cards, Q4_K_XL, MTP: 64 short prompts of 300 tokens, total tok/s (mean of 4 runs, 2 for "before"):
+
+| Build | 4 chats | 8 chats |
+|---|---|---|
+| before (`a6ee0070`) | 211.9 | 250.0 |
+| after, older prompt attention kernel | 212.4 | 249.1 |
+| after | 212.5 | 249.6 |
+
+Reading 60k tokens on two cards, KV in VRAM: 1261 before, 1292 with the new prompt attention kernel (mean of 3).
+Quality over 8,192 tokens, new kernel against old: mean NLL +0.0011 ± 0.0017 on one card and +0.0023 ± 0.0013 on two
+(standard error over 64 texts). Greedy repeats are identical on both.
 
 ## PCIe traffic
 
