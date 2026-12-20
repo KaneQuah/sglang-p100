@@ -114,10 +114,26 @@ python -m sglang.launch_server \
 |---|---|---|---|
 | 1-2 | none | 92.3 / 128.4, code edit 168-172 | 62232 |
 | 4 | `--cuda-graph-max-bs-decode 4 --max-mamba-cache-size 12 --max-running-requests 4 --mamba-radix-cache-strategy extra_buffer_lazy` | 158.1, code edit 167-168 | 25880 |
-| 8 | unset `SGLANG_SPEC_LOOKUP_WIDTH`, set `SGLANG_MAMBA_SLOTS_PER_REQUEST=2`, `--speculative-num-steps 1 --speculative-num-draft-tokens 2 --cuda-graph-max-bs-decode 8 --max-mamba-cache-size 18 --max-running-requests 8 --mamba-radix-cache-strategy extra_buffer_lazy` | 157.2 at 4 chats, 170.3 at 8 | 8760 |
+| 8, short requests | unset `SGLANG_SPEC_LOOKUP_WIDTH`, set `SGLANG_MAMBA_SLOTS_PER_REQUEST=2`, `--speculative-num-steps 1 --speculative-num-draft-tokens 2 --cuda-graph-max-bs-decode 8 --max-mamba-cache-size 18 --max-running-requests 8 --mamba-radix-cache-strategy extra_buffer_lazy` | 157.2 at 4 chats, 170.3 at 8 | 8760 |
+| 8 long conversations | the 8-chat line with `--cuda-graph-max-bs-decode 4 --max-running-requests 4` and `SGLANG_PASCAL_KV_HOST_GB=5` | see below | 9416 |
 
-- **Which to take:** the 4-chat line for long conversations, because its hot cache is three times larger. With 8 chats on it,
-  four wait (first token after about 7.5 s). The 8-chat line runs all eight (0.65 s).
+- **Which to take:** the 4-chat line for up to 4 long conversations: its hot cache is three times larger. The 8-chat line
+  gives the first token soonest for 8 short requests (0.65 s, against 7.5 s on the 4-chat line).
+- **8 long conversations** need free state slots and KV for the chats that are not writing. On the 8-chat line the running
+  requests take 16 of the 18 slots, so finished turns are dropped and read again. Measured with 12-turn chats growing to
+  about 20k tokens, time to first token over the last four turns:
+
+  | Settings | Chats | Median | Longest | Prompt from cache |
+  |---|---|---|---|---|
+  | 4-chat line | 4 | 5.1 s | 7.4 s | 90% |
+  | 4-chat line | 8 | 99 s | 124 s | 37% |
+  | 8 short requests | 8 | 67 s | 107 s | 56% |
+  | 8 long conversations | 4 | 2.8 s | 6.6 s | 90% |
+  | 8 long conversations | 8 | 16.7 s | 21.1 s | 90% |
+
+  Two cards (Q4_K_XL, 40 slots) held 8 such chats at a median of 5.7 s.
+- **Update builds older than 2026-12-21** before using the 4- and 8-chat lines: when the state slots ran out, the server
+  stopped with `StateSlotsExhausted`. Requests now wait.
 - **`SGLANG_SPEC_LOOKUP_WIDTH=8`** drafts from repeated text on top of MTP (it needs `--speculative-eagle-topk 1` and
   the step and draft-token flags above). It pays on edits; on fresh text it makes no difference up to 4 chats.
 - **`extra_buffer_lazy`** needs 3 state slots a chat instead of 4 (with `SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1`).
