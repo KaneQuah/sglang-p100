@@ -382,6 +382,8 @@ def build_qwen4exp_config(gguf_path: str) -> dict:
     """HF ``qwen4_exp`` config dict from GGUF metadata (for a sidecar config.json)."""
     import gguf
 
+    import sglang.srt.pascal.gguf_q2_0  # noqa: F401 - makes Q2_0 a valid type
+
     r = gguf.GGUFReader(gguf_path)
     arch = bytes(r.fields["general.architecture"].parts[-1]).decode()
     if arch != "qwen4exp":
@@ -402,13 +404,16 @@ def build_qwen4exp_config(gguf_path: str) -> dict:
     head_dim = f("attention.key_length")
     rope_dim = f("rope.dimension_count")
     sections = [s for s in (f("rope.dimension_sections") or [11, 11, 10, 0]) if s][:3]
-    recurrent = as_list(f("attention.recurrent_layers"))[:n_layers]
-    layer_types = ["linear_attention" if x else "full_attention" for x in recurrent]
-    ratios = [x for x in as_list(f("attention.compress_ratios")) if x]
+    compress = as_list(f("attention.compress_ratios"))
+    # files without recurrent_layers (Qwen3.8-Flash-Next): only full attention compresses its keys
+    recurrent = f("attention.recurrent_layers")
+    recurrent = [not c for c in compress] if recurrent is None else as_list(recurrent)
+    layer_types = ["linear_attention" if x else "full_attention" for x in recurrent[:n_layers]]
+    ratios = [x for x in compress if x]
     vocab = len(r.fields["tokenizer.ggml.tokens"].data)
-    from sglang.srt.model_loader.weight_utils import _gguf_split_files
+    from sglang.srt.model_loader.weight_utils import _gguf_tensors
 
-    all_tensors = [t for p in _gguf_split_files(gguf_path) for t in gguf.GGUFReader(p).tensors]
+    all_tensors = _gguf_tensors(gguf_path)
     tensor_names = {t.name for t in all_tensors}
     ple_rows = next(
         (int(t.shape[-1]) for t in all_tensors if t.name == "per_layer_token_embd.weight"), None

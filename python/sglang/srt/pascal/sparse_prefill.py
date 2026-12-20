@@ -534,6 +534,13 @@ def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
     shape is not the supported one."""
     if not ENABLED or q.dtype != torch.float16:
         return None
+    if q.dim() == 3 and k.dim() == 3 and q.shape[2] == 256:
+        from sglang.srt.pascal.q8heads import needs_pad, pad8, unpad8
+
+        g, qh = k.shape[1], q.shape[1]
+        if needs_pad(qh, g):
+            out = sparse_prefill(pad8(q, g), k, v, indices, cu_q, cu_k, kv_lens, scale)
+            return None if out is None else unpad8(out, g, qh)
     if q.dim() != 3 or k.dim() != 3 or q.shape[1] != 8 * k.shape[1] or q.shape[2] != 256:
         return None
     m = _load()
