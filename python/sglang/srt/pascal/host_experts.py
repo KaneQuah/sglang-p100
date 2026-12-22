@@ -120,7 +120,7 @@ def finalize_host_module(module) -> None:
             hosts.append((name, _backings[-1]))
     if hosts and torch.cuda.is_available():
         if len(hosts) == 2:
-            _register_staging(module, hosts)
+            module._pascal_host_key = _register_staging(module, hosts)
             from sglang.srt.pascal import expert_pull
 
             expert_pull.reserve(module.w13_qweight.data, module.w2_qweight.data)
@@ -183,6 +183,7 @@ class _Stager:
         self.tick = 0
         self.copies = 0
         self.borrows = 0
+        self.cache = None  # expert_pull.ExpertCache in the slots while writing; False: does not fit
 
     def register(self, layer_id: int, hosts: list[tuple[str, torch.Tensor]]) -> None:
         entries, off = [], 0
@@ -240,6 +241,12 @@ class _Stager:
             return None
         if torch.cuda.is_current_stream_capturing():
             return None
+        if self.cache:
+            self.cache.clear()
+            if layer_id == self.order[0]:  # decode steps may have written every slot since the last prompt
+                self.stream.wait_stream(torch.cuda.current_stream())
+                for s in self.slots:
+                    s.layer = None
         s = self._issue(layer_id, None)
         self.tick += 1
         s.last_use = self.tick
@@ -270,6 +277,8 @@ class _Stager:
         if not cands:
             return None
         s = max(cands, key=lambda s: s.last_use)
+        if self.cache:
+            self.cache.clear()
         torch.cuda.current_stream().wait_event(s.ready)
         s.layer = None
         self.borrows += 1
@@ -291,14 +300,31 @@ def staged_experts(layer, m: int):
     Pass the slot to release_staged after the kernels that read the tensors are queued."""
     if _stager is None:
         return None
-    lid = getattr(layer, "layer_id", None)
-    if lid is None:
-        return None
-    return _stager.acquire(int(lid), m)
+    key = getattr(layer, "_pascal_host_key", None)
+    return None if key is None else _stager.acquire(key, m)
 
 
 def release_staged(slot) -> None:
     _Stager.release(slot)
+
+
+def expert_cache():
+    """The decode cache of experts in the staging slots, built at the first decode step; None if it does not fit."""
+    if _stager is None or not _stager.slots:
+        return None
+    if _stager.cache is None:
+        if torch.cuda.is_current_stream_capturing():  # its state would be reset by every replay
+            logger.warning("Pascal host experts: no eager decode step before graph capture, decode cache off")
+            return None
+        from sglang.srt.pascal.expert_pull import ExpertCache, max_routes
+
+        sizes = {i: sum(h.numel() * h.element_size() // h.shape[0] for _, h, _ in e) for i, e in _stager.layers.items()}
+        _stager.cache = ExpertCache.build(sizes, [s.buf for s in _stager.slots], max_routes()) or False
+        logger.info(
+            "Pascal host experts: decode cache of %s experts a layer in %d staging slots",
+            _stager.cache.ways if _stager.cache else "no", len(_stager.slots),
+        )
+    return _stager.cache or None
 
 
 def arena_bytes() -> int:
@@ -317,10 +343,16 @@ def return_scratch(slot) -> None:
     _Stager.give_back(slot)
 
 
-def _register_staging(module, hosts) -> None:
+def _register_staging(module, hosts):
+    """Returns the layer's key in the stager. The MTP draft model numbers its layers from 0 too: a layer id already
+    taken gets a key after all others (its prompt pass follows the target's)."""
     global _stager
     if os.environ.get("SGLANG_PASCAL_HX_STAGE", "1") == "0" or not torch.cuda.is_available():
-        return
+        return None
     if _stager is None:
         _stager = _Stager()
-    _stager.register(int(module.layer_id), hosts)
+    key = int(module.layer_id)
+    while key in _stager.layers:
+        key += 1000
+    _stager.register(key, hosts)
+    return key

@@ -864,6 +864,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
+        if _ROUTE_DUMP and not torch.cuda.is_current_stream_capturing():
+            _dump_routes(layer, topk_ids)
         w1, w2, staged = layer.w13_qweight, layer.w2_qweight, None
         if getattr(layer, "_pascal_host_experts", False):
             from sglang.srt.pascal.host_experts import staged_experts
@@ -875,7 +877,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             else:
                 from sglang.srt.pascal import expert_pull
 
-                pulled = expert_pull.pull(w1, w2, topk_ids)
+                pulled = expert_pull.pull(w1, w2, topk_ids, layer._pascal_host_key)
                 if pulled is not None:
                     w1, w2, topk_ids = pulled
         output = fused_moe_gguf(
@@ -893,6 +895,16 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
             release_staged(staged[0])
         return StandardCombineInput(hidden_states=output)
+
+
+# SGLANG_PASCAL_ROUTE_DUMP=<dir>: append every eager batch's routes, <dir>/r<rank>-l<layer>.bin, int16 [m, topk]
+_ROUTE_DUMP = os.environ.get("SGLANG_PASCAL_ROUTE_DUMP", "")
+
+
+def _dump_routes(layer: torch.nn.Module, topk_ids: torch.Tensor) -> None:
+    os.makedirs(_ROUTE_DUMP, exist_ok=True)
+    with open(f"{_ROUTE_DUMP}/r{torch.cuda.current_device()}-l{layer.layer_id}.bin", "ab") as f:
+        f.write(topk_ids.to(torch.int16).cpu().numpy().tobytes())
 
 
 class GGUFEmbeddingMethod(GGUFLinearMethod):
