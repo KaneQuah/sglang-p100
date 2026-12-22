@@ -70,7 +70,15 @@ def free_vram_bytes(device=None) -> int:
 
 
 GRAPHS_BYTES = int(0.3 * (1 << 30))  # decode CUDA graphs and their scratch, when their rows are not known
-SPARE_BYTES = int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "112")) << 20
+
+
+def spare_bytes() -> int:
+    """112 MiB held on the P100. The T10 (14.6 GiB) ran out by 64 MiB at 128k with 205 MiB lost to fragments."""
+    from sglang.srt.pascal import has_tensor_cores
+
+    return int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "352" if has_tensor_cores() else "112")) << 20
+
+
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
 PACK_TOKEN = 544  # ``pack`` scratch: one KV head of every token of a request, q8_0
 
@@ -101,7 +109,7 @@ def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: 
         while chunk > 2048 and graphs + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
             chunk //= 2
     # SPARE: VRAM left for what is allocated after the fit (draft/verify graphs, prompt logprobs)
-    left = free - graphs - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - SPARE_BYTES
+    left = free - graphs - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - spare_bytes()
     reserve = max(pack - arena, 0)
     budget = max(left - reserve, left * 0.5 if reserve else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
