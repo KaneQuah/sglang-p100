@@ -270,8 +270,17 @@ def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
 
 
 # ---- prefill: experts grouped by expert, weights decoded once per token tile ----
-# fp16 tiles + HFMA2 with fp16 sums over 16 columns (folded to fp32); 0 = fp32 FMA
-_PF_F16 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "1"))
+# 1: fp16 tiles + HFMA2 with fp16 sums over 16 columns (folded to fp32); 0: fp32 FMA;
+# 2: tensor cores, fp16 tiles with fp32 sums (sm_75, the default there)
+def _pf_mode() -> int:
+    from sglang.srt.pascal import has_tensor_cores
+
+    return int(os.environ.get("SGLANG_PASCAL_MOE_PF_F16", "2" if has_tensor_cores() else "1"))
+
+
+_PF_F16 = _pf_mode()
+# average slots an expert (S / E) from which tiles hold 128 tokens (tensor cores only)
+_PF_BT128 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT128", "64"))
 PF_MAX_CHUNK = 2048  # tokens a launch (bounds the fp32 scratch: S x (I + N) x 4 bytes)
 
 
@@ -330,6 +339,8 @@ def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int
         n = e_ - s
         S = n * topk
         bt = 64 if S >= int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT64", "128")) * E else 32
+        if _PF_F16 == 2:  # decoding weights is the cost here, not the products: larger tiles
+            bt = 128 if S >= _PF_BT128 * E else 64
         dev = x.device
         list_ = torch.empty(S, dtype=torch.int32, device=dev)
         pos = torch.empty(S, dtype=torch.int32, device=dev)

@@ -1,4 +1,4 @@
-"""Pascal (sm_60 / sm_61, e.g. Tesla P100 / P40) support for SGLang.
+"""Pascal (sm_60 / sm_61, e.g. Tesla P100 / P40) and Turing (sm_75, Tesla T10) support for SGLang.
 
 Upstream SGLang targets sm_75+. On Pascal the AOT ``sgl_kernel`` wheel,
 FlashInfer and CUDA 13 are unavailable, Triton needs a PTX rewrite and torch
@@ -81,7 +81,19 @@ def is_pascal() -> bool:
     if forced is not None and forced != "":
         return forced.lower() in ("1", "true", "yes", "on")
     cap = min_visible_compute_capability()
-    return cap is not None and cap < (7, 0)
+    # sm_7x (Tesla T10 = sm_75) runs the same port: there is no sgl_kernel wheel in this
+    # setup and the GGUF paths are the port's own. :func:`has_tensor_cores` picks the kernels
+    # that differ.
+    return cap is not None and cap < (8, 0)
+
+
+@functools.lru_cache(maxsize=1)
+def has_tensor_cores() -> bool:
+    """Every visible card is sm_75 or newer (mma / ldmatrix). SGLANG_PASCAL_TENSOR_CORES=0 turns it off."""
+    if os.environ.get("SGLANG_PASCAL_TENSOR_CORES", "1") == "0":
+        return False
+    cap = min_visible_compute_capability()
+    return cap is not None and cap >= (7, 5)
 
 
 def _install_torch_compile_passthrough() -> None:
