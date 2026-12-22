@@ -29,9 +29,10 @@ _LOWRANK = 256
 
 
 @cache_once
-def _module() -> Module:
+def _module(lowrank: int = _LOWRANK) -> Module:
     return load_jit(
-        "hc_mix_pascal",
+        "hc_mix_pascal" if lowrank == _LOWRANK else f"hc_mix_pascal_r{lowrank}",
+        extra_cuda_cflags=["-O3", "--use_fast_math", f"-DHC_LOWRANK={lowrank}"] if lowrank != _LOWRANK else None,
         cuda_files=["gemm/hc_mix_pascal.cuh"],
         cuda_wrappers=[("run", "hc_mix_pascal_run")],
     )
@@ -51,10 +52,12 @@ def hc_mix_supported(
         and normed.is_contiguous()
         and down.is_contiguous()
         and up.is_contiguous()
-        and down.shape == (_LOWRANK, k)
-        and up.shape == (k, _LOWRANK)
+        and down.shape[0] in (_LOWRANK, 320)
+        and down.shape[1] == k
+        and up.shape == (k, down.shape[0])
         and hc <= 4
         and k % 1024 == 0
+        and k <= 32 * down.shape[0]
         and hs % 32 == 0
     )
 
@@ -74,13 +77,14 @@ def hc_mix(
     normed: torch.Tensor, down: torch.Tensor, up: torch.Tensor, hc: int, hs: int
 ) -> torch.Tensor:
     m, k = normed.shape
+    lr = down.shape[0]
     cols = 1 << (m - 1).bit_length()
     dev = normed.device
     slice_k = 1024 if cols <= 8 else 512
-    part = torch.empty((k // slice_k, m, _LOWRANK), dtype=torch.float32, device=dev)
-    d = torch.empty((cols, _LOWRANK), dtype=torch.float32, device=dev)
+    part = torch.empty((k // slice_k, m, lr), dtype=torch.float32, device=dev)
+    d = torch.empty((cols, lr), dtype=torch.float32, device=dev)
     out = torch.empty((m, hs), dtype=normed.dtype, device=dev)
-    _module().run(normed, down, up, part, d, _tickets(dev), out, hc)
+    _module(lr).run(normed, down, up, part, d, _tickets(dev), out, hc)
     return out
 
 

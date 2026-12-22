@@ -27,6 +27,7 @@ Q8_0R = 1008
 # ([ql|qh x 8][scales x 8][d x 8], same 1680 bytes) for 16-byte loads; see
 # sglang.srt.pascal.moe_gguf.repack_q6k_dense. Read by q6r_mv (M <= 16).
 Q6R_DENSE = 1014
+Q2_0H = 142  # Q2_0 in blocks of 32 (pascal/gguf_q2_0.py)
 
 # (block_size, type_size)
 QUANT_SIZES = {
@@ -35,7 +36,7 @@ QUANT_SIZES = {
     # decoded element by element in _dequant_tile (correct, not tuned)
     Q4_0: (32, 18), Q4_1: (32, 20), Q5_0: (32, 22), Q5_1: (32, 24), Q2_K: (256, 84), Q3_K: (256, 110),
     IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ3_XXS: (256, 98), IQ1_S: (256, 50), IQ3_S: (256, 110),
-    IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56),
+    IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56), Q2_0H: (32, 10),
 }
 SUPPORTED = frozenset(QUANT_SIZES)
 
@@ -126,6 +127,10 @@ def _dequant_tile(w_ptr, row_base, k, mask, lut_ptr, QTYPE: tl.constexpr, NCOLS=
         byte = _u8(w_ptr + blk + 2 + (i % 16), mask)
         nib = tl.where(i < 16, byte & 15, byte >> 4)
         val = _f16(w_ptr + blk, mask) * tl.load(lut_ptr + nib, mask=mask, other=0.0)
+    elif QTYPE == 142:  # Q2_0H: d f16 | qs[8], 2 bits each, value code - 1
+        blk = row_base + (k // 32) * 10
+        i = k % 32
+        val = _f16(w_ptr + blk, mask) * (((_u8(w_ptr + blk + 2 + i // 4, mask) >> (2 * (i % 4))) & 3) - 1).to(tl.float32)
     elif QTYPE == 14:  # Q6_K: ql[128] | qh[64] | scales int8[16] | d f16
         blk = row_base + (k // 256) * 210
         i = k % 256

@@ -321,6 +321,83 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
   }
 }
 
+// gate_up for I = 160 rows a rank (fp16 tiles of 32 tokens): one block holds the whole expert, 160 gate + 160 up rows.
+// Thread tid stages weight row tid: lane tx = tid / 10 owns gates 5 tx .. + 4 and the same ups; warps 0-7 multiply.
+template <int TY>
+__global__ void __launch_bounds__(320, 2) gate_up160_kernel(
+    const __half* __restrict__ A, int lda, const uint8_t* __restrict__ W, long eb, int rb, const int32_t* __restrict__ list,
+    const int4* __restrict__ tiles, const int32_t* __restrict__ ntiles, float* __restrict__ out, int K, int topk) {
+  constexpr int BT = 32, TM = 4, I = 160;
+  __shared__ __align__(16) __half As[KS][BT];
+  __shared__ __align__(16) __half Ws[KS][2 * I];
+  if ((int)blockIdx.x >= ntiles[0]) return;
+  const int4 tile = tiles[blockIdx.x];
+  const int p0 = tile.y, cnt = tile.z;
+  const int tid = threadIdx.x, tx = tid & 31, ty = tid >> 5;
+  const int rl = tid / 10, rc = tid % 10;
+  const uint8_t* wr = W + tile.x * eb + (long)(rc < 5 ? 5 * rl + rc : I + 5 * rl + rc - 5) * rb;
+  const int am = tid >> 3, ak = (tid & 7) * 2;  // 2 A values a thread
+  const __half* arow = am < cnt ? A + (long)(list[p0 + am] / topk) * lda : nullptr;
+  float acc[TM][10];
+#pragma unroll
+  for (int i = 0; i < TM; ++i)
+#pragma unroll
+    for (int c = 0; c < 10; ++c) acc[i][c] = 0.f;
+  const int nks = K / KS;
+  Raw raw;
+  load_raw<TY>(wr, 0, raw, K >> 8);
+  for (int ks = 0; ks < nks; ++ks) {
+    float v[16];
+    decode16<TY>(raw, ks, v);
+    if (ks + 1 < nks) load_raw<TY>(wr, ks + 1, raw, K >> 8);
+    __half2 av = __float2half2_rn(0.f);
+    if (arow) av = *reinterpret_cast<const __half2*>(arow + ks * KS + ak);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) Ws[i][tid] = __float2half(v[i]);
+    if (am < BT) {
+      As[ak][am] = __low2half(av);
+      As[ak + 1][am] = __high2half(av);
+    }
+    __syncthreads();
+    if (ty * TM >= cnt || ty >= 8) continue;
+    half2 hacc[TM][5];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int c = 0; c < 5; ++c) hacc[i][c] = __float2half2_rn(0.f);
+#pragma unroll
+    for (int k = 0; k < KS; ++k) {
+      const uint2 u = *(const uint2*)&As[k][ty * TM];
+      const half2 a01 = *(const half2*)&u.x, a23 = *(const half2*)&u.y;
+      const half2 a[4] = {__low2half2(a01), __high2half2(a01), __low2half2(a23), __high2half2(a23)};
+#pragma unroll
+      for (int c = 0; c < 5; ++c) {
+        const half2 w = *(const half2*)&Ws[k][10 * tx + 2 * c];
+#pragma unroll
+        for (int i = 0; i < TM; ++i) hacc[i][c] = __hfma2(a[i], w, hacc[i][c]);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int c = 0; c < 5; ++c) {
+        const float2 f = __half22float2(hacc[i][c]);
+        acc[i][2 * c] += f.x;
+        acc[i][2 * c + 1] += f.y;
+      }
+  }
+  if (ty >= 8) return;
+#pragma unroll
+  for (int i = 0; i < TM; ++i) {
+    const int m = ty * TM + i;
+    if (m >= cnt) break;
+    float* o = out + (long)(p0 + m) * I + 5 * tx;
+#pragma unroll
+    for (int c = 0; c < 5; ++c) o[c] = acc[i][c] / (1.f + __expf(-acc[i][c])) * acc[i][5 + c];
+  }
+}
+
 // out[t, n] = sum over the token's local slots of y[pos, n]
 __global__ void sum_kernel(const float* __restrict__ y, const int32_t* __restrict__ pos, __half* __restrict__ out, int N, int topk) {
   const int t = blockIdx.x;
@@ -393,20 +470,21 @@ inline void gguf_moe_pf_run(
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap(), E = (int)E_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap(), S = (int)S_s.unwrap(), BT = (int)bt;
   CHECK_HOST(S == T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pf: shapes";
-  CHECK_HOST(K % 256 == 0 && I % 256 == 0 && I % 128 == 0 && N % BN == 0) << "gguf_moe_pf: K, I % 256, N % 256";
+  CHECK_HOST(K % 256 == 0 && N % BN == 0 &&
+             (I % 256 == 0 || (I == 160 && BT == 32 && (type2 == 20 || type2 == 142 || type2 == 2)))) << "gguf_moe_pf: K, I % 256, N % 256";
   CHECK_HOST(BT == 32 || BT == 64) << "gguf_moe_pf: bt 32 or 64";
   CHECK_HOST(MT_s.unwrap() >= (S + BT - 1) / BT + E) << "gguf_moe_pf: tiles scratch too small";
   auto bytes = [](int64_t ty) -> int64_t {
     switch (ty) {
       case 12: return 144; case 13: return 176; case 14: return 210;
 #define SB(T) case T: return gguf_iq::sb_bytes<T>();
-      SB(8) SB(20) SB(16) SB(17) SB(18) SB(19) SB(21) SB(121) SB(22) SB(23) SB(29)
+      SB(2) SB(142) SB(8) SB(20) SB(16) SB(17) SB(18) SB(19) SB(21) SB(121) SB(22) SB(23) SB(29)
 #undef SB
       default: return 0;
     }
   };
   // Q6R (114): 210 bytes a super-block, row rounded up to 16 (432 for I = 512, 224 for I = 256)
-  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
+  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I * bytes(type2) / 256;
   CHECK_HOST(bytes(type1) && b2) << "gguf_moe_pf: unsupported expert type";
   CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2 && (type2 != 114 || I == 512 || I == 256))
       << "gguf_moe_pf: packed row size";
@@ -429,14 +507,19 @@ inline void gguf_moe_pf_run(
   prep_kernel<<<1, 1024, 3 * E * sizeof(int), st>>>(ID, S, E, BT, L, P, TL, NT);
   const int maxT = (S + BT - 1) / BT + E;
   const dim3 g1(maxT, I / 128), g2(maxT, N / BN);
-  switch (type1) {
+  if (I == 160) switch (type1) {
+#define G3(T) case T: gate_up160_kernel<T><<<maxT, 320, 0, st>>>(X, K, W1, eb1, rb1, L, TL, NT, H, K, topk); break;
+    G3(2) G3(20) G3(18) G3(21) G3(22) G3(23) G3(8)
+#undef G3
+    default: CHECK_HOST(false) << "gguf_moe_pf: gate / up type for I = 160";
+  } else switch (type1) {
 #define G1(T) case T: launch_gemm<T, 0, __half>(BT, h16, g1, st, X, K, W1, eb1, rb1, L, TL, NT, WT, H, I, K, I, topk); break;
     G1(12) G1(13) G1(14) G1(8) G1(20) G1(16) G1(17) G1(18) G1(19) G1(21) G1(121) G1(22) G1(23) G1(29)
 #undef G1
   }
   switch (type2) {
 #define G2(T) case T: launch_gemm<T, 1, float>(BT, h16, g2, st, H, I, W2, eb2, rb2, L, TL, NT, WT, Y, N, I, I, topk); break;
-    G2(12) G2(13) G2(114) G2(8) G2(20) G2(16) G2(17) G2(18) G2(19) G2(21) G2(121) G2(22) G2(23) G2(29)
+    G2(12) G2(13) G2(114) G2(2) G2(142) G2(8) G2(20) G2(16) G2(17) G2(18) G2(19) G2(21) G2(121) G2(22) G2(23) G2(29)
 #undef G2
   }
   sum_kernel<<<T, 256, 0, st>>>(Y, P, O, N, topk);

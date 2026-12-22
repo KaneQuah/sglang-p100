@@ -1778,9 +1778,7 @@ def get_gguf_extra_tensor_names(
     import gguf
 
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
-    exact_gguf_keys = {
-        t.name for f in _gguf_split_files(gguf_file) for t in gguf.GGUFReader(f).tensors
-    }
+    exact_gguf_keys = {t.name for t in _gguf_tensors(gguf_file)}
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
 
@@ -1791,6 +1789,20 @@ def _gguf_suffix(name: str, new: str) -> str:
     if name.endswith("weight"):
         return name[: -len("weight")] + new
     return name.replace("weight", new)
+
+
+def _gguf_tensors(gguf_file: str) -> list:
+    """The tensors of all parts, in order. A name that comes again (an MTP draft file added as the
+    last part repeats the embedding and the LM head) is read from the first part that has it."""
+    import gguf
+
+    import sglang.srt.pascal.gguf_q2_0  # noqa: F401 - makes Q2_0 a valid type
+
+    seen: Dict[str, Any] = {}
+    for f in _gguf_split_files(gguf_file):
+        for t in gguf.GGUFReader(f).tensors:
+            seen.setdefault(t.name, t)
+    return list(seen.values())
 
 
 def _gguf_split_files(gguf_file: str) -> List[str]:
@@ -1819,7 +1831,9 @@ def gguf_quant_weights_iterator(
 
     import gguf
 
-    tensors = [t for f in _gguf_split_files(gguf_file) for t in gguf.GGUFReader(f).tensors]
+    from sglang.srt.pascal.gguf_q2_0 import Q2_0, Q2_0H, halve_blocks
+
+    tensors = _gguf_tensors(gguf_file)
 
     # MoE expert weight name patterns
     MOE_WEIGHT_PATTERNS = {
@@ -1831,6 +1845,8 @@ def gguf_quant_weights_iterator(
     # First pass: yield weight types
     for tensor in tensors:
         weight_type = tensor.tensor_type
+        if weight_type == Q2_0:
+            weight_type = gguf.GGMLQuantizationType(Q2_0H)
         tensor_name = tensor.name
 
         # Check if this is a MoE expert weight (packed format)
@@ -1868,6 +1884,8 @@ def gguf_quant_weights_iterator(
     for tensor in tensors:
         weight = tensor.data
         weight_type = tensor.tensor_type
+        if weight_type == Q2_0:
+            weight, weight_type = halve_blocks(weight), gguf.GGMLQuantizationType(Q2_0H)
         tensor_name = tensor.name
 
         # Check if this is a MoE expert weight (packed format)

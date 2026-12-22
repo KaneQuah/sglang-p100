@@ -1025,7 +1025,9 @@ def _pascal_pcie_p2p(group: ProcessGroup) -> bool:
 
     if not is_pascal() or os.environ.get("SGLANG_PASCAL_CUSTOM_AR", "1") == "0":
         return False
-    if dist.get_world_size(group=group) != 2:
+    # 4 ranks: SGLANG_PASCAL_CUSTOM_AR_4=1
+    sizes = (2, 4) if os.environ.get("SGLANG_PASCAL_CUSTOM_AR_4", "0") == "1" else (2,)
+    if dist.get_world_size(group=group) not in sizes:
         return False
     n = torch.cuda.device_count()
     return all(

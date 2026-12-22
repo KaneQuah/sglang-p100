@@ -16,7 +16,7 @@ namespace gguf_iq {
 
 template <int TY>
 constexpr bool is_lane8() {
-  return TY == 8 || TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 20 || TY == 21 || TY == 121 || TY == 22 ||
+  return TY == 2 || TY == 142 || TY == 8 || TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 20 || TY == 21 || TY == 121 || TY == 22 ||
          TY == 23 || TY == 29;
 }
 
@@ -27,10 +27,10 @@ constexpr bool is_l8x() {
   return is_lane8<TY>() || TY == 14;
 }
 
-// bytes per 256 columns
+// bytes per 256 columns (142 = Q2_0 in blocks of 32: d, 8 bytes of 2-bit codes; model_loader/gguf_q2_0.py)
 template <int TY>
 constexpr int sb_bytes() {
-  return TY == 14 ? 210 : TY == 8 ? 272 : TY == 20 ? 144 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 18 ? 98 : TY == 19 ? 50
+  return TY == 2 ? 144 : TY == 142 ? 80 : TY == 14 ? 210 : TY == 8 ? 272 : TY == 20 ? 144 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 18 ? 98 : TY == 19 ? 50
        : TY == 21 ? 110 : TY == 121 ? 112 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 29 ? 56 : 0;
 }
 
@@ -94,6 +94,21 @@ __device__ __forceinline__ L8 lane8_raw(const uint8_t* __restrict__ sb, int ib, 
     r.w1 = ld_u32_2(q + 4) ^ 0x80808080u;
     r.f = ld_f16(b);
     r.c = -128.f * r.f;
+  } else if constexpr (TY == 142) {  // Q2_0H: value (code - 1) * d
+    const uint8_t* b = sb + 10 * ib;
+    const uint32_t q = ld_u16(b + 2 + 2 * g), q0 = q & 255u, q1 = q >> 8;
+    r.w0 = (q0 | (q0 << 6) | (q0 << 12) | (q0 << 18)) & 0x03030303u;
+    r.w1 = (q1 | (q1 << 6) | (q1 << 12) | (q1 << 18)) & 0x03030303u;
+    r.f = ld_f16(b);
+    r.c = -r.f;
+  } else if constexpr (TY == 2) {  // Q4_0: value (nibble - 8) * d, low nibbles = columns 0-15
+    const uint8_t* b = sb + 18 * ib;
+    const uint8_t* q = b + 2 + 8 * (g & 1);
+    const uint32_t sh = 4 * (g >> 1);
+    r.w0 = (ld_u32_2(q) >> sh) & 0x0F0F0F0Fu;
+    r.w1 = (ld_u32_2(q + 4) >> sh) & 0x0F0F0F0Fu;
+    r.f = ld_f16(b);
+    r.c = -8.f * r.f;
   } else if constexpr (TY == 20 || TY == 23) {  // IQ4_NL / IQ4_XS: nibble -> kvalues + 128
     const uint8_t* q;
     if constexpr (TY == 20) {

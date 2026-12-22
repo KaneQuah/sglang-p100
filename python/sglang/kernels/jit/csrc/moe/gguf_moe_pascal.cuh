@@ -56,7 +56,7 @@ using gguf_iq::is_lane8;
     static constexpr int kBytes = gguf_iq::sb_bytes<TY>();     \
     static constexpr int kSums = 1;                            \
   };
-L8FMT(8) L8FMT(20) L8FMT(16) L8FMT(17) L8FMT(18) L8FMT(19) L8FMT(21) L8FMT(121) L8FMT(22) L8FMT(23) L8FMT(29)
+L8FMT(2) L8FMT(142) L8FMT(8) L8FMT(20) L8FMT(16) L8FMT(17) L8FMT(18) L8FMT(19) L8FMT(21) L8FMT(121) L8FMT(22) L8FMT(23) L8FMT(29)
 #undef L8FMT
 
 // sum_k byte_k(w) * (x_k with sign bit k of s flipped), over 4 bytes; bit 0 of s = k 0
@@ -286,6 +286,68 @@ __global__ void __launch_bounds__(kWarps * 32) down_kernel(
         const float v = sb_dot<TY>(we + (long)n * row_bytes + b * Fmt<TY>::kBytes, lane, lx.x, lx.s);
         acc[r] = fmaf(wt, v, acc[r]);
       }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kDownRows; ++r) {
+    const float v = warp_sum(acc[r]);
+    if (lane == 0 && n0 + r < N) out[(long)t * N + n0 + r] = __float2half(v);
+  }
+}
+
+// Down rows of KI columns that are no whole super-block (Qwen3.8-Flash-Next on 4 ranks: 640 / 4 = 160), formats
+// with blocks of 32. A token's routes are laid end to end: KI / 8 groups of 8 columns a route, the next group to
+// the next lane (10 routes of 160: 200 groups in 7 passes of 32 lanes). x is staged already times the route's
+// weight. grid (N / (kWarps * kDownRows), tokens)
+template <int TY, int KI>
+__global__ void __launch_bounds__(kWarps * 32) down_flat_kernel(
+    const float* __restrict__ h,
+    const uint8_t* __restrict__ w,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ wts,
+    __half* __restrict__ out,
+    int topk,
+    int N,
+    long expert_bytes,
+    int row_bytes) {
+  constexpr int G = KI / 8;  // groups a route
+  constexpr int kMaxK = 16;
+  __shared__ __align__(16) float4 xa[kMaxK * G], xb[kMaxK * G];
+  __shared__ float xc[kMaxK * G];
+  const int t = blockIdx.y, n_g = topk * G;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int n0 = (blockIdx.x * kWarps + warp) * kDownRows;
+  const float* ht = h + (long)t * topk * KI;
+  for (int i = threadIdx.x; i < n_g; i += kWarps * 32) {
+    const int k = i / G;
+    const float s = ids[t * topk + k] < 0 ? 0.f : wts[t * topk + k];
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = a;
+    if (ids[t * topk + k] >= 0) {
+      a = reinterpret_cast<const float4*>(ht)[2 * i];
+      b = reinterpret_cast<const float4*>(ht)[2 * i + 1];
+    }
+    a.x *= s; a.y *= s; a.z *= s; a.w *= s;
+    b.x *= s; b.y *= s; b.z *= s; b.w *= s;
+    xa[i] = a;
+    xb[i] = b;
+    xc[i] = ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w));
+  }
+  __syncthreads();
+  float acc[kDownRows];
+#pragma unroll
+  for (int r = 0; r < kDownRows; ++r) acc[r] = 0.f;
+  for (int i = lane; i < n_g; i += 32) {
+    const int k = i / G, g = i - k * G, e = ids[t * topk + k];
+    if (e < 0) continue;
+    const float4 a = xa[i], b = xb[i];
+    const float x0[4] = {a.x, a.y, a.z, a.w}, x1[4] = {b.x, b.y, b.z, b.w};
+    const uint8_t* we = w + e * expert_bytes;
+#pragma unroll
+    for (int r = 0; r < kDownRows; ++r) {
+      const gguf_iq::L8 q = gguf_iq::lane8_raw<TY>(we + (long)min(n0 + r, N - 1) * row_bytes, g >> 2, g & 3);
+      float d = dot4s(q.w0, q.s, x0, 0.f);
+      d = dot4s(q.w1, q.s >> 4, x1, d);
+      acc[r] += fmaf(q.f, d, q.c * xc[i]);
     }
   }
 #pragma unroll
@@ -753,7 +815,8 @@ inline void launch_gate_up(int nsb, const __half* x, const uint8_t* w, const int
     case 2: GU(2); break;
     case 4: GU(4); break;
     case 8: GU(8); break;
-    default: CHECK_HOST(false) << "gguf_moe_pascal: K must be 512, 1024 or 2048";
+    case 10: GU(10); break;
+    default: CHECK_HOST(false) << "gguf_moe_pascal: K must be 512, 1024, 2048 or 2560";
   }
 #undef GU
 }
@@ -801,19 +864,20 @@ inline void gguf_moe_pascal_run(
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap();
   CHECK_HOST(RT_s.unwrap() == (int64_t)T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pascal: shapes";
-  CHECK_HOST(N == K && K % 256 == 0 && (I == 512 || I == 256) && topk <= kMaxTopk)
-      << "gguf_moe_pascal: K % 256, I == 512 or 256, topk <= 8";
+  const bool flat2 = I == 160 && (type2 == 20 || type2 == 142 || type2 == 2);
+  CHECK_HOST(N == K && K % 256 == 0 && (((I == 512 || I == 256) && topk <= kMaxTopk) || (flat2 && topk <= 16)))
+      << "gguf_moe_pascal: K % 256, I == 512 or 256 and topk <= 8, or I == 160 in blocks of 32 and topk <= 16";
   auto bytes = [](int64_t ty) -> int64_t {
     switch (ty) {
       case 12: return Fmt<12>::kBytes; case 13: return Fmt<13>::kBytes; case 14: return Fmt<14>::kBytes;
       case 8: return Fmt<8>::kBytes; case 20: return Fmt<20>::kBytes; case 16: return Fmt<16>::kBytes;
       case 17: return Fmt<17>::kBytes; case 18: return Fmt<18>::kBytes; case 19: return Fmt<19>::kBytes;
       case 21: return Fmt<21>::kBytes; case 121: return Fmt<121>::kBytes; case 22: return Fmt<22>::kBytes; case 23: return Fmt<23>::kBytes;
-      case 29: return Fmt<29>::kBytes; default: return 0;
+      case 29: return Fmt<29>::kBytes; case 2: return Fmt<2>::kBytes; case 142: return Fmt<142>::kBytes; default: return 0;
     }
   };
   // Q6R (114): 210 bytes a super-block rounded up to 16 per row (432 / 224)
-  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
+  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I * bytes(type2) / 256;
   CHECK_HOST(bytes(type1) && b2 && type1 != 114) << "gguf_moe_pascal: unsupported expert type";
   CHECK_HOST(!(type2 == 14 && I != 512)) << "gguf_moe_pascal: raw Q6_K down needs I == 512";
   CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2)
@@ -839,11 +903,17 @@ inline void gguf_moe_pascal_run(
 #undef GUW
   } else switch (type1) {
 #define GUT(TY) case TY: launch_gate_up<TY>(K / 256, X, W1, ID, H, T * topk, topk, I, eb1, rb1, st); break;
-    GUT(12) GUT(13) GUT(14) GUT(8) GUT(20) GUT(16) GUT(17) GUT(18) GUT(19) GUT(21) GUT(121) GUT(22) GUT(23) GUT(29)
+    GUT(12) GUT(13) GUT(14) GUT(2) GUT(8) GUT(20) GUT(16) GUT(17) GUT(18) GUT(19) GUT(21) GUT(121) GUT(22) GUT(23) GUT(29)
 #undef GUT
     default: CHECK_HOST(false) << "gguf_moe_pascal: gate/up type";
   }
-  if (wide2) {
+  if (flat2) {
+#define DF(TY)                                                                                                        \
+  case TY: down_flat_kernel<TY, 160><<<dim3((N + kWarps * kDownRows - 1) / (kWarps * kDownRows), T), kWarps * 32, 0, st>>>( \
+      H, W2, ID, WT, O, topk, N, eb2, rb2); break;
+    switch (type2) { DF(20) DF(142) DF(2) }
+#undef DF
+  } else if (wide2) {
 #define DW(TY, S)                                                                                      \
   down_wide_kernel<TY, S><<<dim3((N + kWarps * (8 / S) - 1) / (kWarps * (8 / S)), T), kWarps * 32, 0, st>>>( \
       H, W2, ID, WT, O, topk, N, eb2, rb2)

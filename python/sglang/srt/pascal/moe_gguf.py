@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MAX_TOKENS = int(os.environ.get("SGLANG_PASCAL_MOE_MAX_TOKENS", "64"))
-_TYPES = {12: 144, 13: 176, 14: 210, 8: 272, 20: 144, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 121: 112, 22: 82, 23: 136, 29: 56}
+_TYPES = {2: 144, 142: 80, 12: 144, 13: 176, 14: 210, 8: 272, 20: 144, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 121: 112, 22: 82, 23: 136, 29: 56}
 Q6R = 114  # Q6_K down rows repacked for 16-byte loads (repack_q6k_down)
 Q6R_ROW = 432  # 2 super-blocks a row (expert I = 512 on this rank)
 Q6R_ROW1 = 224  # 1 super-block a row (experts split across 2 ranks: I = 256)
@@ -86,6 +86,22 @@ def unpack_q6r(w: torch.Tensor) -> torch.Tensor:
     return torch.cat([qlqh, sc, d], dim=-1).reshape(*lead, 210 * nsb)
 
 
+# experts split across 4 ranks with a width that is no whole super-block (Qwen3.8-Flash-Next: 640 / 4 = 160):
+# down rows in formats with blocks of 32 (IQ4_NL, Q2_0H, Q4_0)
+_FLAT_I = 160
+_FLAT_T1 = frozenset((2, 8, 18, 20, 21, 22, 23))
+_FLAT_T2 = frozenset((2, 20, 142))
+
+
+def _flat_ok(w1, w2, K: int, qtype1: int, qtype2: int) -> bool:
+    return (
+        w1.shape[1] == 2 * _FLAT_I and qtype1 in _FLAT_T1 and qtype2 in _FLAT_T2 and K % 256 == 0
+        and w1.is_contiguous() and w2.is_contiguous() and w1.shape[0] == w2.shape[0]
+        and w1.shape[2] == K // 256 * _TYPES[qtype1] and w2.shape[1] == K
+        and w2.shape[2] == _FLAT_I * _TYPES[qtype2] // 256
+    )
+
+
 def is_q6r(w2, qtype2: int) -> bool:
     return qtype2 == 14 and w2.shape[-1] in (Q6R_ROW, Q6R_ROW1)
 
@@ -126,6 +142,8 @@ def moe_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
     if x.dtype != torch.float16 or x.dim() != 2 or not (0 < x.shape[0] <= MAX_TOKENS):
         return False
     K = x.shape[1]
+    if w1.dim() == 3 and _flat_ok(w1, w2, K, qtype1, qtype2):
+        return x.is_contiguous() and K in (512, 1024, 2048, 2560)
     I2 = w1.shape[1]
     I = I2 // 2
     return (
@@ -298,6 +316,8 @@ def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
         return False
     K, I2, N = x.shape[1], w1.shape[1], w2.shape[1]
     I = I2 // 2
+    if I == _FLAT_I:
+        return _flat_ok(w1, w2, K, qtype1, qtype2)
     return (
         K % 256 == 0
         and I % 256 == 0
@@ -329,7 +349,7 @@ def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int
         e_ = min(T, s + PF_MAX_CHUNK)
         n = e_ - s
         S = n * topk
-        bt = 64 if S >= int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT64", "128")) * E else 32
+        bt = 64 if S >= int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT64", "128")) * E and I != _FLAT_I else 32
         dev = x.device
         list_ = torch.empty(S, dtype=torch.int32, device=dev)
         pos = torch.empty(S, dtype=torch.int32, device=dev)

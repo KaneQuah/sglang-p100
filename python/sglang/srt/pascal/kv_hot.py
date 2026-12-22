@@ -251,8 +251,14 @@ class HotKVCache:
 
     def attend(self, layer_id, q, k, v, req_to_token, req_indices, indices, n_valid, scale):
         """Attention of q [R, 8 G, 256] over the first n_valid[r] selected positions of each row."""
+        from sglang.srt.pascal.q8heads import needs_pad, pad8, unpad8
+
         c = self.layers[layer_id]
         (rows, topk), groups, i32 = indices.shape, k.shape[1], torch.int32
+        q_heads = q.shape[1]
+        padded = needs_pad(q_heads, groups)
+        if padded:
+            q = pad8(q, groups)
         n = rows * groups * -(-topk // 64)
         scratch = torch.empty((n * 2064,), dtype=torch.float32, device=q.device)
         out = torch.empty_like(q)
@@ -261,4 +267,4 @@ class HotKVCache:
             torch.empty((rows * topk,), dtype=i32, device=q.device), scratch[: n * 2048], scratch[n * 2048 :],
             self.tickets, out, float(scale),
         )
-        return out
+        return unpad8(out, groups, q_heads) if padded else out

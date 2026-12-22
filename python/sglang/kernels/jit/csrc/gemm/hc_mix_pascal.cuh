@@ -33,7 +33,10 @@
 namespace sglang {
 namespace hc_mix_pascal {
 
-constexpr int kR = 256;          // low rank
+#ifndef HC_LOWRANK
+#define HC_LOWRANK 256            // 320 for hidden 2560 (fp16 kernels only)
+#endif
+constexpr int kR = HC_LOWRANK;   // low rank
 constexpr int kWarps = 8;
 // down rows per warp (register budget: 4 x kCols accumulators)
 template <int kCols>
@@ -142,7 +145,7 @@ __global__ void __launch_bounds__(kWarps * 32) hc_down_kernel(
   __syncthreads();
   if (!last) return;
   __threadfence();
-  constexpr int kMaxSlices = 8192 / kSliceK;
+  constexpr int kMaxSlices = 32 * kR / kSliceK;  // K <= 32 kR (hc 4, H 8 kR)
   for (int i = threadIdx.x; i < M * kRowsCta; i += blockDim.x) {
     const int m = i / kRowsCta, r = blockIdx.x * kRowsCta + i % kRowsCta;
     float v[kMaxSlices];
@@ -365,7 +368,7 @@ __global__ void __launch_bounds__(kWarps * 32) hc_down_q8_kernel(
   __syncthreads();
   if (!last) return;
   __threadfence();
-  constexpr int kMaxSlices = 8192 / kSliceK;
+  constexpr int kMaxSlices = 32 * kR / kSliceK;  // K <= 32 kR (hc 4, H 8 kR)
   for (int i = threadIdx.x; i < M * kRowsCta; i += blockDim.x) {
     const int m = i / kRowsCta, r = blockIdx.x * kRowsCta + i % kRowsCta;
     float v[kMaxSlices];
@@ -896,7 +899,7 @@ inline void hc_mix_pascal_run(
       << "M must be <= cols in {1, 2, 4, 8, 16}";
   CHECK_HOST(hc >= 1 && hc <= 4 && (int64_t)H * hc == K) << "K must equal hc * H, hc <= 4";
   const int slice = cols <= 8 ? slice_k<8>() : slice_k<16>();
-  CHECK_HOST(K % slice == 0 && S == K / slice && K <= 8192 && H % kJ == 0);
+  CHECK_HOST(K % slice == 0 && S == K / slice && K <= 32 * kR && H % kJ == 0);
   const auto stream = LaunchKernel::resolve_device(device.unwrap());
   const auto* X = static_cast<const __half*>(x.data_ptr());
   const auto* D = static_cast<const __half*>(down.data_ptr());
@@ -958,7 +961,7 @@ inline void hc_mix_pascal_q8_run(
   CHECK_HOST(M >= 1 && M <= cols && (cols == 1 || cols == 2 || cols == 4 || cols == 8 || cols == 16))
       << "M must be <= cols in {1, 2, 4, 8, 16}";
   CHECK_HOST(hc >= 1 && hc <= 4 && (int64_t)H * hc == K && KB_s.unwrap() * 32 == K) << "K must equal hc * H, hc <= 4";
-  CHECK_HOST(K % kQ8Slice == 0 && S == K / kQ8Slice && K <= 8192 && H % kJ == 0);
+  CHECK_HOST(K % kQ8Slice == 0 && S == K / kQ8Slice && K <= 32 * kR && H % kJ == 0);
   CHECK_HOST(kR / (kWarps * kQ8Rows) <= kMaxRowGroups);
   const auto stream = LaunchKernel::resolve_device(device.unwrap());
   const auto* X = static_cast<const __half*>(x.data_ptr());

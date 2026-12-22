@@ -2081,7 +2081,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         heads = k_cache.shape[1]
-        if _is_pascal() and fp4_kv is None and heads > 1 and q.shape[1] == 8 * heads:
+        # one KV head a rank (several cards): worth it only for the hot cache, which saves re-reading host RAM
+        by_head = heads > 1 or (self._hot is not None and layer.layer_id in self._hot.layers)
+        if _is_pascal() and fp4_kv is None and by_head and q.shape[1] <= 8 * heads and q.shape[1] % heads == 0:
             output = self._pascal_prefill_by_head(
                 layer, q, k_cache, v_cache, req_to_token, req_indices, cu_seqlens_k, sequence_lens,
                 max_seqlen, topk_indices, cu_seqlens_q, sequence_lens_tensor,
@@ -2149,7 +2151,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         next chunks too, instead of every chunk needing a slightly larger one."""
         from sglang.srt.pascal.sparse_prefill import sparse_prefill, sparse_prefill_q8
 
-        total, dim, heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1]
+        from sglang.srt.pascal.q8heads import needs_pad, pad8, unpad8
+
+        total, dim, heads, q_heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1], q.shape[1]
+        if padded := needs_pad(q_heads, heads):
+            q = pad8(q, heads)
         hot = self._hot if self._hot is not None and layer.layer_id in self._hot.layers and dim == 256 else None
         one = (total * (272 if hot else dim * q.element_size()) + 255) // 256 * 256
         step = 16 << 20
@@ -2177,7 +2183,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if part is None:
                 return None
             out[:, h] = part
-        return out
+        return unpad8(out, heads, q_heads) if padded else out
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
         """Run ``layer``'s prefill-CP K/V gather on a side stream; the layer's
