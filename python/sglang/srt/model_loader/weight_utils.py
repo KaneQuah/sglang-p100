@@ -1798,11 +1798,21 @@ def _gguf_tensors(gguf_file: str) -> list:
 
     import sglang.srt.pascal.gguf_q2_0  # noqa: F401 - makes Q2_0 a valid type
 
-    seen: Dict[str, Any] = {}
-    for f in _gguf_split_files(gguf_file):
-        for t in gguf.GGUFReader(f).tensors:
-            seen.setdefault(t.name, t)
-    return list(seen.values())
+    import gc
+
+    # Two loads segfaulted in a collection that started inside GGUFReader's header parse (cause
+    # unknown); the parse makes ~1M small arrays, so pausing the collector is also faster.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        seen: Dict[str, Any] = {}
+        for f in _gguf_split_files(gguf_file):
+            for t in gguf.GGUFReader(f).tensors:
+                seen.setdefault(t.name, t)
+        return list(seen.values())
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def _gguf_split_files(gguf_file: str) -> List[str]:
