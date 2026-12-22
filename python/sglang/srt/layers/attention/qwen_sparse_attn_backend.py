@@ -2083,7 +2083,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         heads = k_cache.shape[1]
         # one KV head a rank (several cards): worth it only for the hot cache, which saves re-reading host RAM
         by_head = heads > 1 or (self._hot is not None and layer.layer_id in self._hot.layers)
-        if _is_pascal() and fp4_kv is None and by_head and q.shape[1] <= 8 * heads and q.shape[1] % heads == 0:
+        if _is_pascal() and fp4_kv is None and by_head and q.shape[1] % heads == 0:
             output = self._pascal_prefill_by_head(
                 layer, q, k_cache, v_cache, req_to_token, req_indices, cu_seqlens_k, sequence_lens,
                 max_seqlen, topk_indices, cu_seqlens_q, sequence_lens_tensor,
@@ -2151,11 +2151,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         next chunks too, instead of every chunk needing a slightly larger one."""
         from sglang.srt.pascal.sparse_prefill import sparse_prefill, sparse_prefill_q8
 
-        from sglang.srt.pascal.q8heads import needs_pad, pad8, unpad8
+        from sglang.srt.pascal.q8heads import by8
 
-        total, dim, heads, q_heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1], q.shape[1]
-        if padded := needs_pad(q_heads, heads):
-            q = pad8(q, heads)
+        total, dim, heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1]
+        per = q.shape[1] // heads  # query heads a KV head
         hot = self._hot if self._hot is not None and layer.layer_id in self._hot.layers and dim == 256 else None
         one = (total * (272 if hot else dim * q.element_size()) + 255) // 256 * 256
         step = 16 << 20
@@ -2169,11 +2168,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         _log_pack_path("per-head", size)
         out = torch.empty_like(q)
         for g in range(heads):
-            kv, h = slice(g, g + 1), slice(8 * g, 8 * g + 8)
+            kv, h = slice(g, g + 1), slice(per * g, per * g + per)
             if hot:  # rows from the cache in VRAM, only the ones it has no room for from host RAM
-                q_ = q.contiguous()[:, h]
                 hot.pack(layer.layer_id, k_cache, v_cache, req_to_token, req_indices, cu_k, total, g, scratch)
-                sparse_prefill_q8(q_, scratch, total, indices, cu_q, cu_k, kv_lens, layer.scaling, out[:, h])
+
+                def attend(p):
+                    o = torch.empty_like(p)
+                    sparse_prefill_q8(p, scratch, total, indices, cu_q, cu_k, kv_lens, layer.scaling, o)
+                    return o
+
+                out[:, h] = by8(attend, q[:, h], 1)
                 continue
             packed_k, packed_v = pack_qsa_prefill_kv(
                 k=k_cache[:, kv], v=v_cache[:, kv], req_to_token=req_to_token, req_indices=req_indices,
@@ -2183,7 +2187,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if part is None:
                 return None
             out[:, h] = part
-        return unpad8(out, heads, q_heads) if padded else out
+        return out
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
         """Run ``layer``'s prefill-CP K/V gather on a side stream; the layer's

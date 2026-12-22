@@ -601,12 +601,10 @@ def sparse_decode(q, k, v, cu_k, n_valid, scale, max_keys):
     if m is None:
         return None
     if q.dim() == 3 and k.dim() == 3 and q.shape[2] == 256:
-        from sglang.srt.pascal.q8heads import needs_pad, pad8, unpad8
+        from sglang.srt.pascal.q8heads import by8, needs_split
 
-        G, qh = k.shape[1], q.shape[1]
-        if needs_pad(qh, G):
-            out = sparse_decode(pad8(q, G), k, v, cu_k, n_valid, scale, max_keys)
-            return None if out is None else unpad8(out, G, qh)
+        if needs_split(q.shape[1], k.shape[1]):
+            return by8(lambda p: sparse_decode(p, k, v, cu_k, n_valid, scale, max_keys), q, k.shape[1])
     R = q.shape[0]
     dev = q.device
     S = max(1, (max_keys + _SDEC_CHUNK - 1) // _SDEC_CHUNK)

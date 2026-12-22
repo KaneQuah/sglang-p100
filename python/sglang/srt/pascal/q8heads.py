@@ -1,21 +1,29 @@
-"""The Pascal sparse-attention kernels take 8 query heads a KV head. A rank with fewer (Qwen3.8-Flash-Next on four
-cards: 24 heads / 2 KV heads, so 6 and 1) runs them on a query padded with zero heads, and the padding's output is cut off."""
+"""The Pascal sparse-attention kernels take 8 query heads a KV head. Other counts (Qwen3.8-Flash-Next, 24 heads / 2 KV
+heads: 12 and 1 a rank on two cards, 6 and 1 on four) run in groups of 8; the last is padded with zero heads, whose
+output is cut off."""
+
+import torch
 
 
-def needs_pad(q_heads: int, kv_heads: int) -> bool:
-    return q_heads < 8 * kv_heads and q_heads % kv_heads == 0
+def needs_split(q_heads: int, kv_heads: int) -> bool:
+    return q_heads != 8 * kv_heads and q_heads % kv_heads == 0
 
 
-def pad8(q, kv_heads: int):
-    """[n, G h, D] -> contiguous [n, 8 G, D], h < 8."""
+def by8(fn, q, kv_heads: int):
+    """``fn`` maps contiguous [n, 8 G, D] to the same shape (or None); q is [n, G h, D], any h."""
     n, qh, d = q.shape
     h = qh // kv_heads
-    out = q.new_zeros((n, kv_heads, 8, d))
-    out[:, :, :h] = q.reshape(n, kv_heads, h, d)
-    return out.view(n, 8 * kv_heads, d)
-
-
-def unpad8(out, kv_heads: int, q_heads: int):
-    n, _, d = out.shape
-    h = q_heads // kv_heads
-    return out.view(n, kv_heads, 8, d)[:, :, :h].reshape(n, q_heads, d)
+    q, parts = q.reshape(n, kv_heads, h, d), []
+    for s in range(0, h, 8):
+        w = min(8, h - s)
+        if w == 8:
+            p = q[:, :, s : s + 8].contiguous()
+        else:
+            p = q.new_zeros((n, kv_heads, 8, d))
+            p[:, :, :w] = q[:, :, s:]
+        o = fn(p.view(n, 8 * kv_heads, d))
+        if o is None:
+            return None
+        parts.append(o.reshape(n, kv_heads, 8, d)[:, :, :w])
+    out = parts[0] if len(parts) == 1 else torch.cat(parts, 2)
+    return out.reshape(n, qh, d)
