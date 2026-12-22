@@ -69,12 +69,27 @@ class _CudaView:
 _TYPESTR = {torch.uint8: "|u1", torch.float16: "<f2", torch.float32: "<f4", torch.int32: "<i4"}
 
 
+def _pinned_empty(shape, dtype: torch.dtype) -> torch.Tensor:
+    """Pinned host tensor of exactly this size. torch's pin_memory allocator rounds every block up to
+    a power of two (a 306 MB expert tensor took 512 MB of RAM). Never freed: see _backings."""
+    import ctypes
+    import math
+
+    n = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
+    ptr = ctypes.c_void_p()
+    rt = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
+    err = rt.cudaHostAlloc(ctypes.byref(ptr), ctypes.c_size_t(n), ctypes.c_uint(0))
+    if err or not ptr.value:
+        raise RuntimeError(f"cudaHostAlloc of {n / 2**20:.0f} MB failed (cudaError {err})")
+    return torch.frombuffer((ctypes.c_uint8 * n).from_address(ptr.value), dtype=dtype).view(tuple(shape))
+
+
 def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     """Copy ``t`` (CPU or CUDA) into pinned host memory and return a contiguous CUDA
     tensor aliasing it. The pinned buffer is kept alive on the returned tensor."""
     global _hosted_bytes
     t = t.contiguous()
-    host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    host = _pinned_empty(t.shape, t.dtype)
     host.copy_(t)
     dev = torch.device("cuda", torch.cuda.current_device())
     view = torch.as_tensor(_CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev)
