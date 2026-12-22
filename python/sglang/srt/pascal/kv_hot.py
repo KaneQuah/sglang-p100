@@ -76,7 +76,7 @@ def spare_bytes() -> int:
     """112 MiB held on the P100. The T10 (14.6 GiB) ran out by 64 MiB at 128k with 205 MiB lost to fragments."""
     from sglang.srt.pascal import has_tensor_cores
 
-    return int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "352" if has_tensor_cores() else "112")) << 20
+    return int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "512" if has_tensor_cores() else "112")) << 20
 
 
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
