@@ -118,7 +118,15 @@ _PLUS_ONE = (
 
 
 # tensors SGLang builds as plain (unquantized) modules: always load them dense fp16
-_DENSE = ("_hyper_connection.", "hyper_connection_mixer.", ".ple.conv1d.", "eh_proj__gguf.")
+_DENSE = (
+    "_hyper_connection.",
+    "hyper_connection_mixer.",
+    ".ple.conv1d.",
+    "eh_proj__gguf.",
+    # F32 in the 35B's GGUFs, BF16 in Qwen3.8-Flash-Next's
+    ".mlp.gate.",
+    ".mlp.shared_expert_gate.",
+)
 
 # MTP block blk.{num_hidden_layers}: one full-attention layer plus the nextn tensors
 _NEXTN = {
