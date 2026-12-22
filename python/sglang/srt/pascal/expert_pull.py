@@ -3,7 +3,7 @@
 For a small batch on a SGLANG_PASCAL_HOST_EXPERTS layer, ``pull`` fills a VRAM scratch with one
 slot a (token, choice) and returns (w1, w2, ids) for the unchanged MoE kernels. The scratch is
 shared by all host layers (they run one after the other) and sized for
-SGLANG_PASCAL_HX_PULL_ROUTES routes; larger batches read in place as before. It is allocated while
+SGLANG_PASCAL_HX_PULL_ROUTES routes; batches of up to MAX_SPLIT_ROWS tokens take several pulls, larger ones read in place. It is allocated while
 loading, so the KV cache is sized without it. SGLANG_PASCAL_HX_PULL=0 turns this off.
 
 SGLANG_PASCAL_HX_CACHE=1: the prefill staging slots, idle while writing, keep each host layer's most recently
@@ -23,6 +23,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 
 logger = logging.getLogger(__name__)
 _buf: torch.Tensor | None = None
+MAX_SPLIT_ROWS = 16  # batches up to here go through the pull a few rows at a time
 
 
 def enabled() -> bool:

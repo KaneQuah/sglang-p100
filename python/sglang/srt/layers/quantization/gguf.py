@@ -877,10 +877,38 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             else:
                 from sglang.srt.pascal import expert_pull
 
-                pulled = expert_pull.pull(w1, w2, topk_ids, layer._pascal_host_key)
-                if pulled is not None:
-                    w1, w2, topk_ids = pulled
-        output = fused_moe_gguf(
+                # more routes than one pull takes: a few rows at a time (each pass may reuse the VRAM slots)
+                step = max(1, expert_pull.max_routes() // topk_ids.shape[-1])
+                if step < x.shape[0] <= expert_pull.MAX_SPLIT_ROWS and expert_pull.enabled():
+                    return StandardCombineInput(
+                        hidden_states=torch.cat(
+                            [
+                                self._run_moe(
+                                    layer, x[i : i + step], *self._pull(layer, w1, w2, topk_ids[i : i + step]),
+                                    topk_weights[i : i + step],
+                                )
+                                for i in range(0, x.shape[0], step)
+                            ]
+                        )
+                    )
+                w1, w2, topk_ids = self._pull(layer, w1, w2, topk_ids)
+        output = self._run_moe(layer, x, w1, w2, topk_ids, topk_weights)
+        if staged is not None:
+            from sglang.srt.pascal.host_experts import release_staged
+
+            release_staged(staged[0])
+        return StandardCombineInput(hidden_states=output)
+
+    @staticmethod
+    def _pull(layer, w1, w2, topk_ids):
+        """(w1, w2, ids) with the routed experts in VRAM; unchanged if they are read in place."""
+        from sglang.srt.pascal import expert_pull
+
+        pulled = expert_pull.pull(w1, w2, topk_ids, layer._pascal_host_key)
+        return (w1, w2, topk_ids) if pulled is None else pulled
+
+    def _run_moe(self, layer, x, w1, w2, topk_ids, topk_weights) -> torch.Tensor:
+        return fused_moe_gguf(
             x=x,
             w1=w1,
             w2=w2,
@@ -888,13 +916,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             topk_ids=topk_ids,
             qweight_type=layer.w13_qweight_type.weight_type,
             qweight_type2=layer.w2_qweight_type.weight_type,
-            activation=moe_runner_config.activation,
+            activation=self.moe_runner_config.activation,
         )
-        if staged is not None:
-            from sglang.srt.pascal.host_experts import release_staged
-
-            release_staged(staged[0])
-        return StandardCombineInput(hidden_states=output)
 
 
 # SGLANG_PASCAL_ROUTE_DUMP=<dir>: append every eager batch's routes, <dir>/r<rank>-l<layer>.bin, int16 [m, topk]
