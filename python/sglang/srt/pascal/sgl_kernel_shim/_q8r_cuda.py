@@ -492,11 +492,32 @@ _MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
 _BMV = os.environ.get("SGLANG_PASCAL_Q8R_BATCH", "1") != "0"
 
 
+_TC_MIN_ROWS = int(os.environ.get("SGLANG_PASCAL_Q8R_TC_ROWS", "1024"))  # weight rows
+_TC_MIN_M = int(os.environ.get("SGLANG_PASCAL_Q8R_TC_M", "5"))  # rows of x: at 3-4 the fp32 kernel ties or wins
+
+
+def _gemv_tc(x: torch.Tensor, weights, rows):
+    """Tensor-core launches, one a weight; None if one is small or misplaced."""
+    from sglang.srt.pascal.moe_gguf import _module_mv_tc, mv_tc_ok
+
+    n = x.shape[1]
+    if x.shape[0] < _TC_MIN_M or min(rows) < _TC_MIN_ROWS or not mv_tc_ok(x.shape[0], x):
+        return None
+    if any(w.stride(1) != 1 or w.stride(0) % 16 or w.data_ptr() % 16 or w.shape[1] < n + n // 16 for w in weights):
+        return None
+    ys = [torch.empty((x.shape[0], r), dtype=x.dtype, device=x.device) for r in rows]
+    for w, r, y in zip(weights, rows, ys):
+        _module_mv_tc().run(x, w[:r], y, 0)
+    return ys
+
+
 def gemv_multi(x: torch.Tensor, weights, rows):
     """[x @ W_i[:rows_i].T] for up to 4 Q8_0R weights sharing x (M <= 2), one launch; None if not applicable."""
     M = x.shape[0]
     if not (_MV_SMALL and 1 <= M <= _MV_ROWS and x.dtype == torch.float16 and 1 <= len(weights) <= 4):
         return None
+    if (out := _gemv_tc(x, weights, rows)) is not None:
+        return out
     mod = _load()
     if mod is None:
         return None
@@ -509,6 +530,8 @@ def gemv_multi(x: torch.Tensor, weights, rows):
 def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
     """Returns y or None when the CUDA kernel does not apply."""
     M, N = x.shape
+    if (out := _gemv_tc(x, [weight], [rows])) is not None:
+        return out[0]
     if M <= _MV_ROWS and _MV_SMALL and x.dtype == torch.float16:
         mod = _load()
         if mod is not None:
