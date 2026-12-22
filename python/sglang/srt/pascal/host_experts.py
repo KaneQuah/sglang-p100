@@ -106,6 +106,9 @@ def finalize_host_module(module) -> None:
     if hosts and torch.cuda.is_available():
         if len(hosts) == 2:
             _register_staging(module, hosts)
+            from sglang.srt.pascal import expert_pull
+
+            expert_pull.reserve(module.w13_qweight.data, module.w2_qweight.data)
             module._pascal_host_experts = True
         torch.cuda.empty_cache()
 

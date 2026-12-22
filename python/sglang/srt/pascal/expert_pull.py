@@ -1,0 +1,66 @@
+"""Decode with experts in host RAM: copy the routed ones to VRAM first (gguf_expert_pull.cuh).
+
+For a small batch on a SGLANG_PASCAL_HOST_EXPERTS layer, ``pull`` fills a VRAM scratch with one
+slot a (token, choice) and returns (w1, w2, ids) for the unchanged MoE kernels. The scratch is
+shared by all host layers (they run one after the other) and sized for
+SGLANG_PASCAL_HX_PULL_ROUTES routes; larger batches read in place as before. It is allocated while
+loading, so the KV cache is sized without it. SGLANG_PASCAL_HX_PULL=0 turns this off.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+
+import torch
+
+from sglang.kernels.jit.utils import cache_once, load_jit
+
+logger = logging.getLogger(__name__)
+_buf: torch.Tensor | None = None
+
+
+def enabled() -> bool:
+    return os.environ.get("SGLANG_PASCAL_HX_PULL", "1") != "0"
+
+
+def max_routes() -> int:
+    return int(os.environ.get("SGLANG_PASCAL_HX_PULL_ROUTES", "20"))
+
+
+@cache_once
+def _module():
+    return load_jit(
+        "gguf_expert_pull",
+        cuda_files=["moe/gguf_expert_pull.cuh"],
+        cuda_wrappers=[("run", "gguf_expert_pull_run")],
+    )
+
+
+def _bytes(w: torch.Tensor) -> int:
+    return w.shape[1] * w.shape[2]
+
+
+def reserve(w1: torch.Tensor, w2: torch.Tensor) -> None:
+    """Grow the scratch to max_routes() experts of this layer (called once a host layer, at load)."""
+    global _buf
+    if not enabled():
+        return
+    need = max_routes() * (_bytes(w1) + _bytes(w2))
+    if _buf is None or _buf.numel() < need:
+        _buf = None
+        _buf = torch.empty(need, dtype=torch.uint8, device=torch.device("cuda", torch.cuda.current_device()))
+        logger.info("Pascal host experts: %.0f MB VRAM scratch for routed experts (%d routes)", need / 2**20, max_routes())
+
+
+def pull(w1: torch.Tensor, w2: torch.Tensor, topk_ids: torch.Tensor):
+    R = topk_ids.numel()
+    e1, e2 = _bytes(w1), _bytes(w2)
+    if _buf is None or R == 0 or R > max_routes() or e1 % 16 or e2 % 16 or R * (e1 + e2) > _buf.numel():
+        return None
+    ids = topk_ids.reshape(-1).to(torch.int32).contiguous()
+    d1 = _buf[: R * e1].view(R, w1.shape[1], w1.shape[2])
+    d2 = _buf[R * e1 : R * (e1 + e2)].view(R, w2.shape[1], w2.shape[2])
+    _module().run(w1, w2, ids, d1, d2)
+    slot = torch.arange(R, dtype=torch.int32, device=ids.device)
+    return d1, d2, torch.where(ids < 0, ids, slot).view(topk_ids.shape)

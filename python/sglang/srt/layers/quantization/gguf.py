@@ -872,6 +872,12 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             staged = staged_experts(layer, x.shape[0])
             if staged is not None:
                 w1, w2 = staged[1]["w13_qweight"], staged[1]["w2_qweight"]
+            else:
+                from sglang.srt.pascal import expert_pull
+
+                pulled = expert_pull.pull(w1, w2, topk_ids)
+                if pulled is not None:
+                    w1, w2, topk_ids = pulled
         output = fused_moe_gguf(
             x=x,
             w1=w1,
