@@ -3772,7 +3772,7 @@ class KVCacheConfigurator:
 
         from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
-        pascal = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 6
+        pascal = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
         if pascal:
             # Pascal: the slack outside the static fraction must hold one prefill chunk's
             # activations (~190 KiB a token, measured 184) and the decode graphs; at 0.90 an
