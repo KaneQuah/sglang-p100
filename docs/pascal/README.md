@@ -5,6 +5,8 @@ engine serve on Pascal without changing behaviour on newer GPUs (everything is
 gated on `sglang.srt.pascal.is_pascal()`, detected through NVML; `SGLANG_PASCAL=1/0`
 forces it).
 
+Two Tesla T10s (sm_75), including Qwen3.8-Flash-Next: [T10.md](T10.md).
+
 ## What the port does
 
 | Problem on sm_60 | Fix | Where |
