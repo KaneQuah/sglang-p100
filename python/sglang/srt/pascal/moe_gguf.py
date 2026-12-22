@@ -271,6 +271,24 @@ def l8_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch
     return y
 
 
+@cache_once
+def _module_mv_tc() -> Module:
+    return load_jit("mv_tc", cuda_files=["moe/mv_tc_turing.cuh"], cuda_wrappers=[("run", "mv_tc_run")])
+
+
+MV_TC_MIN = int(os.environ.get("SGLANG_PASCAL_MV_TC_MIN", "3"))  # rows of x; 9 = never
+
+
+def mv_tc_ok(m: int, x: torch.Tensor) -> bool:
+    """Tensor-core mat-vec (kernels/jit/csrc/moe/mv_tc_turing.cuh): 3-8 rows of x."""
+    from sglang.srt.pascal import has_tensor_cores
+
+    return (
+        MV_TC_MIN <= m <= 8 and x.dtype == torch.float16 and x.stride(-1) == 1 and x.stride(0) % 8 == 0
+        and x.shape[1] % 256 == 0 and x.data_ptr() % 16 == 0 and has_tensor_cores()
+    )
+
+
 def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
     """x [M, 2048] fp16 @ dequant(w[:rows]).T -> [M, rows]; 4 columns per pass."""
     dev = x.device
@@ -283,8 +301,15 @@ def q6r_mv(x: torch.Tensor, w: torch.Tensor, rows: int) -> torch.Tensor:
     m = x.shape[0]
     y = torch.empty((m, rows), dtype=x.dtype, device=dev)
     wr = w[:rows]
-    for s in range(0, m, 4):
-        _module_mv().run(x[s : s + 4], wr, y[s : s + 4], blocks)
+    s = 0
+    while s < m:
+        n = min(8, m - s)
+        if mv_tc_ok(n, x[s : s + n]):  # one read of the weight for 8 rows
+            _module_mv_tc().run(x[s : s + n], wr, y[s : s + n], 114)
+        else:
+            n = min(4, n)
+            _module_mv().run(x[s : s + n], wr, y[s : s + n], blocks)
+        s += n
     return y
 
 
