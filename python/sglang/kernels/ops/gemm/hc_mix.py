@@ -173,9 +173,9 @@ def fused_hc_mix_supported(
     return (
         not _is_npu
         and hyper_input_normed.is_cuda
-        # Pascal: tl.dot lowers to FMA; the persistent kernel takes ~1 ms per call
-        # against ~0.07 ms for the eager cuBLAS chain (81 calls per decode step).
-        and torch.cuda.get_device_capability(hyper_input_normed.device)[0] >= 7
+        # Pascal to Turing: the persistent kernel takes ~1 ms per call on sm_60 and
+        # sm_75 against ~0.07 ms for pascal/hc_mix.py (81-97 calls per decode step).
+        and torch.cuda.get_device_capability(hyper_input_normed.device)[0] >= 8
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and w_down.dtype == hyper_input_normed.dtype
         and w_up.dtype == hyper_input_normed.dtype
