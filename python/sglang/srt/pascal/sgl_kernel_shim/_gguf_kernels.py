@@ -477,6 +477,11 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
         out = _q8r_cuda.gemv(weight, x, rows)
         if out is not None:
             return out
+    if quant_type == Q8_0R and 8 < M <= 16 and x.dtype == torch.float16:
+        from sglang.srt.pascal import has_tensor_cores
+
+        if has_tensor_cores():  # two tensor-core passes (T10: ~2 x 60 us against 100-300)
+            return torch.cat([matmul(weight, x[i : i + 8], quant_type, rows) for i in range(0, M, 8)])
     if quant_type == Q8_0R and M > 2:
         # measured on P100 (8704x5120 shard): (8,32) best at M<=4, (16,16) above
         BM, BN = (8, 32) if M <= 4 else (16, 16)

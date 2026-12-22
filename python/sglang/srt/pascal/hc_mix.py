@@ -237,8 +237,16 @@ def hc_mix_fused(x: torch.Tensor, pack, hc: int, hs: int, eps: float):
     out._f32 = torch.empty((m, hs), dtype=torch.float32, device=dev)
     inj = torch.empty((m, hc), dtype=torch.float32, device=dev)
     # tensor cores from 3 rows (T10: 4 rows 36 vs 48 us, 8 rows 40 vs 76 us; 1-2 rows tie or lose)
-    mod = _module_tc() if TC_MIN_ROWS <= m <= 8 and has_tensor_cores() else _module_fused()
-    mod.run(x, nw, dq, dd, uq, ud, part, rs, _bar(dev), out, out._f32, inj, hc, eps, fused_grid(dev, hc))
+    # 9-16 rows (8 chats with MTP): two passes of up to 8
+    tc = TC_MIN_ROWS <= min(m, 8) and has_tensor_cores()
+    mod, step = (_module_tc(), 8) if tc else (_module_fused(), MAX_ROWS_FUSED)
+    for i in range(0, m, step):
+        s = slice(i, i + step)
+        n = hc * (min(m, i + step) - i)
+        mod.run(
+            x[s], nw, dq, dd, uq, ud, part[: n * (256 + hc)], rs[:n], _bar(dev), out[s], out._f32[s], inj[s], hc, eps,
+            fused_grid(dev, hc),
+        )
     return out, inj
 
 
