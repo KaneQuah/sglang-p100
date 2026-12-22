@@ -36,6 +36,7 @@ namespace gguf_moe_pf {
 
 constexpr int kThreads = 256;
 constexpr int KS = 16;   // k columns a step
+constexpr int kWarpsPf = kThreads / 32;
 constexpr int BN = 256;  // weight rows a block (gate_up: 128 gate + 128 up)
 
 // ---------------------------------------------------------------- routing prep
@@ -397,6 +398,135 @@ __global__ void __launch_bounds__(320, 2) gate_up160_kernel(
     for (int c = 0; c < 5; ++c) o[c] = acc[i][c] / (1.f + __expf(-acc[i][c])) * acc[i][5 + c];
   }
 }
+// ---------------------------------------------------------------- grouped GEMM, tensor cores
+// Turing (sm_75) form of gemm_kernel: same tiles, same outputs, but fp16 tiles go through
+// mma.m16n8k8 with fp32 sums (more exact than the H16 path above, which sums 16 columns in fp16).
+// Both tiles are staged with k contiguous, the layout ldmatrix wants; a weight row is written by
+// its decoding thread as two 16-byte stores. Warp w covers 16 tokens x 2 * BT columns:
+//   BT 64: token tile w & 3, column half w >> 2;  BT 128: token tile w, all columns.
+#if SGL_CUDA_ARCH >= 750
+#define SGLANG_MOE_PF_MMA 1
+__device__ __forceinline__ void ldm4(uint32_t (&r)[4], const void* sp) {
+  const uint32_t a = (uint32_t)__cvta_generic_to_shared(sp);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+// sm_75 has m16n8k8 for fp16 (m16n8k16 starts at sm_80): two of them take a 16-column step
+__device__ __forceinline__ void mma1688(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
+}
+__device__ __forceinline__ uint32_t pack2h(float a, float b) {
+  const half2 h = __floats2half2_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+template <int TY, int MODE, int BT, typename AT>
+__global__ void __launch_bounds__(kThreads, 2) gemm_mma_kernel(
+    const AT* __restrict__ A, int lda, const uint8_t* __restrict__ W, long eb, int rb, const int32_t* __restrict__ list,
+    const int4* __restrict__ tiles, const int32_t* __restrict__ ntiles, const float* __restrict__ wts, float* __restrict__ out,
+    int ldo, int K, int I, int topk) {
+  constexpr int MT = BT / 16;             // token tiles
+  constexpr int CW = BN * MT / kWarpsPf;  // columns a warp: 64 / 128 / 256
+  constexpr int NB = CW / 16;             // ldmatrix x4 groups (16 columns each)
+  __shared__ __align__(16) uint4 As[BT][2];
+  __shared__ __align__(16) uint4 Ws[BN][2];
+  if ((int)blockIdx.x >= ntiles[0]) return;
+  const int4 tile = tiles[blockIdx.x];
+  const int e = tile.x, p0 = tile.y, cnt = tile.z;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int mt = warp % MT, cq = warp / MT;  // token tile, column part
+  int wrow;
+  if constexpr (MODE == 0) {
+    const int j0 = blockIdx.y * 128;
+    wrow = tid < 128 ? j0 + tid : I + j0 + tid - 128;
+  } else {
+    wrow = blockIdx.y * BN + tid;
+  }
+  const uint8_t* wr = W + e * eb + (long)wrow * rb;
+  // staging of A: 8 values (16 bytes of fp16) a thread; BT 64 uses 128 threads, BT 128 all 256
+  const int am = tid >> 1, ak = tid & 1;
+  const AT* arow = nullptr;
+  if (am < cnt) {  // am < BT follows from cnt <= BT
+    const int p = p0 + am;
+    arow = MODE == 0 ? A + (long)(list[p] / topk) * lda : A + (long)p * lda;
+  }
+  // column of ldmatrix group b: gate_up pairs gate column c with up column 128 + c in one warp
+  // (first half of the groups = gate, second half = up); down takes them the same way
+  const int half_cols = CW / 2;
+  auto col = [&](int b) { return b < NB / 2 ? cq * half_cols + 16 * b : 128 + cq * half_cols + 16 * (b - NB / 2); };
+
+  float acc[2 * NB][4];
+#pragma unroll
+  for (int i = 0; i < 2 * NB; ++i)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[i][c] = 0.f;
+  const bool live = mt * 16 < cnt;
+  const int nks = K / KS;
+  Raw raw;
+  load_raw<TY>(wr, 0, raw, K >> 8);
+  if (am < BT) As[am][ak] = make_uint4(0, 0, 0, 0);
+  for (int ks = 0; ks < nks; ++ks) {
+    float v[16];
+    decode16<TY>(raw, ks, v);
+    const uint4 w0 = make_uint4(pack2h(v[0], v[1]), pack2h(v[2], v[3]), pack2h(v[4], v[5]), pack2h(v[6], v[7]));
+    const uint4 w1 = make_uint4(pack2h(v[8], v[9]), pack2h(v[10], v[11]), pack2h(v[12], v[13]), pack2h(v[14], v[15]));
+    if (ks + 1 < nks) load_raw<TY>(wr, ks + 1, raw, K >> 8);  // in flight during this step
+    uint4 av;
+    if (arow) {
+      const AT* ap = arow + ks * KS + 8 * ak;
+      if constexpr (std::is_same_v<AT, float>) {
+        const float4 f = *(const float4*)ap, g = *(const float4*)(ap + 4);
+        av = make_uint4(pack2h(f.x, f.y), pack2h(f.z, f.w), pack2h(g.x, g.y), pack2h(g.z, g.w));
+      } else {
+        av = *(const uint4*)ap;
+      }
+    }
+    __syncthreads();  // previous step's reads are done
+    Ws[tid][0] = w0;
+    Ws[tid][1] = w1;
+    if (arow) As[am][ak] = av;
+    __syncthreads();
+    if (!live) continue;
+    uint32_t a[4];
+    // matrices: (rows 0-7, k 0-7), (rows 8-15, k 0-7), (rows 0-7, k 8-15), (rows 8-15, k 8-15)
+    ldm4(a, &As[mt * 16 + (lane & 15)][lane >> 4]);
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      uint32_t w[4];
+      // (cols 0-7, k 0-7), (cols 0-7, k 8-15), (cols 8-15, k 0-7), (cols 8-15, k 8-15)
+      ldm4(w, &Ws[col(b) + (lane & 7) + 8 * (lane >> 4)][(lane >> 3) & 1]);
+      mma1688(acc[2 * b], a[0], a[1], w[0]);
+      mma1688(acc[2 * b], a[2], a[3], w[1]);
+      mma1688(acc[2 * b + 1], a[0], a[1], w[2]);
+      mma1688(acc[2 * b + 1], a[2], a[3], w[3]);
+    }
+  }
+  if (!live) return;
+  // c[0..1]: token g, columns 2t, 2t + 1; c[2..3]: token g + 8 (g = lane / 4, t = lane % 4)
+  const int g = lane >> 2, t2 = 2 * (lane & 3);
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int m = mt * 16 + g + 8 * r;
+    if (m >= cnt) break;
+    const int p = p0 + m;
+    float* o = out + (long)p * ldo;
+    if constexpr (MODE == 0) {
+#pragma unroll
+      for (int i = 0; i < NB; ++i) {
+        const float g0 = acc[i][2 * r], g1 = acc[i][2 * r + 1];
+        const float2 z = make_float2(g0 / (1.f + __expf(-g0)) * acc[NB + i][2 * r], g1 / (1.f + __expf(-g1)) * acc[NB + i][2 * r + 1]);
+        *(float2*)(o + blockIdx.y * 128 + cq * half_cols + 8 * i + t2) = z;
+      }
+    } else {
+      const float s = wts[list[p]];
+#pragma unroll
+      for (int i = 0; i < 2 * NB; ++i)
+        *(float2*)(o + blockIdx.y * BN + col(i >> 1) + 8 * (i & 1) + t2) = make_float2(s * acc[i][2 * r], s * acc[i][2 * r + 1]);
+    }
+  }
+}
+#endif  // sm_75
 
 // out[t, n] = sum over the token's local slots of y[pos, n]
 __global__ void sum_kernel(const float* __restrict__ y, const int32_t* __restrict__ pos, __half* __restrict__ out, int N, int topk) {
@@ -416,10 +546,19 @@ __global__ void sum_kernel(const float* __restrict__ y, const int32_t* __restric
 }
 
 template <int TY, int MODE, typename AT>
-inline void launch_gemm(int BT, bool h16, dim3 grid, cudaStream_t st, const AT* A, int lda, const uint8_t* W, long eb, int rb,
+inline void launch_gemm(int BT, int prec, dim3 grid, cudaStream_t st, const AT* A, int lda, const uint8_t* W, long eb, int rb,
                         const int32_t* list, const int4* tiles, const int32_t* nt, const float* wts, float* out, int ldo,
                         int K, int I, int topk) {
 #define GK(B, H) gemm_kernel<TY, MODE, B, AT, H><<<grid, kThreads, 0, st>>>(A, lda, W, eb, rb, list, tiles, nt, wts, out, ldo, K, I, topk)
+#ifdef SGLANG_MOE_PF_MMA
+#define MK(B) gemm_mma_kernel<TY, MODE, B, AT><<<grid, kThreads, 0, st>>>(A, lda, W, eb, rb, list, tiles, nt, wts, out, ldo, K, I, topk)
+  if (prec == 2) {
+    if (BT == 128) MK(128); else MK(64);
+    return;
+  }
+#undef MK
+#endif
+  const bool h16 = prec != 0;
   if (BT == 64) { if (h16) GK(64, true); else GK(64, false); }
   else { if (h16) GK(32, true); else GK(32, false); }
 #undef GK
@@ -450,7 +589,7 @@ inline void gguf_moe_pf_run(
     int64_t f16) {
   using namespace host;
   using namespace gguf_moe_pf;
-  const bool h16 = f16 != 0;
+  const int h16 = (int)f16;  // 0 fp32 FMA, 1 fp16 HFMA2, 2 tensor cores (sm_75)
   auto device = SymbolicDevice{};
   auto T_s = SymbolicSize{"T"}, K_s = SymbolicSize{"K"}, E_s = SymbolicSize{"E"};
   auto R1_s = SymbolicSize{"2I"}, B1_s = SymbolicSize{"b1"}, N_s = SymbolicSize{"N"}, B2_s = SymbolicSize{"b2"};
@@ -470,9 +609,14 @@ inline void gguf_moe_pf_run(
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap(), E = (int)E_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap(), S = (int)S_s.unwrap(), BT = (int)bt;
   CHECK_HOST(S == T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pf: shapes";
-  CHECK_HOST(K % 256 == 0 && N % BN == 0 &&
-             (I % 256 == 0 || (I == 160 && BT == 32 && (type2 == 20 || type2 == 142 || type2 == 2)))) << "gguf_moe_pf: K, I % 256, N % 256";
-  CHECK_HOST(BT == 32 || BT == 64) << "gguf_moe_pf: bt 32 or 64";
+  // the down's K may stop inside a super-block (I = 640, 160) for the formats with whole 32-column blocks
+  const bool flat2 = type2 == 20 || type2 == 142 || type2 == 2;
+  CHECK_HOST(K % 256 == 0 && N % BN == 0 && (I % 256 == 0 || (I == 160 && BT == 32 && h16 != 2 && flat2) || (I % 128 == 0 && flat2)))
+      << "gguf_moe_pf: K, I % 256, N % 256";
+  CHECK_HOST(h16 == 2 ? (BT == 64 || BT == 128) : (BT == 32 || BT == 64)) << "gguf_moe_pf: bt 32 / 64, with tensor cores 64 / 128";
+#ifndef SGLANG_MOE_PF_MMA
+  CHECK_HOST(h16 != 2) << "gguf_moe_pf: no tensor cores on this card";
+#endif
   CHECK_HOST(MT_s.unwrap() >= (S + BT - 1) / BT + E) << "gguf_moe_pf: tiles scratch too small";
   auto bytes = [](int64_t ty) -> int64_t {
     switch (ty) {
@@ -514,7 +658,7 @@ inline void gguf_moe_pf_run(
     default: CHECK_HOST(false) << "gguf_moe_pf: gate / up type for I = 160";
   } else switch (type1) {
 #define G1(T) case T: launch_gemm<T, 0, __half>(BT, h16, g1, st, X, K, W1, eb1, rb1, L, TL, NT, WT, H, I, K, I, topk); break;
-    G1(12) G1(13) G1(14) G1(8) G1(20) G1(16) G1(17) G1(18) G1(19) G1(21) G1(121) G1(22) G1(23) G1(29)
+    G1(12) G1(13) G1(14) G1(2) G1(8) G1(20) G1(16) G1(17) G1(18) G1(19) G1(21) G1(121) G1(22) G1(23) G1(29)
 #undef G1
   }
   switch (type2) {

@@ -864,9 +864,9 @@ inline void gguf_moe_pascal_run(
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap();
   CHECK_HOST(RT_s.unwrap() == (int64_t)T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pascal: shapes";
-  const bool flat2 = I == 160 && (type2 == 20 || type2 == 142 || type2 == 2);
+  const bool flat2 = (I == 160 || I == 640) && (type2 == 20 || type2 == 142 || type2 == 2);
   CHECK_HOST(N == K && K % 256 == 0 && (((I == 512 || I == 256) && topk <= kMaxTopk) || (flat2 && topk <= 16)))
-      << "gguf_moe_pascal: K % 256, I == 512 or 256 and topk <= 8, or I == 160 in blocks of 32 and topk <= 16";
+      << "gguf_moe_pascal: K % 256, I == 512 or 256 and topk <= 8, or I == 160 / 640 in blocks of 32 and topk <= 16";
   auto bytes = [](int64_t ty) -> int64_t {
     switch (ty) {
       case 12: return Fmt<12>::kBytes; case 13: return Fmt<13>::kBytes; case 14: return Fmt<14>::kBytes;
@@ -909,8 +909,11 @@ inline void gguf_moe_pascal_run(
   }
   if (flat2) {
 #define DF(TY)                                                                                                        \
-  case TY: down_flat_kernel<TY, 160><<<dim3((N + kWarps * kDownRows - 1) / (kWarps * kDownRows), T), kWarps * 32, 0, st>>>( \
-      H, W2, ID, WT, O, topk, N, eb2, rb2); break;
+  case TY: {                                                                                                          \
+    const dim3 gd((N + kWarps * kDownRows - 1) / (kWarps * kDownRows), T);                                            \
+    if (I == 160) down_flat_kernel<TY, 160><<<gd, kWarps * 32, 0, st>>>(H, W2, ID, WT, O, topk, N, eb2, rb2);         \
+    else down_flat_kernel<TY, 640><<<gd, kWarps * 32, 0, st>>>(H, W2, ID, WT, O, topk, N, eb2, rb2);                  \
+  } break;
     switch (type2) { DF(20) DF(142) DF(2) }
 #undef DF
   } else if (wide2) {
