@@ -406,6 +406,73 @@ __global__ void __launch_bounds__(320, 2) gate_up160_kernel(
 //   BT 64: token tile w & 3, column half w >> 2;  BT 128: token tile w, all columns.
 #if SGL_CUDA_ARCH >= 750
 #define SGLANG_MOE_PF_MMA 1
+// ---------------------------------------------------------------- Turing (sm_75): fp16 tensor cores
+// The products are cheap here; unpacking the weights is the cost. So a tile holds 128 tokens x 128
+// weight rows (each unpacked weight serves up to 128 tokens), weights are unpacked two at a time
+// straight to fp16 (no F2F, no fp32 step), and h / y stay fp16 between the launches. Sums are fp32.
+__device__ __forceinline__ half2 as_h2(uint32_t u) { return *reinterpret_cast<const half2*>(&u); }
+__device__ __forceinline__ uint32_t as_u32(half2 h) { return *reinterpret_cast<const uint32_t*>(&h); }
+__device__ __forceinline__ half2 dup_h2(float f) { return __float2half2_rn(f); }
+// bytes 0 and 2 of w (each < 1024) as fp16 minus bias: 0x6400 | x is 1024 + x, exact
+__device__ __forceinline__ half2 u2h2(uint32_t w, half2 neg_bias) { return __hadd2(as_h2(w | 0x64006400u), neg_bias); }
+
+// The 16 values of decode16 as fp16 pairs, k order 0 2 | 1 3 | 4 6 | 5 7 | ... (A is staged in the same order)
+template <int TY>
+__device__ __forceinline__ void unpack16h(const Raw& r, int ks, uint32_t (&o)[8]) {
+  const int k32 = ks >> 1, l0 = 16 * (ks & 1);
+  if constexpr (gguf_iq::is_l8x<TY>()) {
+    constexpr bool kSigned = gguf_iq::l8_no_c<TY>();              // magnitude + sign bits, no offset
+    constexpr bool k128 = TY == 8 || TY == 20 || TY == 23;        // stored + 128
+    const half2 bias = dup_h2(k128 ? -1152.f : -1024.f);
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      const gguf_iq::L8& l = g ? r.b : r.a;
+      const half2 f = dup_h2(l.f), c = dup_h2(l.c);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {  // pairs (0, 2) (1, 3) (4, 6) (5, 7)
+        const uint32_t w = (i < 2 ? l.w0 : l.w1) >> (8 * (i & 1));
+        half2 v = u2h2(w & 0x00FF00FFu, bias);
+        if constexpr (kSigned) {
+          const uint32_t s = l.s >> (4 * (i >> 1) + (i & 1));
+          v = as_h2(as_u32(v) ^ (((s << 15) & 0x8000u) | ((s << 29) & 0x80000000u)));
+        }
+        o[4 * g + i] = as_u32(kSigned || k128 ? __hmul2(v, f) : __hfma2(v, f, c));
+      }
+    }
+  } else {
+    const uint32_t qw[4] = {r.q.x, r.q.y, r.q.z, r.q.w}, hw[4] = {r.h.x, r.h.y, r.h.z, r.h.w};
+    const int j = k32 & 7;
+    if constexpr (TY == 12 || TY == 13) {
+      const float d = __half2float(__ushort_as_half((unsigned short)(r.hdr.x & 0xFFFF)));
+      const float dmin = __half2float(__ushort_as_half((unsigned short)(r.hdr.x >> 16)));
+      const int sh8 = 8 * (j & 3);
+      const int by = (r.hdr.y >> sh8) & 255, bz = (r.hdr.z >> sh8) & 255, bw = (r.hdr.w >> sh8) & 255;
+      const int sc = j < 4 ? (by & 63) : ((bw & 15) | ((by >> 6) << 4));
+      const int m = j < 4 ? (bz & 63) : ((bw >> 4) | ((bz >> 6) << 4));
+      const half2 a = dup_h2(d * i2f(sc)), c = dup_h2(-dmin * i2f(m)), bias = dup_h2(-1024.f);
+      const int sh = 4 * (j & 1);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        uint32_t x = (qw[i >> 1] >> (sh + 8 * (i & 1))) & 0x000F000Fu;
+        if constexpr (TY == 13) x |= ((hw[i >> 1] >> (j + 8 * (i & 1))) & 0x00010001u) << 4;
+        o[i] = as_u32(__hfma2(u2h2(x, bias), a, c));
+      }
+    } else {  // 114: Q6R
+      const int n = j >> 2, q = j & 3, si = 8 * n + 2 * q + (l0 >> 4);
+      const uint32_t sw[4] = {r.hdr.x, r.hdr.y, r.hdr.z, r.hdr.w};
+      const float d = __half2float(__ushort_as_half((unsigned short)(r.s & 0xFFFF)));
+      const half2 a = dup_h2(d * (float)(int8_t)((sw[si >> 2] >> (8 * (si & 3))) & 255)), bias = dup_h2(-1056.f);
+      const int shl = 4 * (q >> 1), shh = 2 * q;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t x = ((qw[i >> 1] >> (shl + 8 * (i & 1))) & 0x000F000Fu) |
+                           (((hw[i >> 1] >> (shh + 8 * (i & 1))) & 0x00030003u) << 4);
+        o[i] = as_u32(__hmul2(u2h2(x, bias), a));
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ void ldm4(uint32_t (&r)[4], const void* sp) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(sp);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
@@ -416,46 +483,35 @@ __device__ __forceinline__ void mma1688(float (&c)[4], uint32_t a0, uint32_t a1,
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
-__device__ __forceinline__ uint32_t pack2h(float a, float b) {
-  const half2 h = __floats2half2_rn(a, b);
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
 
-template <int TY, int MODE, int BT, typename AT>
+constexpr int TBT = 128, TBN = 128;  // tokens, weight rows a block (gate_up: 64 gate + 64 up)
+// Threads 0-127 stage a token each, threads 128-255 unpack a weight row each; warp w multiplies tokens
+// 16 w .. + 15 with all 128 rows, so short tiles keep the token warps busy and the unpacking warps free.
+template <int TY, int MODE>
 __global__ void __launch_bounds__(kThreads, 2) gemm_mma_kernel(
-    const AT* __restrict__ A, int lda, const uint8_t* __restrict__ W, long eb, int rb, const int32_t* __restrict__ list,
-    const int4* __restrict__ tiles, const int32_t* __restrict__ ntiles, const float* __restrict__ wts, float* __restrict__ out,
+    const __half* __restrict__ A, int lda, const uint8_t* __restrict__ W, long eb, int rb, const int32_t* __restrict__ list,
+    const int4* __restrict__ tiles, const int32_t* __restrict__ ntiles, const float* __restrict__ wts, __half* __restrict__ out,
     int ldo, int K, int I, int topk) {
-  constexpr int MT = BT / 16;             // token tiles
-  constexpr int CW = BN * MT / kWarpsPf;  // columns a warp: 64 / 128 / 256
-  constexpr int NB = CW / 16;             // ldmatrix x4 groups (16 columns each)
-  __shared__ __align__(16) uint4 As[BT][2];
-  __shared__ __align__(16) uint4 Ws[BN][2];
+  constexpr int NB = TBN / 16;
+  __shared__ __align__(16) uint4 As[TBT][2];
+  __shared__ __align__(16) uint4 Ws[TBN][2];
   if ((int)blockIdx.x >= ntiles[0]) return;
   const int4 tile = tiles[blockIdx.x];
-  const int e = tile.x, p0 = tile.y, cnt = tile.z;
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int mt = warp % MT, cq = warp / MT;  // token tile, column part
-  int wrow;
-  if constexpr (MODE == 0) {
-    const int j0 = blockIdx.y * 128;
-    wrow = tid < 128 ? j0 + tid : I + j0 + tid - 128;
+  const int p0 = tile.y, cnt = tile.z;
+  const int tid = threadIdx.x, lane = tid & 31, mt = tid >> 5;
+  const bool wside = tid >= 128;
+  const int row = tid & 127;
+  const uint8_t* wr = nullptr;
+  const __half* arow = nullptr;
+  Raw raw;
+  if (wside) {
+    const int wrow = MODE == 0 ? (int)blockIdx.y * 64 + (row & 63) + (row >= 64 ? I : 0) : (int)blockIdx.y * TBN + row;
+    wr = W + tile.x * eb + (long)wrow * rb;
+    load_raw<TY>(wr, 0, raw, K >> 8);
   } else {
-    wrow = blockIdx.y * BN + tid;
+    As[row][0] = As[row][1] = make_uint4(0, 0, 0, 0);
+    if (row < cnt) arow = A + (long)(MODE == 0 ? list[p0 + row] / topk : p0 + row) * lda;
   }
-  const uint8_t* wr = W + e * eb + (long)wrow * rb;
-  // staging of A: 8 values (16 bytes of fp16) a thread; BT 64 uses 128 threads, BT 128 all 256
-  const int am = tid >> 1, ak = tid & 1;
-  const AT* arow = nullptr;
-  if (am < cnt) {  // am < BT follows from cnt <= BT
-    const int p = p0 + am;
-    arow = MODE == 0 ? A + (long)(list[p] / topk) * lda : A + (long)p * lda;
-  }
-  // column of ldmatrix group b: gate_up pairs gate column c with up column 128 + c in one warp
-  // (first half of the groups = gate, second half = up); down takes them the same way
-  const int half_cols = CW / 2;
-  auto col = [&](int b) { return b < NB / 2 ? cq * half_cols + 16 * b : 128 + cq * half_cols + 16 * (b - NB / 2); };
-
   float acc[2 * NB][4];
 #pragma unroll
   for (int i = 0; i < 2 * NB; ++i)
@@ -463,29 +519,26 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_mma_kernel(
     for (int c = 0; c < 4; ++c) acc[i][c] = 0.f;
   const bool live = mt * 16 < cnt;
   const int nks = K / KS;
-  Raw raw;
-  load_raw<TY>(wr, 0, raw, K >> 8);
-  if (am < BT) As[am][ak] = make_uint4(0, 0, 0, 0);
   for (int ks = 0; ks < nks; ++ks) {
-    float v[16];
-    decode16<TY>(raw, ks, v);
-    const uint4 w0 = make_uint4(pack2h(v[0], v[1]), pack2h(v[2], v[3]), pack2h(v[4], v[5]), pack2h(v[6], v[7]));
-    const uint4 w1 = make_uint4(pack2h(v[8], v[9]), pack2h(v[10], v[11]), pack2h(v[12], v[13]), pack2h(v[14], v[15]));
-    if (ks + 1 < nks) load_raw<TY>(wr, ks + 1, raw, K >> 8);  // in flight during this step
-    uint4 av;
-    if (arow) {
-      const AT* ap = arow + ks * KS + 8 * ak;
-      if constexpr (std::is_same_v<AT, float>) {
-        const float4 f = *(const float4*)ap, g = *(const float4*)(ap + 4);
-        av = make_uint4(pack2h(f.x, f.y), pack2h(f.z, f.w), pack2h(g.x, g.y), pack2h(g.z, g.w));
-      } else {
-        av = *(const uint4*)ap;
+    uint32_t v[8];
+    if (wside) {
+      unpack16h<TY>(raw, ks, v);
+      if (ks + 1 < nks) load_raw<TY>(wr, ks + 1, raw, K >> 8);  // in flight during this step
+    } else if (arow) {
+      const uint4 p = ((const uint4*)(arow + ks * KS))[0], q = ((const uint4*)(arow + ks * KS))[1];
+      const uint32_t u[8] = {p.x, p.y, p.z, p.w, q.x, q.y, q.z, q.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        v[2 * i] = __byte_perm(u[2 * i], u[2 * i + 1], 0x5410);
+        v[2 * i + 1] = __byte_perm(u[2 * i], u[2 * i + 1], 0x7632);
       }
     }
     __syncthreads();  // previous step's reads are done
-    Ws[tid][0] = w0;
-    Ws[tid][1] = w1;
-    if (arow) As[am][ak] = av;
+    if (wside || arow) {
+      uint4* s = wside ? Ws[row] : As[row];
+      s[0] = make_uint4(v[0], v[1], v[2], v[3]);
+      s[1] = make_uint4(v[4], v[5], v[6], v[7]);
+    }
     __syncthreads();
     if (!live) continue;
     uint32_t a[4];
@@ -494,8 +547,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_mma_kernel(
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
       uint32_t w[4];
-      // (cols 0-7, k 0-7), (cols 0-7, k 8-15), (cols 8-15, k 0-7), (cols 8-15, k 8-15)
-      ldm4(w, &Ws[col(b) + (lane & 7) + 8 * (lane >> 4)][(lane >> 3) & 1]);
+      // (rows 0-7, k 0-7), (rows 0-7, k 8-15), (rows 8-15, k 0-7), (rows 8-15, k 8-15) of 16 weight rows
+      ldm4(w, &Ws[16 * b + (lane & 7) + 8 * (lane >> 4)][(lane >> 3) & 1]);
       mma1688(acc[2 * b], a[0], a[1], w[0]);
       mma1688(acc[2 * b], a[2], a[3], w[1]);
       mma1688(acc[2 * b + 1], a[0], a[1], w[2]);
@@ -504,39 +557,38 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_mma_kernel(
   }
   if (!live) return;
   // c[0..1]: token g, columns 2t, 2t + 1; c[2..3]: token g + 8 (g = lane / 4, t = lane % 4)
-  const int g = lane >> 2, t2 = 2 * (lane & 3);
+  const int t2 = 2 * (lane & 3);
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    const int m = mt * 16 + g + 8 * r;
+    const int m = mt * 16 + (lane >> 2) + 8 * r;
     if (m >= cnt) break;
-    const int p = p0 + m;
-    float* o = out + (long)p * ldo;
+    half2* o = (half2*)(out + (long)(p0 + m) * ldo + blockIdx.y * (MODE == 0 ? 64 : TBN) + t2);
     if constexpr (MODE == 0) {
 #pragma unroll
       for (int i = 0; i < NB; ++i) {
         const float g0 = acc[i][2 * r], g1 = acc[i][2 * r + 1];
-        const float2 z = make_float2(g0 / (1.f + __expf(-g0)) * acc[NB + i][2 * r], g1 / (1.f + __expf(-g1)) * acc[NB + i][2 * r + 1]);
-        *(float2*)(o + blockIdx.y * 128 + cq * half_cols + 8 * i + t2) = z;
+        o[4 * i] = __floats2half2_rn(g0 / (1.f + __expf(-g0)) * acc[NB + i][2 * r],
+                                     g1 / (1.f + __expf(-g1)) * acc[NB + i][2 * r + 1]);
       }
     } else {
-      const float s = wts[list[p]];
+      const float s = wts[list[p0 + m]];
 #pragma unroll
-      for (int i = 0; i < 2 * NB; ++i)
-        *(float2*)(o + blockIdx.y * BN + col(i >> 1) + 8 * (i & 1) + t2) = make_float2(s * acc[i][2 * r], s * acc[i][2 * r + 1]);
+      for (int i = 0; i < 2 * NB; ++i) o[4 * i] = __floats2half2_rn(s * acc[i][2 * r], s * acc[i][2 * r + 1]);
     }
   }
 }
 #endif  // sm_75
 
 // out[t, n] = sum over the token's local slots of y[pos, n]
-__global__ void sum_kernel(const float* __restrict__ y, const int32_t* __restrict__ pos, __half* __restrict__ out, int N, int topk) {
+template <typename YT>
+__global__ void sum_kernel(const YT* __restrict__ y, const int32_t* __restrict__ pos, __half* __restrict__ out, int N, int topk) {
   const int t = blockIdx.x;
   for (int n = threadIdx.x * 4; n < N; n += blockDim.x * 4) {
     float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int k = 0; k < topk; ++k) {
       const int p = pos[t * topk + k];
       if (p < 0) continue;
-      const float4 f = *(const float4*)(y + (long)p * N + n);
+      const float4 f = load4(y + (long)p * N + n);
       s.x += f.x, s.y += f.y, s.z += f.z, s.w += f.w;
     }
     __half2* o = (__half2*)(out + (long)t * N + n);
@@ -551,12 +603,11 @@ inline void launch_gemm(int BT, int prec, dim3 grid, cudaStream_t st, const AT* 
                         int K, int I, int topk) {
 #define GK(B, H) gemm_kernel<TY, MODE, B, AT, H><<<grid, kThreads, 0, st>>>(A, lda, W, eb, rb, list, tiles, nt, wts, out, ldo, K, I, topk)
 #ifdef SGLANG_MOE_PF_MMA
-#define MK(B) gemm_mma_kernel<TY, MODE, B, AT><<<grid, kThreads, 0, st>>>(A, lda, W, eb, rb, list, tiles, nt, wts, out, ldo, K, I, topk)
-  if (prec == 2) {
-    if (BT == 128) MK(128); else MK(64);
+  if (prec == 2) {  // h and y hold fp16 in this mode
+    gemm_mma_kernel<TY, MODE><<<grid, kThreads, 0, st>>>((const __half*)A, lda, W, eb, rb, list, tiles, nt, wts, (__half*)out,
+                                                         ldo, K, I, topk);
     return;
   }
-#undef MK
 #endif
   const bool h16 = prec != 0;
   if (BT == 64) { if (h16) GK(64, true); else GK(64, false); }
@@ -568,8 +619,8 @@ inline void launch_gemm(int BT, int prec, dim3 grid, cudaStream_t st, const AT* 
 
 // x [T, K] fp16; w1 [E, 2I, b1] u8 (Q4_K / Q5_K); w2 [E, N, b2] u8 (Q4_K / Q5_K / Q6R);
 // ids [T, topk] i32 (local expert or -1); wts [T, topk] f32;
-// scratch: list [S] i32, pos [S] i32, tiles [maxT, 4] i32, ntiles [1] i32, h [S, I] f32, y [S, N] f32;
-// out [T, N] fp16. bt: 32 or 64 tokens a tile.
+// scratch: list [S] i32, pos [S] i32, tiles [maxT, 4] i32, ntiles [1] i32, h [S, I] f32, y [S, N] f32
+// (both fp16 with f16 = 2); out [T, N] fp16. bt: 32 or 64 tokens a tile, 128 with f16 = 2.
 inline void gguf_moe_pf_run(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView w1,
@@ -603,8 +654,13 @@ inline void gguf_moe_pf_run(
   TensorMatcher({S_s}).with_dtype<int32_t>().with_device(device).verify(pos);
   TensorMatcher({MT_s, 4}).with_dtype<int32_t>().with_device(device).verify(tiles);
   TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(ntiles);
-  TensorMatcher({S_s, I_s}).with_dtype<float>().with_device(device).verify(h);
-  TensorMatcher({S_s, N_s}).with_dtype<float>().with_device(device).verify(y);
+  if (h16 == 2) {
+    TensorMatcher({S_s, I_s}).with_dtype<fp16_t>().with_device(device).verify(h);
+    TensorMatcher({S_s, N_s}).with_dtype<fp16_t>().with_device(device).verify(y);
+  } else {
+    TensorMatcher({S_s, I_s}).with_dtype<float>().with_device(device).verify(h);
+    TensorMatcher({S_s, N_s}).with_dtype<float>().with_device(device).verify(y);
+  }
   TensorMatcher({T_s, N_s}).with_dtype<fp16_t>().with_device(device).verify(out);
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap(), E = (int)E_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap(), S = (int)S_s.unwrap(), BT = (int)bt;
@@ -613,7 +669,7 @@ inline void gguf_moe_pf_run(
   const bool flat2 = type2 == 20 || type2 == 142 || type2 == 2;
   CHECK_HOST(K % 256 == 0 && N % BN == 0 && (I % 256 == 0 || (I == 160 && BT == 32 && h16 != 2 && flat2) || (I % 128 == 0 && flat2)))
       << "gguf_moe_pf: K, I % 256, N % 256";
-  CHECK_HOST(h16 == 2 ? (BT == 64 || BT == 128) : (BT == 32 || BT == 64)) << "gguf_moe_pf: bt 32 / 64, with tensor cores 64 / 128";
+  CHECK_HOST(h16 == 2 ? BT == 128 : (BT == 32 || BT == 64)) << "gguf_moe_pf: bt 32 / 64, with tensor cores 128";
 #ifndef SGLANG_MOE_PF_MMA
   CHECK_HOST(h16 != 2) << "gguf_moe_pf: no tensor cores on this card";
 #endif
@@ -650,7 +706,7 @@ inline void gguf_moe_pf_run(
   const long eb1 = (long)R1_s.unwrap() * rb1, eb2 = (long)N * rb2;
   prep_kernel<<<1, 1024, 3 * E * sizeof(int), st>>>(ID, S, E, BT, L, P, TL, NT);
   const int maxT = (S + BT - 1) / BT + E;
-  const dim3 g1(maxT, I / 128), g2(maxT, N / BN);
+  const dim3 g1(maxT, h16 == 2 ? I / 64 : I / 128), g2(maxT, h16 == 2 ? N / 128 : N / BN);
   if (I == 160) switch (type1) {
 #define G3(T) case T: gate_up160_kernel<T><<<maxT, 320, 0, st>>>(X, K, W1, eb1, rb1, L, TL, NT, H, K, topk); break;
     G3(2) G3(20) G3(18) G3(21) G3(22) G3(23) G3(8)
@@ -666,7 +722,8 @@ inline void gguf_moe_pf_run(
     G2(12) G2(13) G2(114) G2(2) G2(142) G2(8) G2(20) G2(16) G2(17) G2(18) G2(19) G2(21) G2(121) G2(22) G2(23) G2(29)
 #undef G2
   }
-  sum_kernel<<<T, 256, 0, st>>>(Y, P, O, N, topk);
+  if (h16 == 2) sum_kernel<<<T, 256, 0, st>>>((const __half*)Y, P, O, N, topk);
+  else sum_kernel<<<T, 256, 0, st>>>(Y, P, O, N, topk);
   CHECK_CUDA(cudaGetLastError());
 }
 

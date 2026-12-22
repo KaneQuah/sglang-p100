@@ -298,9 +298,9 @@ def _pf_mode() -> int:
 
 
 _PF_F16 = _pf_mode()
-# average slots an expert (S / E) from which tiles hold 128 tokens (tensor cores only)
-_PF_BT128 = int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT128", "64"))
-PF_MAX_CHUNK = 2048  # tokens a launch (bounds the fp32 scratch: S x (I + N) x 4 bytes)
+# tokens a launch: bounds the scratch, S x (I + N) x 4 bytes (2 bytes with tensor cores, whose
+# scratch is fp16; more tokens a launch fill the 128-token tiles better)
+PF_MAX_CHUNK = int(os.environ.get("SGLANG_PASCAL_MOE_PF_CHUNK", "4096" if _PF_F16 == 2 else "2048"))
 
 
 def pf_enabled() -> bool:
@@ -360,15 +360,16 @@ def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int
         n = e_ - s
         S = n * topk
         bt = 64 if S >= int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT64", "128")) * E and I != _FLAT_I else 32
-        if _PF_F16 == 2:  # decoding weights is the cost here, not the products: larger tiles
-            bt = 128 if S >= _PF_BT128 * E else 64
+        if _PF_F16 == 2:
+            bt = 128
         dev = x.device
         list_ = torch.empty(S, dtype=torch.int32, device=dev)
         pos = torch.empty(S, dtype=torch.int32, device=dev)
         tiles = torch.empty(((S + bt - 1) // bt + E, 4), dtype=torch.int32, device=dev)
         nt = torch.empty(1, dtype=torch.int32, device=dev)
-        h = torch.empty((S, I), dtype=torch.float32, device=dev)
-        y = torch.empty((S, N), dtype=torch.float32, device=dev)
+        sdt = torch.float16 if _PF_F16 == 2 else torch.float32
+        h = torch.empty((S, I), dtype=sdt, device=dev)
+        y = torch.empty((S, N), dtype=sdt, device=dev)
         _module_pf().run(
             x[s:e_], w1, w2, ids[s:e_].contiguous(), wts[s:e_].contiguous(),
             list_, pos, tiles, nt, h, y, out[s:e_], qtype1, t2, bt, _PF_F16,
