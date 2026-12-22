@@ -14,11 +14,13 @@ weights) and runs 80 times per decode step. See
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.pascal import has_tensor_cores
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -177,8 +179,14 @@ def _module_fused() -> Module:
     )
 
 
+@cache_once
+def _module_tc() -> Module:
+    return load_jit("hc_fused_tc_q8", cuda_files=["gemm/hc_tc_turing.cuh"], cuda_wrappers=[("run", "hc_fused_tc_run")])
+
+
 FUSED_H = 2048  # kFH in hc_mix_pascal.cuh
 MAX_ROWS_FUSED = 16
+TC_MIN_ROWS = int(os.environ.get("SGLANG_PASCAL_HC_TC_MIN", "3"))  # 9 = never
 _BARS: dict = {}
 _GRID: dict = {}
 
@@ -228,7 +236,9 @@ def hc_mix_fused(x: torch.Tensor, pack, hc: int, hs: int, eps: float):
     out = torch.empty((m, hs), dtype=x.dtype, device=dev)
     out._f32 = torch.empty((m, hs), dtype=torch.float32, device=dev)
     inj = torch.empty((m, hc), dtype=torch.float32, device=dev)
-    _module_fused().run(x, nw, dq, dd, uq, ud, part, rs, _bar(dev), out, out._f32, inj, hc, eps, fused_grid(dev, hc))
+    # tensor cores from 3 rows (T10: 4 rows 36 vs 48 us, 8 rows 40 vs 76 us; 1-2 rows tie or lose)
+    mod = _module_tc() if TC_MIN_ROWS <= m <= 8 and has_tensor_cores() else _module_fused()
+    mod.run(x, nw, dq, dd, uq, ud, part, rs, _bar(dev), out, out._f32, inj, hc, eps, fused_grid(dev, hc))
     return out, inj
 
 
