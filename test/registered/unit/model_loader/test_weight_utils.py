@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import httpx
 import safetensors.torch
+import numpy as np
 import torch
 from huggingface_hub.errors import GatedRepoError
 
@@ -325,6 +326,39 @@ class TestGGUFTensors(CustomTestCase):
                 torch.testing.assert_close(
                     embeddings, expected[token_ids], rtol=0, atol=0
                 )
+
+    def test_gguf_experts_survive_page_release_and_skip_drops_tensors(self):
+        import gguf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "weights.gguf")
+            writer = gguf.GGUFWriter(path, "llama")
+            rng = np.random.default_rng(0)
+            experts = {}
+            for layer in range(2):
+                for part in ("gate", "up", "down"):
+                    data = rng.random((4, 32, 64), dtype=np.float32)
+                    experts[(layer, part)] = data
+                    writer.add_tensor(f"blk.{layer}.ffn_{part}_exps.weight", data)
+                writer.add_tensor(
+                    f"blk.{layer}.attn_q.weight", np.full((2, 2), layer, np.float32)
+                )
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            name_map = {f"blk.{i}.attn_q.weight": f"layers.{i}.q.weight" for i in (0, 1)}
+            weights = dict(
+                gguf_quant_weights_iterator(
+                    path, name_map, skip=lambda name: name.startswith("layers.0.")
+                )
+            )
+            self.assertNotIn("layers.0.q.weight", weights)
+            self.assertEqual(weights["layers.1.q.weight"].unique().tolist(), [1.0])
+            for (layer, part), data in experts.items():
+                for e in range(4):
+                    name = f"model.layers.{layer}.mlp.experts.{e}.{part}_proj.weight"
+                    np.testing.assert_array_equal(weights[name].numpy(), data[e])
 
 
 if __name__ == "__main__":

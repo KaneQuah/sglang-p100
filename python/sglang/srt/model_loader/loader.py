@@ -3418,9 +3418,9 @@ class GGUFModelLoader(BaseModelLoader):
         return gguf_to_hf_name_map
 
     def _get_weights_iterator(
-        self, model_name_or_path: str, gguf_to_hf_name_map: Dict[str, str]
+        self, model_name_or_path: str, gguf_to_hf_name_map: Dict[str, str], skip=None
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-        return gguf_quant_weights_iterator(model_name_or_path, gguf_to_hf_name_map)
+        return gguf_quant_weights_iterator(model_name_or_path, gguf_to_hf_name_map, skip)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path)
@@ -3449,7 +3449,12 @@ class GGUFModelLoader(BaseModelLoader):
             ):
                 model_config.hf_config.update({"tie_word_embeddings": True})
             quant_config = self.model_quant_config(model_config)
-            weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
+            # A draft model in the target's file: do not read the target's tensors again.
+            skip = None
+            if model_config.is_draft_model:
+                model_class, _ = get_model_architecture(model_config)
+                skip = getattr(model_class, "is_unused_checkpoint_weight", None)
+            weights = self._get_weights_iterator(local_model_path, gguf_weights_map, skip)
             from sglang.srt.model_loader.gguf_name_maps import GGUF_WEIGHT_TRANSFORMS
 
             transform = GGUF_WEIGHT_TRANSFORMS.get(model_config.hf_config.model_type)
@@ -3475,6 +3480,18 @@ class GGUFModelLoader(BaseModelLoader):
                     from sglang.srt.pascal.host_experts import finalize_host_module
 
                     finalize_host_module(module)
+        # the staging above leaves pinned blocks (rounded up to a power of two) in torch's cache
+        if hasattr(torch._C, "_host_emptyCache"):
+            torch._C._host_emptyCache()
+        # and parsing the GGUF headers (~1M small arrays) leaves a fragmented heap
+        import ctypes
+        import gc
+
+        gc.collect()
+        try:
+            ctypes.CDLL(None).malloc_trim(0)
+        except AttributeError:  # not glibc
+            pass
         return model
 
 
