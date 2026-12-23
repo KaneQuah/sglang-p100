@@ -51,6 +51,30 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
         qtype.weight_type = _k.Q6R_DENSE
 
 
+def unpad_shards(layer: torch.nn.Module) -> None:
+    """Merged shards of different types share one tensor padded to the widest row, and every call
+    copied each narrower shard out of it (Flash-Next on two T10s: ~2.5 ms of a decode step). Store
+    them unpadded instead; apply() multiplies the pieces as they are."""
+    qweight = layer.qweight
+    offsets = getattr(qweight, "shard_offset_map", None)
+    if not getattr(qweight, "shard_id", None) or not offsets:
+        return
+    if all(size == qweight.shape[1] for _, _, size in offsets.values()):
+        return
+    groups = []  # adjacent shards of one type and width run as one matmul, as in apply()
+    for idx, (start, end, size) in sorted(offsets.items(), key=lambda t: t[1][0]):
+        qt = layer.qweight_type.shard_weight_type[idx]
+        if groups and groups[-1][1] == start and groups[-1][2:] == [size, qt]:
+            groups[-1][1] = end
+        else:
+            groups.append([start, end, size, qt])
+    layer._gguf_split = [(qweight.data[s:e, :w].clone(memory_format=torch.contiguous_format), qt) for s, e, w, qt in groups]
+    empty = torch.nn.Parameter(torch.empty(0, dtype=qweight.dtype, device=qweight.device), requires_grad=False)
+    for k, v in vars(qweight).items():
+        setattr(empty, k, v)
+    layer.register_parameter("qweight", empty)
+
+
 def repack_matrix(w: torch.Tensor, qt: int):
     """(w, type) of one packed GGUF matrix in the Pascal layouts: Q8_0 -> Q8_0R, Q6_K rows of
     K = 2048 -> Q6R; other types unchanged."""

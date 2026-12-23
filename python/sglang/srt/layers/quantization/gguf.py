@@ -573,9 +573,11 @@ class GGUFLinearMethod(LinearMethodBase):
             from sglang.srt.pascal import is_pascal
 
             if is_pascal():
-                from sglang.srt.pascal.gguf import repack_linear_weights
+                from sglang.srt.pascal.gguf import repack_linear_weights, unpad_shards
 
                 repack_linear_weights(layer)
+                if not _pascal_neo():
+                    unpad_shards(layer)
 
     def _create_padded_weight_param(self, layer: torch.nn.Module):
         """Create padded weight parameter for GGUF MergedLinear layer."""
