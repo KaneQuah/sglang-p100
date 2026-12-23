@@ -136,6 +136,7 @@ python -m sglang.launch_server \
   stopped with `StateSlotsExhausted`. Requests now wait.
 - **`SGLANG_SPEC_LOOKUP_WIDTH=8`** drafts from repeated text on top of MTP (it needs `--speculative-eagle-topk 1` and
   the step and draft-token flags above). It pays on edits; on fresh text it makes no difference up to 4 chats.
+  `SGLANG_SPEC_LOOKUP_MID=0` drops its 4-token step to save VRAM (used for Flash-Next in T10.md; not measured on P100s).
 - **`extra_buffer_lazy`** needs 3 state slots a chat instead of 4 (with `SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1`).
   `SGLANG_MAMBA_SLOTS_PER_REQUEST=2` allows 2: more chats at once, fewer finished prefixes to resume from.
 - **`SGLANG_PASCAL_KV_HOT_SPARE_MB`** (default 112) is the VRAM left free when the KV hot cache is sized, for what is

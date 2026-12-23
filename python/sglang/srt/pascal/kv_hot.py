@@ -87,7 +87,13 @@ def graphs_bytes(rows: int) -> int:
     """VRAM the decode / verify graphs take after the fit: kernel code, scratch and logits. ``rows``: tokens of the
     largest step. Measured on one P100 (Qwen4, MiB): 102 for 8 rows; with lookup widths 2, 4 and 8, 191 for 16 and
     313 for 32."""
-    return (48 << 20) + rows * (9 << 20) if rows else GRAPHS_BYTES
+    if not rows:
+        return GRAPHS_BYTES
+    from sglang.srt.speculative import lookup_drafter
+
+    no_mid = lookup_drafter.lookup_width() > lookup_drafter.MID_WIDTH + 1 and not lookup_drafter.mid_tier()
+    # without the width-4 graphs: 80 MiB less for 16 rows (two T10s, Flash-Next)
+    return (48 << 20) + rows * ((4 if no_mid else 9) << 20)
 
 
 def pack_bytes() -> int:
