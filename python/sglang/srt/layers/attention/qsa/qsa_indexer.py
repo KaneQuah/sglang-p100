@@ -475,8 +475,12 @@ class QSAIndexer(MultiPlatformOp):
         max_row_keys: Optional[int] = None,
         *,
         defer_expansion: bool = False,
+        longest_row: Optional[int] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
+
+        ``longest_row`` (host int): the longest request's compressed-block count for the
+        tensor-core kernel (pascal/qsa_select.py), whether or not ``max_row_keys`` is set.
 
         ``max_row_keys`` (host int, the longest request's compressed-block count)
         switches scoring to request-relative logits: [rows, max_row_keys] instead
@@ -498,6 +502,18 @@ class QSAIndexer(MultiPlatformOp):
         )
         if rows == 0:
             return output
+        if is_pascal() and compressed_keys.shape[0] and deterministic_topk_enabled():
+            from sglang.srt.pascal.qsa_select import select_blocks
+
+            blocks = select_blocks(
+                q, compressed_keys, row_starts, row_ends,
+                longest_row or max_row_keys or compressed_keys.shape[0], self.block_topk,
+            )
+            if blocks is not None:
+                return blocks if defer_expansion else expand_qsa_block_indices(
+                    blocks, query_positions, sequence_lengths_for_rows,
+                    compress_ratio=self.compress_ratio, token_topk=self.token_topk,
+                )
 
         relative = (
             not _is_npu
@@ -880,6 +896,9 @@ class QSAIndexer(MultiPlatformOp):
         row_sequence_lengths = sequence_lengths.index_select(
             0, query_sequence_ids.long()
         )
+        longest_row = indexer_metadata.prefill_max_row_keys(
+            getattr(forward_batch, "seq_lens_cpu", None)
+        )
         selected = self.select_prefill_tokens(
             q,
             compressed_keys,
@@ -887,13 +906,8 @@ class QSAIndexer(MultiPlatformOp):
             row_ends,
             query_positions,
             row_sequence_lengths,
-            max_row_keys=(
-                indexer_metadata.prefill_max_row_keys(
-                    getattr(forward_batch, "seq_lens_cpu", None)
-                )
-                if layout is None
-                else None
-            ),
+            max_row_keys=longest_row if layout is None else None,
+            longest_row=longest_row,
             defer_expansion=layout is not None,
         )
         if layout is not None:
