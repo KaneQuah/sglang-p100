@@ -54,6 +54,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
+    get_schedule,
     is_control_broadcast_local,
 )
 from sglang.srt.utils import (
@@ -189,6 +190,8 @@ class SchedulerRequestReceiver:
                             break
                         recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
                     except zmq.ZMQError:
+                        if self._gather_more(recv_reqs):
+                            continue
                         break
                     recv_reqs.append(recv_req)
             else:
@@ -210,6 +213,19 @@ class SchedulerRequestReceiver:
             else:
                 recv_reqs = None
         return recv_reqs
+
+    def _gather_more(self, recv_reqs: List) -> bool:
+        """Whether another message came within SGLANG_PREFILL_GATHER_MS of the last
+        one, so prompts sent together share their first chunk. Only while the prompts
+        taken in would not fill one. Decided on the receiving rank alone."""
+        gather_ms = envs.SGLANG_PREFILL_GATHER_MS.get()
+        if gather_ms <= 0 or not isinstance(self.recv_from_tokenizer, zmq.Socket):
+            return False
+        chunk = get_schedule().chunked_prefill_size or 0
+        tokens = sum(
+            num_input_tokens(req) for r in recv_reqs for req in tokenized_requests(r)
+        )
+        return 0 < tokens < chunk and self.recv_from_tokenizer.poll(gather_ms) != 0
 
     def _count_received(self, recv_reqs: List) -> None:
         """Count the generation requests from a TokenizerManager that it
