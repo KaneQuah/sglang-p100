@@ -27,12 +27,16 @@ Q8_0R = 1008
 # ([ql|qh x 8][scales x 8][d x 8], same 1680 bytes) for 16-byte loads; see
 # sglang.srt.pascal.moe_gguf.repack_q6k_dense. Read by q6r_mv (M <= 16).
 Q6R_DENSE = 1014
+# Internal: Q6_K, IQ4_NL and IQ4_XS rows rearranged for the tensor-core mat-vec (sm_75);
+# see sglang.kernels.ops.gemm.gguf_wide_mv
+Q6RW, IQ4NLR, IQ4XSR = 1214, 1220, 1223
 Q2_0H = 142  # Q2_0 in blocks of 32 (pascal/gguf_q2_0.py)
 
 # (block_size, type_size)
 QUANT_SIZES = {
     Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ4_NL: (32, 18),
     Q8_0R: (32, 34), Q6R_DENSE: (256, 210),
+    Q6RW: (256, 210), IQ4NLR: (32, 18), IQ4XSR: (256, 136),
     # decoded element by element in _dequant_tile (correct, not tuned)
     Q4_0: (32, 18), Q4_1: (32, 20), Q5_0: (32, 22), Q5_1: (32, 24), Q2_K: (256, 84), Q3_K: (256, 110),
     IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ3_XXS: (256, 98), IQ1_S: (256, 50), IQ3_S: (256, 110),
@@ -412,6 +416,10 @@ def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: tor
         from sglang.srt.pascal.moe_gguf import unpack_q6r_dense
 
         weight, quant_type = unpack_q6r_dense(weight[:M]), Q6_K
+    elif quant_type in _WIDE_ONLY:
+        from sglang.kernels.ops.gemm.gguf_wide_mv import unpack
+
+        weight, quant_type = unpack(weight[:M], quant_type, N)
     out = torch.empty((M, N), dtype=dtype, device=weight.device)
     if M == 0 or N == 0:
         return out
@@ -437,12 +445,47 @@ _L8_CUDA_TYPES = frozenset((16, 17, 18, 19, 21, 22, 23, 29))
 _KQ_MAX_M = int(os.environ.get("SGLANG_PASCAL_KQ_MV_MAX_M", "8"))
 
 
+_WIDE_ONLY = frozenset((Q6RW, IQ4NLR, IQ4XSR))  # rows only the wide mat-vec and dequantize() read
+
+
+def wide_mv_enabled() -> bool:
+    """Q6_K / Q5_K / Q4_K / IQ4 mat-vecs of any width at the T10's memory speed. SGLANG_PASCAL_WIDE_MV=0: the
+    kernels before it."""
+    from sglang.srt.pascal import has_tensor_cores
+
+    return os.environ.get("SGLANG_PASCAL_WIDE_MV", "1") != "0" and has_tensor_cores()
+
+
+def _wide_mv(weight: torch.Tensor, x: torch.Tensor, quant_type: int):
+    """matmul() through gguf_wide_mv, 8 rows of x at a time, or None where another kernel is meant to run."""
+    M, N = x.shape
+    only = quant_type in _WIDE_ONLY
+    if not 0 < M <= (FUSED_MAX_M if only else 16) or x.dtype != torch.float16:
+        return None
+    if not only and (quant_type not in (Q4_K, Q5_K, Q6R_DENSE) or not wide_mv_enabled()):
+        return None
+    if not only and N == 2048 and M <= 2:  # kq_mv / q6r_mv are as fast there
+        return None
+    from sglang.kernels.ops.gemm.gguf_wide_mv import gguf_wide_mv, supported
+
+    if not supported(x[:8], weight, quant_type):  # unaligned slice: a copy costs less than the int8 kernel's error
+        x = x.clone(memory_format=torch.contiguous_format)
+    parts = [x[i : i + 8] for i in range(0, M, 8)]
+    if not all(supported(p, weight, quant_type) for p in parts):
+        return None
+    ys = [gguf_wide_mv(p, weight, quant_type) for p in parts]
+    return ys[0] if len(ys) == 1 else torch.cat(ys)
+
+
 def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
     """x [M, N] @ dequant(weight)[:rows].T -> [M, rows] in x.dtype."""
     M, N = x.shape
     _check(weight, quant_type, N)
     if x.stride(-1) != 1:
         x = x.contiguous()
+    y = _wide_mv(weight[:rows], x, quant_type)
+    if y is not None:
+        return y
     if quant_type == Q6R_DENSE and 0 < M <= 16 and x.dtype == torch.float16:
         from sglang.srt.pascal.moe_gguf import q6r_mv
 
@@ -462,7 +505,7 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
 
         if l8_mv_supported(x, quant_type):
             return l8_mv(x, weight, quant_type, rows)
-    if M > FUSED_MAX_M or quant_type == Q6R_DENSE:
+    if M > FUSED_MAX_M or quant_type == Q6R_DENSE or quant_type in _WIDE_ONLY:
         if rows <= _DEQUANT_MAX_ROWS:
             w = dequantize(weight, quant_type, rows, N, x.dtype)
             return x @ w.T
