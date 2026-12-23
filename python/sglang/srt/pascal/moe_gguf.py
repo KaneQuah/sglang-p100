@@ -341,11 +341,13 @@ def _module_pf() -> Module:
     )
 
 
-# int8 tensor cores for the prefill experts (sm_75), SGLANG_PASCAL_MOE_PF_I8="256,128": columns one int8
-# scale covers in gate / up and in down, 0 = the whole row; unset = fp16 tensor cores
+# int8 tensor cores for the prefill experts (sm_75), SGLANG_PASCAL_MOE_PF_I8="256,64": columns one int8
+# scale covers in gate / up and in down (64, 128 or 256); unset = fp16 tensor cores
 _PF_I8 = tuple(int(v) for v in os.environ.get("SGLANG_PASCAL_MOE_PF_I8", "").split(",") if v)
-_I8_T1 = frozenset((2, 12, 13, 18, 21, 22, 23, 121))
-_I8_T2 = frozenset((2, 12, 13, 20, 23, 114, 142))
+_I8_T1 = frozenset((2, 12, 13, 16, 17, 18, 19, 21, 22, 23, 29, 121))
+_I8_T2 = frozenset((2, 12, 13, 16, 17, 18, 20, 21, 22, 23, 114, 121, 142))
+# pairs that need a gate / up scale every 128 columns to keep the relative error under 2e-2 (one or two layers a file)
+_I8_FINE = frozenset(((12, 12), (13, 13), (21, 22), (121, 22)))
 
 
 @cache_once
@@ -357,13 +359,14 @@ def _module_i8() -> Module:
     )
 
 
-def moe_gguf_prefill_i8(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int, g1: int = 256, g2: int = 128, out=None):
+def moe_gguf_prefill_i8(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int, g1: int = 256, g2: int = 64, out=None):
     """moe_gguf_prefill with int8 weights and activations on the int8 tensor cores."""
     T, K = x.shape
     topk, E, I, N = topk_ids.shape[1], w1.shape[0], w1.shape[1] // 2, w2.shape[1]
-    g1, g2 = g1 or K, g2 or I
     if out is None:
         out = torch.empty((T, N), dtype=x.dtype, device=x.device)
+    if (qtype1, qtype2) in _I8_FINE:
+        g1 = min(g1, 128)
     x, ids, wts = x.contiguous(), topk_ids.to(torch.int32), topk_weights.float()
     new = lambda *s, dt=torch.float16: torch.empty(s, dtype=dt, device=x.device)
     for s in range(0, T, PF_MAX_CHUNK):

@@ -73,8 +73,15 @@ struct L8 {
   float f, c;
 };
 
-template <int TY>
-__device__ __forceinline__ L8 lane8_raw(const uint8_t* __restrict__ sb, int ib, int g) {
+// entry i of a grid table; SM: read from gt, the table's copy in shared memory (gguf_moe_pf_i8.cuh)
+template <bool SM, typename T, int N>
+__device__ __forceinline__ T grid(const void* gt, const T (&table)[N], uint32_t i) {
+  if constexpr (SM) return static_cast<const T*>(gt)[i];
+  else return __ldg(&table[i]);
+}
+
+template <int TY, bool SM = false>
+__device__ __forceinline__ L8 lane8_raw(const uint8_t* __restrict__ sb, int ib, int g, const void* gt = nullptr) {
   L8 r;
   r.s = 0;
   r.c = 0.f;
@@ -128,29 +135,29 @@ __device__ __forceinline__ L8 lane8_raw(const uint8_t* __restrict__ sb, int ib, 
   } else if constexpr (TY == 16) {  // IQ2_XXS
     const uint8_t* b = sb + 2 + 8 * ib;
     const uint32_t aux = ld_u32_2(b + 4);
-    const uint2 gr = __ldg(&kIQ2XXS[__ldg(b + g)]);
+    const uint2 gr = grid<SM>(gt, kIQ2XXS, __ldg(b + g));
     r.w0 = gr.x; r.w1 = gr.y;
     r.s = ksign8((aux >> (7 * g)) & 127);
     r.f = ld_f16(sb) * (0.5f + (float)(aux >> 28)) * 0.25f;
   } else if constexpr (TY == 17) {  // IQ2_XS
     const uint32_t q16 = ld_u16(sb + 2 + 2 * (4 * ib + g));
     const uint32_t sc = (__ldg(sb + 66 + ib) >> (4 * (g >> 1))) & 15;
-    const uint2 gr = __ldg(&kIQ2XS[q16 & 511]);
+    const uint2 gr = grid<SM>(gt, kIQ2XS, q16 & 511);
     r.w0 = gr.x; r.w1 = gr.y;
     r.s = ksign8(q16 >> 9);
     r.f = ld_f16(sb) * (0.5f + (float)sc) * 0.25f;
   } else if constexpr (TY == 22) {  // IQ2_S
     const uint32_t idx = __ldg(sb + 2 + 4 * ib + g) | (((uint32_t)__ldg(sb + 66 + ib) << (8 - 2 * g)) & 0x300u);
     const uint32_t sc = (__ldg(sb + 74 + ib) >> (4 * (g >> 1))) & 15;
-    const uint2 gr = __ldg(&kIQ2S[idx]);
+    const uint2 gr = grid<SM>(gt, kIQ2S, idx);
     r.w0 = gr.x; r.w1 = gr.y;
     r.s = __ldg(sb + 34 + 4 * ib + g);
     r.f = ld_f16(sb) * (0.5f + (float)sc) * 0.25f;
   } else if constexpr (TY == 18) {  // IQ3_XXS
     const uint32_t i2 = ld_u16(sb + 2 + 8 * ib + 2 * g);
     const uint32_t aux = ld_u32_2(sb + 66 + 4 * ib);
-    r.w0 = __ldg(&kIQ3XXS[i2 & 255]);
-    r.w1 = __ldg(&kIQ3XXS[i2 >> 8]);
+    r.w0 = grid<SM>(gt, kIQ3XXS, i2 & 255);
+    r.w1 = grid<SM>(gt, kIQ3XXS, i2 >> 8);
     r.s = ksign8((aux >> (7 * g)) & 127);
     r.f = ld_f16(sb) * (0.5f + (float)(aux >> 28)) * 0.5f;
   } else if constexpr (TY == 121) {  // IQ3_S repacked (repack_iq3s): 3 wide loads, CSE'd over ib
@@ -162,28 +169,28 @@ __device__ __forceinline__ L8 lane8_raw(const uint8_t* __restrict__ sb, int ib, 
     const uint32_t i2 = (iw >> (16 * (ib & 1))) & 0xFFFFu;
     const uint32_t qh = (((ib & 4) ? hv.y : hv.x) >> (8 * (ib & 3))) & 255u;
     const uint32_t sc = (hv.z >> (4 * ib)) & 15u;
-    r.w0 = __ldg(&kIQ3S[(i2 & 255) | ((qh << (8 - 2 * g)) & 256u)]);
-    r.w1 = __ldg(&kIQ3S[(i2 >> 8) | ((qh << (7 - 2 * g)) & 256u)]);
+    r.w0 = grid<SM>(gt, kIQ3S, (i2 & 255) | ((qh << (8 - 2 * g)) & 256u));
+    r.w1 = grid<SM>(gt, kIQ3S, (i2 >> 8) | ((qh << (7 - 2 * g)) & 256u));
     r.s = (((ib & 4) ? sv.y : sv.x) >> (8 * (ib & 3))) & 255u;
     r.f = __half2float(__ushort_as_half((unsigned short)(hv.w & 0xFFFFu))) * (float)(1 + 2 * sc);
   } else if constexpr (TY == 21) {  // IQ3_S
     const uint32_t i2 = ld_u16(sb + 2 + 8 * ib + 2 * g);
     const uint32_t qh = __ldg(sb + 66 + ib);
     const uint32_t sc = (__ldg(sb + 106 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
-    r.w0 = __ldg(&kIQ3S[(i2 & 255) | ((qh << (8 - 2 * g)) & 256u)]);
-    r.w1 = __ldg(&kIQ3S[(i2 >> 8) | ((qh << (7 - 2 * g)) & 256u)]);
+    r.w0 = grid<SM>(gt, kIQ3S, (i2 & 255) | ((qh << (8 - 2 * g)) & 256u));
+    r.w1 = grid<SM>(gt, kIQ3S, (i2 >> 8) | ((qh << (7 - 2 * g)) & 256u));
     r.s = __ldg(sb + 74 + 4 * ib + g);
     r.f = ld_f16(sb) * (float)(1 + 2 * sc);
   } else if constexpr (TY == 19) {  // IQ1_S: grid stored + 1
     const uint32_t qh = ld_u16(sb + 34 + 2 * ib);
-    const uint2 gr = __ldg(&kIQ1S[__ldg(sb + 2 + 4 * ib + g) | (((qh >> (3 * g)) & 7) << 8)]);
+    const uint2 gr = grid<SM>(gt, kIQ1S, __ldg(sb + 2 + 4 * ib + g) | (((qh >> (3 * g)) & 7) << 8));
     r.w0 = gr.x; r.w1 = gr.y;
     r.f = ld_f16(sb) * (float)(2 * ((qh >> 12) & 7) + 1);
     r.c = r.f * (((qh & 0x8000u) ? -0.125f : 0.125f) - 1.f);
   } else {  // IQ1_M (29): grid stored + 1
     const int g8 = 4 * ib + g;
     const uint32_t nib = (__ldg(sb + 32 + (g8 >> 1)) >> (4 * (g8 & 1))) & 15;
-    const uint2 gr = __ldg(&kIQ1S[__ldg(sb + g8) | ((nib & 7) << 8)]);
+    const uint2 gr = grid<SM>(gt, kIQ1S, __ldg(sb + g8) | ((nib & 7) << 8));
     r.w0 = gr.x; r.w1 = gr.y;
     const uint32_t s01 = ld_u32_2(sb + 48), s23 = ld_u32_2(sb + 52);  // scales u16[4], d in the top nibbles
     const uint32_t dbits = ((s01 >> 12) & 0xFu) | ((s01 >> 24) & 0xF0u) | ((s23 >> 4) & 0xF00u) | ((s23 >> 16) & 0xF000u);
