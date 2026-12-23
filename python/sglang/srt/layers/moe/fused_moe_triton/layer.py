@@ -2178,24 +2178,24 @@ class FusedMoE(torch.nn.Module):
         """Stack one GGUF expert parameter's collected blocks into [experts, rows, bytes] on
         the GPU (gate rows then up rows for w13) and drop the host blocks."""
         m = param.expert_data_map
-        if is_w2:
-            blocks = [m.get((e, "w2")) for e in range(n_exp)]
-        else:
-            blocks = [
-                torch.cat([m[(e, "w1")], m[(e, "w3")]], dim=0)
-                if (e, "w1") in m and (e, "w3") in m
-                else None
-                for e in range(n_exp)
-            ]
-        if any(b is None for b in blocks):
+        parts = ("w2",) if is_w2 else ("w1", "w3")
+        if any((e, p) not in m for e in range(n_exp) for p in parts):
             return  # left for materialize_gguf_weights
-        stacked = torch.stack(blocks, dim=0)
+        # one copy, straight from the blocks (views of the GGUF mapping) into the stack
+        first = [m[(0, p)] for p in parts]
+        rows = sum(b.shape[0] for b in first)
+        stacked = torch.empty((n_exp, rows, *first[0].shape[1:]), dtype=first[0].dtype, device=first[0].device)
+        for e in range(n_exp):
+            torch.cat([m[(e, p)] for p in parts], dim=0, out=stacked[e])
         param.materialize(
             stacked.shape,
             dtype=stacked.dtype,
             device=torch.device("cpu") if on_host else torch.cuda.current_device(),
         )
-        param.data.copy_(stacked)
+        if on_host:
+            param.data = stacked
+        else:
+            param.data.copy_(stacked)
         param.data_container.clear()
         m.clear()
 

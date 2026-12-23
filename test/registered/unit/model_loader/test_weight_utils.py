@@ -6,11 +6,13 @@ import os
 import pickle
 import tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
 import httpx
 import safetensors.torch
+import numpy as np
 import torch
 from huggingface_hub.errors import GatedRepoError
 
@@ -325,6 +327,70 @@ class TestGGUFTensors(CustomTestCase):
                 torch.testing.assert_close(
                     embeddings, expected[token_ids], rtol=0, atol=0
                 )
+
+    def test_gguf_experts_survive_page_release_and_skip_drops_tensors(self):
+        import gguf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "weights.gguf")
+            writer = gguf.GGUFWriter(path, "llama")
+            rng = np.random.default_rng(0)
+            experts = {}
+            for layer in range(2):
+                for part in ("gate", "up", "down"):
+                    data = rng.random((4, 32, 64), dtype=np.float32)
+                    experts[(layer, part)] = data
+                    writer.add_tensor(f"blk.{layer}.ffn_{part}_exps.weight", data)
+                writer.add_tensor(
+                    f"blk.{layer}.attn_q.weight", np.full((2, 2), layer, np.float32)
+                )
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            name_map = {f"blk.{i}.attn_q.weight": f"layers.{i}.q.weight" for i in (0, 1)}
+            weights = dict(
+                gguf_quant_weights_iterator(
+                    path, name_map, skip=lambda name: name.startswith("layers.0.")
+                )
+            )
+            self.assertNotIn("layers.0.q.weight", weights)
+            # nothing of block 0 is used, so its experts are not read either
+            self.assertFalse([n for n in weights if n.startswith("model.layers.0.")])
+            weights.update(gguf_quant_weights_iterator(path, name_map))
+            self.assertEqual(weights["layers.1.q.weight"].unique().tolist(), [1.0])
+            for (layer, part), data in experts.items():
+                for e in range(4):
+                    name = f"model.layers.{layer}.mlp.experts.{e}.{part}_proj.weight"
+                    np.testing.assert_array_equal(weights[name].numpy(), data[e])
+
+    def test_gguf_q2_0_experts_are_converted_one_at_a_time(self):
+        import gguf
+
+        from sglang.srt.pascal import gguf_q2_0
+
+        whole = np.random.default_rng(0).integers(0, 256, (4, 32, 36), dtype=np.uint8)
+        tensor = types.SimpleNamespace(
+            name="blk.0.ffn_down_exps.weight",
+            data=whole,
+            tensor_type=gguf.GGMLQuantizationType(gguf_q2_0.Q2_0),
+        )
+        sizes = []
+        convert = gguf_q2_0.halve_blocks
+
+        def record(w):
+            sizes.append(w.nbytes)
+            return convert(w)
+
+        with (
+            patch("sglang.srt.model_loader.weight_utils._gguf_tensors", return_value=[tensor]),
+            patch.object(gguf_q2_0, "halve_blocks", record),
+        ):
+            weights = dict(gguf_quant_weights_iterator("x.gguf", {}))
+        self.assertEqual(sizes, [whole[0].nbytes] * 4)
+        for e in range(4):
+            got = weights[f"model.layers.0.mlp.experts.{e}.down_proj.qweight"]
+            np.testing.assert_array_equal(got.numpy(), convert(whole)[e])
 
 
 if __name__ == "__main__":

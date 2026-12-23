@@ -1831,12 +1831,61 @@ def _gguf_split_files(gguf_file: str) -> List[str]:
     return files
 
 
+def _map_view(a) -> torch.Tensor:
+    """A tensor over a (read-only) file mapping: nothing is read before it is used."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.from_numpy(a)
+
+
+def _drop_mapped_pages(arrays: List[np.ndarray]) -> None:
+    """Give back the page cache under GGUF tensors that have been copied. Reading a 55 GB file while
+    its experts fill the RAM otherwise keeps the kernel reclaiming, up to a kill for memory
+    pressure. Whole pages only; a page still wanted is read from the file again."""
+    import ctypes
+    import mmap
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    page = mmap.PAGESIZE
+    by_file: Dict[str, List[Tuple[int, int]]] = {}
+    for a in arrays:
+        mm = getattr(a, "_mmap", None)
+        if mm is None or a.offset != 0:  # not a view of a whole-file np.memmap
+            continue
+        addr = a.__array_interface__["data"][0]
+        off = addr - np.frombuffer(mm, dtype=np.uint8).__array_interface__["data"][0]
+        lo = -off % page
+        n = (a.nbytes - lo) // page * page
+        if n > 0:
+            # unmap first: fadvise skips pages that a process still maps
+            libc.madvise(addr + lo, n, mmap.MADV_DONTNEED)
+            by_file.setdefault(str(a.filename), []).append((off + lo, n))
+    for path, ranges in by_file.items():
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            for off, n in ranges:
+                os.posix_fadvise(fd, off, n, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
 def gguf_quant_weights_iterator(
-    gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
+    gguf_file: str,
+    gguf_to_hf_name_map: Dict[str, str],
+    skip: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """
     Iterate over the quant weights in the model gguf files and convert
-    them to torch tensors
+    them to torch tensors.
+
+    Expert blocks are views of the file mapping, so the experts of other ranks (or, for a draft
+    model, of the whole target) are never read; a consumer that keeps one must copy it before the
+    iterator reaches the next layer, or it is read from the file again. ``skip`` names the other
+    tensors (by HF name) that the model does not use; the experts of a block go with them when
+    it uses nothing of that block.
     """
 
     import gguf
@@ -1891,17 +1940,35 @@ def gguf_quant_weights_iterator(
                 yield weight_type_name, torch.tensor(weight_type)
 
     # Second pass: yield actual weights
+    # experts have no entry in the map: they are used if anything else of their block is
+    used_blocks = {
+        n.split(".")[1]
+        for n, hf in gguf_to_hf_name_map.items()
+        if n.startswith("blk.") and not (skip and skip(hf))
+    }
+    copied: List[np.ndarray] = []
+    block = None
     for tensor in tensors:
+        if tensor.name.split(".")[:2] != block:
+            # the consumer has stacked the layer before: its pages are not needed again
+            _drop_mapped_pages(copied)
+            copied.clear()
+            block = tensor.name.split(".")[:2]
         weight = tensor.data
         weight_type = tensor.tensor_type
-        if weight_type == Q2_0:
-            weight, weight_type = halve_blocks(weight), gguf.GGMLQuantizationType(Q2_0H)
         tensor_name = tensor.name
 
         # Check if this is a MoE expert weight (packed format)
         is_moe_weight = any(
             pattern in tensor_name for pattern in MOE_WEIGHT_PATTERNS.keys()
         )
+        if is_moe_weight and skip is not None and tensor_name.split(".")[1] not in used_blocks:
+            continue
+        halve = weight_type == Q2_0
+        if halve:
+            weight_type = gguf.GGMLQuantizationType(Q2_0H)
+            if not is_moe_weight:
+                weight = halve_blocks(weight)
 
         if is_moe_weight:
             # MoE weights: split packed format into individual expert weights
@@ -1918,16 +1985,23 @@ def gguf_quant_weights_iterator(
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
                         expert_weight = weight[expert_id]
+                        if halve:
+                            # one expert at a time: numpy asks for huge pages from 4 MB on, and
+                            # with the RAM full of pinned experts the kernel stalls compacting
+                            expert_weight = halve_blocks(expert_weight)
 
                         if weight_type.name != "F32":
                             hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.qweight"
                         else:
                             hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.weight"
 
-                        yield hf_name, torch.tensor(expert_weight)
+                        yield hf_name, _map_view(expert_weight)
+                    copied.append(tensor.data)
         elif tensor_name in gguf_to_hf_name_map:
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
+            if skip is not None and skip(name):
+                continue
 
             if weight_type.name != "F32":
                 name = _gguf_suffix(name, "qweight")
@@ -1935,17 +2009,15 @@ def gguf_quant_weights_iterator(
                 # A table this size (the Qwen4 PLE n-gram one is 11-41 GB) stays a view of the
                 # file mapping: a copy per TP rank at once runs a 64 GB host out of memory.
                 # Loaders only read it (the mapping is read-only).
-                import warnings
-
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", UserWarning)
-                    param = torch.from_numpy(weight)
+                param = _map_view(weight)
             else:
                 param = torch.tensor(weight)
+                copied.append(tensor.data)
             if weight_type == gguf.GGMLQuantizationType.BF16:
                 # gguf-py exposes BF16 data as raw bytes (a view: no copy).
                 param = param.view(torch.bfloat16)
             yield name, param
+    _drop_mapped_pages(copied)
 
 
 def supports_quantized_rl_reload(func: Callable) -> Callable:
