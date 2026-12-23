@@ -296,6 +296,8 @@ class StandardDispatcher(BaseDispatcher):
                     # drop sentinel both the triton and deep_gemm runners honor.
                     if _MASK_DP_PAD_MOE and is_dp_max_padding():
                         mask_dp_pad_moe_topk_ids(topk_ids_local)
+                    # host experts pooled over the cards (pascal/expert_pull.py) route by global id
+                    topk_ids_local._pascal_global_ids = topk_output.topk_ids
                     topk_output = topk_output._replace(topk_ids=topk_ids_local)
 
         return StandardDispatchOutput(

@@ -84,16 +84,98 @@ def _pinned_empty(shape, dtype: torch.dtype) -> torch.Tensor:
     return torch.frombuffer((ctypes.c_uint8 * n).from_address(ptr.value), dtype=dtype).view(tuple(shape))
 
 
-def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
+def _map_fd(fd: int, n: int) -> tuple[int, int]:
+    """Map n bytes of fd, pin them for this process's card: (host address, card address). Never unmapped."""
+    import ctypes
+    import mmap
+
+    m = mmap.mmap(fd, n)
+    _backings.append(m)
+    ptr = ctypes.addressof(ctypes.c_uint8.from_buffer(m))
+    rt = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
+    err = rt.cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(n), ctypes.c_uint(2))  # cudaHostRegisterMapped
+    dev = ctypes.c_void_p()
+    err = err or rt.cudaHostGetDevicePointer(ctypes.byref(dev), ctypes.c_void_p(ptr), ctypes.c_uint(0))
+    if err or not dev.value:
+        raise RuntimeError(f"cudaHostRegister of {n / 2**20:.0f} MB of shared memory failed (cudaError {err})")
+    return ptr, dev.value
+
+
+class SharedHost:
+    """One host tensor a rank, each mapped and pinned by all ranks of ``gather`` (same shape everywhere, one copy in RAM).
+
+    memfd, not /dev/shm: that is limited to half the RAM. ``gather(obj)`` returns every rank's obj, in rank order."""
+
+    def __init__(self, t: torch.Tensor, rank: int, gather):
+        import ctypes
+
+        t = t.contiguous()
+        n, dev = t.numel() * t.element_size(), torch.device("cuda", torch.cuda.current_device())
+        fd = os.memfd_create("sglang-experts")
+        os.ftruncate(fd, n)
+        ptr, own = _map_fd(fd, n)
+        self.host = torch.frombuffer((ctypes.c_uint8 * n).from_address(ptr), dtype=t.dtype).view(t.shape)
+        self.host.copy_(t)
+        peers, self.views = gather((os.getpid(), fd, tuple(t.shape), str(t.dtype))), []
+        for r, (pid, pfd, shape, dtype) in enumerate(peers):
+            if (shape, dtype) != (tuple(t.shape), str(t.dtype)):
+                raise RuntimeError(f"shared host experts: rank {r} has {shape} {dtype}, this rank {tuple(t.shape)}")
+            if r == rank:
+                p = own
+            else:
+                f = os.open(f"/proc/{pid}/fd/{pfd}", os.O_RDWR)
+                p = _map_fd(f, n)[1]
+                os.close(f)
+            self.views.append(torch.as_tensor(_CudaView(p, t.shape, _TYPESTR[t.dtype]), device=dev))
+        gather(None)  # everyone has opened it
+        os.close(fd)
+
+
+class Pool:
+    """A layer's experts of both cards (SGLANG_PASCAL_HX_POOL): halves (w13, w2 of card 0, w13, w2 of card 1), and the
+    words in which the two compare their cache states."""
+
+    def __init__(self, rank: int, w13: SharedHost, w2: SharedHost, gather):
+        self.rank = rank
+        self.halves = (w13.views[0], w2.views[0], w13.views[1], w2.views[1])
+        self.hash = SharedHost(torch.zeros(128, dtype=torch.int32), rank, gather).views[0]
+
+
+def _pool_gather(module):
+    """(rank, all-gather of a Python object) if this layer's experts can be pooled over the two cards, else None."""
+    from sglang.srt.pascal import expert_pull
+
+    if not expert_pull.pool_enabled() or getattr(module, "moe_ep_size", 1) == 1:
+        return None
+    from sglang.srt.distributed.parallel_state import get_tp_group
+
+    g, d = get_tp_group(), module.dispatcher
+    if g.world_size != 2 or module.moe_ep_size != 2 or g.rank_in_group != module.moe_ep_rank or d.num_local_shared_experts:
+        raise RuntimeError("SGLANG_PASCAL_HX_POOL needs --tp 2 --ep-size 2 and no fused shared experts")
+
+    def gather(obj):
+        out = [None, None]
+        torch.distributed.all_gather_object(out, obj, group=g.cpu_group)
+        return out
+
+    return g.rank_in_group, gather
+
+
+def to_host_mapped(t: torch.Tensor, layer_id=None, share=None) -> torch.Tensor:
     """Copy ``t`` (CPU or CUDA) into pinned host memory and return a contiguous CUDA
-    tensor aliasing it. The pinned buffer is kept alive on the returned tensor."""
+    tensor aliasing it. The pinned buffer is kept alive on the returned tensor.
+    share: (rank, gather), returns the SharedHost instead."""
     global _hosted_bytes
-    t = t.contiguous()
-    host = _pinned_empty(t.shape, t.dtype)
-    host.copy_(t)
-    dev = torch.device("cuda", torch.cuda.current_device())
-    view = torch.as_tensor(_CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev)
-    assert view.data_ptr() == host.data_ptr(), "pinned memory is not device-mapped (no UVA?)"
+    if share is not None:
+        view = SharedHost(t, *share)
+        host = view.host
+    else:
+        t = t.contiguous()
+        host = _pinned_empty(t.shape, t.dtype)
+        host.copy_(t)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        view = torch.as_tensor(_CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev)
+        assert view.data_ptr() == host.data_ptr(), "pinned memory is not device-mapped (no UVA?)"
     _backings.append(host)
     _hosted_bytes += t.numel() * t.element_size()
     if layer_id is not None:
@@ -112,11 +194,15 @@ def finalize_host_module(module) -> None:
     back on the CPU; this maps them for the kernels."""
     if not host_layers() or not is_host_layer(getattr(module, "layer_id", None)):
         return
-    hosts = []
+    hosts, share, shared = [], _pool_gather(module), []
     for name in ("w13_qweight", "w2_qweight"):
         param = getattr(module, name, None)
         if isinstance(param, torch.Tensor) and not param.is_meta:
-            param.data = to_host_mapped(param.data, layer_id=f"{module.layer_id} {name}")
+            view = to_host_mapped(param.data, layer_id=f"{module.layer_id} {name}", share=share)
+            if share is not None:
+                shared.append(view)
+                view = view.views[share[0]]
+            param.data = view
             hosts.append((name, _backings[-1]))
     if hosts and torch.cuda.is_available():
         if len(hosts) == 2:
@@ -125,6 +211,8 @@ def finalize_host_module(module) -> None:
 
             expert_pull.reserve(module.w13_qweight.data, module.w2_qweight.data)
             module._pascal_host_experts = True
+            if shared:
+                module._pascal_pool = Pool(share[0], *shared, share[1])
         torch.cuda.empty_cache()
 
 
@@ -308,6 +396,22 @@ def release_staged(slot) -> None:
     _Stager.release(slot)
 
 
+def _trim_heap() -> None:
+    """Give the RAM that loading freed inside glibc's heaps back to the system: pinned experts leave little of it."""
+    import ctypes
+
+    def anon():
+        with open("/proc/self/status") as f:
+            return next((int(line.split()[1]) >> 10 for line in f if line.startswith("RssAnon")), 0)
+
+    try:
+        a = anon()
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        logger.info("Pascal host experts: heap trimmed, private RAM %d -> %d MB", a, anon())
+    except (OSError, AttributeError):  # not glibc
+        pass
+
+
 def expert_cache():
     """The decode cache of experts in the staging slots, built at the first decode step; None if it does not fit."""
     if _stager is None or not _stager.slots:
@@ -324,6 +428,7 @@ def expert_cache():
             "Pascal host experts: decode cache of %s experts a layer in %d staging slots",
             _stager.cache.ways if _stager.cache else "no", len(_stager.slots),
         )
+        _trim_heap()
     return _stager.cache or None
 
 

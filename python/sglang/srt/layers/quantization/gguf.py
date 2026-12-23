@@ -880,20 +880,21 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 from sglang.srt.pascal import expert_pull
 
                 # more routes than one pull takes: a few rows at a time (each pass may reuse the VRAM slots)
+                gids = getattr(topk_ids, "_pascal_global_ids", None)
                 step = max(1, expert_pull.max_routes() // topk_ids.shape[-1])
                 if step < x.shape[0] <= expert_pull.MAX_SPLIT_ROWS and expert_pull.enabled():
                     return StandardCombineInput(
                         hidden_states=torch.cat(
                             [
                                 self._run_moe(
-                                    layer, x[i : i + step], *self._pull(layer, w1, w2, topk_ids[i : i + step]),
+                                    layer, x[i : i + step], *self._pull(layer, w1, w2, topk_ids[i : i + step], gids, i),
                                     topk_weights[i : i + step],
                                 )
                                 for i in range(0, x.shape[0], step)
                             ]
                         )
                     )
-                w1, w2, topk_ids = self._pull(layer, w1, w2, topk_ids)
+                w1, w2, topk_ids = self._pull(layer, w1, w2, topk_ids, gids)
         output = self._run_moe(layer, x, w1, w2, topk_ids, topk_weights)
         if staged is not None:
             from sglang.srt.pascal.host_experts import release_staged
@@ -902,11 +903,15 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         return StandardCombineInput(hidden_states=output)
 
     @staticmethod
-    def _pull(layer, w1, w2, topk_ids):
-        """(w1, w2, ids) with the routed experts in VRAM; unchanged if they are read in place."""
+    def _pull(layer, w1, w2, topk_ids, global_ids=None, row=0):
+        """(w1, w2, ids) with the routed experts in VRAM; unchanged if they are read in place. global_ids: the whole
+        batch's (topk_ids starts at its ``row``), for experts pooled over both cards."""
         from sglang.srt.pascal import expert_pull
 
-        pulled = expert_pull.pull(w1, w2, topk_ids, layer._pascal_host_key)
+        pool = getattr(layer, "_pascal_pool", None)
+        if pool is not None:
+            pool = (pool, global_ids[row : row + topk_ids.shape[0]])
+        pulled = expert_pull.pull(w1, w2, topk_ids, layer._pascal_host_key, pool, row == 0)
         return (w1, w2, topk_ids) if pulled is None else pulled
 
     def _run_moe(self, layer, x, w1, w2, topk_ids, topk_weights) -> torch.Tensor:
