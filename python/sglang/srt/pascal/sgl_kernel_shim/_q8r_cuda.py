@@ -15,6 +15,8 @@ import os
 
 import torch
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
 logger = logging.getLogger(__name__)
 
 _SRC = r"""
@@ -492,22 +494,46 @@ _MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
 _BMV = os.environ.get("SGLANG_PASCAL_Q8R_BATCH", "1") != "0"
 
 
-_TC_MIN_ROWS = int(os.environ.get("SGLANG_PASCAL_Q8R_TC_ROWS", "1024"))  # weight rows
-_TC_MIN_M = int(os.environ.get("SGLANG_PASCAL_Q8R_TC_M", "5"))  # rows of x: at 3-4 the fp32 kernel ties or wins
+# Tensor cores (kernels/jit/csrc/moe/mv_tc16_turing.cuh): one read of the weight for up to 16 rows of x.
+# T10, us at 512 / 2048 / 6144 weight rows: 8 rows of x 12 / 20 / 51 (8-row kernel 15 / 23 / 63), 16 rows
+# 12 / 22 / 55 (two passes 33 / 49 / 130). At 3-4 rows the fp32 kernel ties or wins (12 / 21 / 51 against 11 / 23 / 48).
+_TC_MIN_ROWS = int(os.environ.get("SGLANG_PASCAL_Q8R_TC_ROWS", "512"))  # weight rows; any size above 8 rows of x
+_TC_MIN_M = int(os.environ.get("SGLANG_PASCAL_Q8R_TC_M", "5"))  # rows of x; 17 = never
+_TC16 = os.environ.get("SGLANG_PASCAL_Q8R_TC16", "1") != "0"  # 0: the 8-row kernel, 9-16 rows in two passes
+
+
+@cache_once
+def _module_tc16():
+    return load_jit("mv_tc16", cuda_files=["moe/mv_tc16_turing.cuh"], cuda_wrappers=[("run", "mv_tc16_run")])
+
+
+def tc16_ok(x: torch.Tensor) -> bool:
+    from sglang.srt.pascal import has_tensor_cores
+
+    return (
+        _TC16 and _TC_MIN_M <= x.shape[0] <= 16 and x.dtype == torch.float16 and x.stride(-1) == 1
+        and x.stride(0) % 8 == 0 and x.shape[1] % 2048 == 0 and x.data_ptr() % 16 == 0 and has_tensor_cores()
+    )
 
 
 def _gemv_tc(x: torch.Tensor, weights, rows):
     """Tensor-core launches, one a weight; None if one is small or misplaced."""
     from sglang.srt.pascal.moe_gguf import _module_mv_tc, mv_tc_ok
 
-    n = x.shape[1]
-    if x.shape[0] < _TC_MIN_M or min(rows) < _TC_MIN_ROWS or not mv_tc_ok(x.shape[0], x):
-        return None
+    m, n = x.shape
     if any(w.stride(1) != 1 or w.stride(0) % 16 or w.data_ptr() % 16 or w.shape[1] < n + n // 16 for w in weights):
         return None
-    ys = [torch.empty((x.shape[0], r), dtype=x.dtype, device=x.device) for r in rows]
+    if tc16_ok(x):
+        if m <= 8 and min(rows) < _TC_MIN_ROWS:
+            return None
+        run = _module_tc16().run
+    elif m >= _TC_MIN_M and min(rows) >= max(_TC_MIN_ROWS, 1024) and mv_tc_ok(m, x):
+        run = lambda x, w, y: _module_mv_tc().run(x, w, y, 0)  # noqa: E731
+    else:
+        return None
+    ys = [torch.empty((m, r), dtype=x.dtype, device=x.device) for r in rows]
     for w, r, y in zip(weights, rows, ys):
-        _module_mv_tc().run(x, w[:r], y, 0)
+        run(x, w[:r], y)
     return ys
 
 
