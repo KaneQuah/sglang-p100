@@ -13,6 +13,7 @@ import fnmatch
 import gc
 import glob
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -3453,7 +3454,10 @@ class GGUFModelLoader(BaseModelLoader):
             skip = None
             if model_config.is_draft_model:
                 model_class, _ = get_model_architecture(model_config)
-                skip = getattr(model_class, "is_unused_checkpoint_weight", None)
+                name = "is_unused_checkpoint_weight"
+                # some draft classes have it as an instance method: no model to ask yet, so no skip
+                if isinstance(inspect.getattr_static(model_class, name, None), staticmethod):
+                    skip = getattr(model_class, name)
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map, skip)
             from sglang.srt.model_loader.gguf_name_maps import GGUF_WEIGHT_TRANSFORMS
 

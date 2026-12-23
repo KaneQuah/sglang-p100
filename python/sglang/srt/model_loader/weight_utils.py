@@ -1884,7 +1884,8 @@ def gguf_quant_weights_iterator(
     Expert blocks are views of the file mapping, so the experts of other ranks (or, for a draft
     model, of the whole target) are never read; a consumer that keeps one must copy it before the
     iterator reaches the next layer, or it is read from the file again. ``skip`` names the other
-    tensors (by HF name) that the model does not use.
+    tensors (by HF name) that the model does not use; the experts of a block go with them when
+    it uses nothing of that block.
     """
 
     import gguf
@@ -1939,6 +1940,12 @@ def gguf_quant_weights_iterator(
                 yield weight_type_name, torch.tensor(weight_type)
 
     # Second pass: yield actual weights
+    # experts have no entry in the map: they are used if anything else of their block is
+    used_blocks = {
+        n.split(".")[1]
+        for n, hf in gguf_to_hf_name_map.items()
+        if n.startswith("blk.") and not (skip and skip(hf))
+    }
     copied: List[np.ndarray] = []
     block = None
     for tensor in tensors:
@@ -1949,14 +1956,19 @@ def gguf_quant_weights_iterator(
             block = tensor.name.split(".")[:2]
         weight = tensor.data
         weight_type = tensor.tensor_type
-        if weight_type == Q2_0:
-            weight, weight_type = halve_blocks(weight), gguf.GGMLQuantizationType(Q2_0H)
         tensor_name = tensor.name
 
         # Check if this is a MoE expert weight (packed format)
         is_moe_weight = any(
             pattern in tensor_name for pattern in MOE_WEIGHT_PATTERNS.keys()
         )
+        if is_moe_weight and skip is not None and tensor_name.split(".")[1] not in used_blocks:
+            continue
+        halve = weight_type == Q2_0
+        if halve:
+            weight_type = gguf.GGMLQuantizationType(Q2_0H)
+            if not is_moe_weight:
+                weight = halve_blocks(weight)
 
         if is_moe_weight:
             # MoE weights: split packed format into individual expert weights
@@ -1973,6 +1985,10 @@ def gguf_quant_weights_iterator(
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
                         expert_weight = weight[expert_id]
+                        if halve:
+                            # one expert at a time: numpy asks for huge pages from 4 MB on, and
+                            # with the RAM full of pinned experts the kernel stalls compacting
+                            expert_weight = halve_blocks(expert_weight)
 
                         if weight_type.name != "F32":
                             hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.qweight"
