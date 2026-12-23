@@ -341,9 +341,14 @@ def _module_pf() -> Module:
     )
 
 
-# int8 tensor cores for the prefill experts (sm_75), SGLANG_PASCAL_MOE_PF_I8="256,128": columns one int8
-# scale covers in gate / up and in down, 0 = the whole row; unset = fp16 tensor cores
-_PF_I8 = tuple(int(v) for v in os.environ.get("SGLANG_PASCAL_MOE_PF_I8", "").split(",") if v)
+# int8 tensor cores for the prefill experts, the default on sm_75. SGLANG_PASCAL_MOE_PF_I8="256,64":
+# columns one int8 scale covers in gate / up and in down (0 = the whole row); "off" = fp16 tensor cores
+def _pf_i8() -> tuple:
+    v = os.environ.get("SGLANG_PASCAL_MOE_PF_I8", "256,64" if _PF_F16 == 2 else "off")
+    return () if v in ("", "off") else tuple(int(g) for g in v.split(","))
+
+
+_PF_I8 = _pf_i8()
 _I8_T1 = frozenset((2, 12, 13, 18, 21, 22, 23, 121))
 _I8_T2 = frozenset((2, 12, 13, 20, 23, 114, 142))
 
