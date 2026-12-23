@@ -341,6 +341,44 @@ def _module_pf() -> Module:
     )
 
 
+# int8 tensor cores for the prefill experts (sm_75), SGLANG_PASCAL_MOE_PF_I8="256,128": columns one int8
+# scale covers in gate / up and in down, 0 = the whole row; unset = fp16 tensor cores
+_PF_I8 = tuple(int(v) for v in os.environ.get("SGLANG_PASCAL_MOE_PF_I8", "").split(",") if v)
+_I8_T1 = frozenset((2, 12, 13, 18, 21, 22, 23, 121))
+_I8_T2 = frozenset((2, 12, 13, 20, 23, 114, 142))
+
+
+@cache_once
+def _module_i8() -> Module:
+    return load_jit(
+        "gguf_moe_pf_i8",
+        cuda_files=["moe/gguf_moe_pf_i8.cuh"],
+        cuda_wrappers=[("run", "gguf_moe_i8_run")],
+    )
+
+
+def moe_gguf_prefill_i8(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int, g1: int = 256, g2: int = 128, out=None):
+    """moe_gguf_prefill with int8 weights and activations on the int8 tensor cores."""
+    T, K = x.shape
+    topk, E, I, N = topk_ids.shape[1], w1.shape[0], w1.shape[1] // 2, w2.shape[1]
+    g1, g2 = g1 or K, g2 or I
+    if out is None:
+        out = torch.empty((T, N), dtype=x.dtype, device=x.device)
+    x, ids, wts = x.contiguous(), topk_ids.to(torch.int32), topk_weights.float()
+    new = lambda *s, dt=torch.float16: torch.empty(s, dtype=dt, device=x.device)
+    for s in range(0, T, PF_MAX_CHUNK):
+        n = min(T, s + PF_MAX_CHUNK) - s
+        S, i32 = n * topk, torch.int32
+        _module_i8().run(
+            x[s : s + n], w1, w2, ids[s : s + n].contiguous(), wts[s : s + n].contiguous(),
+            new(S, dt=i32), new(S, dt=i32), new((S + 127) // 128 + E, 4, dt=i32), new(1, dt=i32),
+            new(S, I), new(S, N), new(n, K, dt=torch.int8), new(n, K // g1, dt=torch.float32),
+            new(S, I, dt=torch.int8), new(S, I // g2, dt=torch.float32),
+            out[s : s + n], qtype1, _type2(w2, qtype2), g1, g2,
+        )
+    return out
+
+
 def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
     if not pf_enabled() or x.dtype != torch.float16 or x.dim() != 2 or w1.dim() != 3:
         return False
@@ -369,6 +407,8 @@ def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
 
 def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int, out=None):
     """Routed experts for many tokens: x [T, K] fp16 -> out [T, K] fp16 (EP: ids < 0 skipped)."""
+    if _PF_I8 and _PF_F16 == 2 and qtype1 in _I8_T1 and _type2(w2, qtype2) in _I8_T2:
+        return moe_gguf_prefill_i8(x, w1, w2, topk_weights, topk_ids, qtype1, qtype2, *_PF_I8, out=out)
     T, K = x.shape
     topk = topk_ids.shape[1]
     E, I = w1.shape[0], w1.shape[1] // 2

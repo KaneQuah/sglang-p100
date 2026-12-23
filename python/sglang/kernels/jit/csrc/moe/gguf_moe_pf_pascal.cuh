@@ -617,6 +617,7 @@ inline void launch_gemm(int BT, int prec, dim3 grid, cudaStream_t st, const AT* 
 
 }  // namespace gguf_moe_pf
 
+#ifndef SGLANG_MOE_PF_NO_RUN  // the int8 module takes the kernels above without instantiating these
 // x [T, K] fp16; w1 [E, 2I, b1] u8 (Q4_K / Q5_K); w2 [E, N, b2] u8 (Q4_K / Q5_K / Q6R);
 // ids [T, topk] i32 (local expert or -1); wts [T, topk] f32;
 // scratch: list [S] i32, pos [S] i32, tiles [maxT, 4] i32, ntiles [1] i32, h [S, I] f32, y [S, N] f32
@@ -726,5 +727,7 @@ inline void gguf_moe_pf_run(
   else sum_kernel<<<T, 256, 0, st>>>(Y, P, O, N, topk);
   CHECK_CUDA(cudaGetLastError());
 }
+
+#endif
 
 }  // namespace sglang
