@@ -16,6 +16,22 @@ from sglang.srt.pascal.moe_gguf import Q6R_DENSE_ROW, repack_q6k_dense
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as _k
 
 
+def _repack_wide(w: torch.Tensor, qt: int):
+    """(w, type) in the layout of kernels/ops/gemm/gguf_wide_mv.py (tensor-core cards), or None."""
+    if not _k.wide_mv_enabled() or w.dim() != 2 or w.dtype != torch.uint8:
+        return None
+    from sglang.kernels.ops.gemm.gguf_wide_mv import repack
+
+    return repack(w, qt)
+
+
+def _is_embedding(layer: torch.nn.Module) -> bool:
+    """Looked up by row (apply_gguf_embedding wants the GGUF layout), unlike an LM head."""
+    from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+
+    return isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead)
+
+
 def repack_linear_weights(layer: torch.nn.Module) -> None:
     qweight = layer.qweight
     qtype = layer.qweight_type
@@ -49,6 +65,10 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
             chunk = qweight.data[s : s + 16384]
             chunk.copy_(repack_q6k_dense(chunk))
         qtype.weight_type = _k.Q6R_DENSE
+    elif not _is_embedding(layer):
+        new = _repack_wide(qweight.data, qtype.weight_type)
+        if new is not None:
+            qweight.data, qtype.weight_type = new
 
 
 def unpad_shards(layer: torch.nn.Module) -> None:
@@ -59,7 +79,9 @@ def unpad_shards(layer: torch.nn.Module) -> None:
     offsets = getattr(qweight, "shard_offset_map", None)
     if not getattr(qweight, "shard_id", None) or not offsets:
         return
-    if all(size == qweight.shape[1] for _, _, size in offsets.values()):
+    if all(size == qweight.shape[1] for _, _, size in offsets.values()) and not (
+        _k.wide_mv_enabled() and set(layer.qweight_type.shard_weight_type.values()) & {_k.Q6_K, _k.IQ4_NL, _k.IQ4_XS}
+    ):
         return
     groups = []  # adjacent shards of one type and width run as one matmul, as in apply()
     for idx, (start, end, size) in sorted(offsets.items(), key=lambda t: t[1][0]):
@@ -68,7 +90,11 @@ def unpad_shards(layer: torch.nn.Module) -> None:
             groups[-1][1] = end
         else:
             groups.append([start, end, size, qt])
-    layer._gguf_split = [(qweight.data[s:e, :w].clone(memory_format=torch.contiguous_format), qt) for s, e, w, qt in groups]
+    split = []
+    for s, e, w, qt in groups:
+        part = qweight.data[s:e, :w].clone(memory_format=torch.contiguous_format)
+        split.append(_repack_wide(part, qt) or (part, qt))
+    layer._gguf_split = split
     empty = torch.nn.Parameter(torch.empty(0, dtype=qweight.dtype, device=qweight.device), requires_grad=False)
     for k, v in vars(qweight).items():
         setattr(empty, k, v)
@@ -92,7 +118,7 @@ def repack_matrix(w: torch.Tensor, qt: int):
             chunk = w[s : s + 16384]
             chunk.copy_(repack_q6k_dense(chunk))
         return w, _k.Q6R_DENSE
-    return w, qt
+    return _repack_wide(w, qt) or (w, qt)
 
 
 _GROUPED = os.environ.get("SGLANG_PASCAL_GROUPED_PROJ", "1") != "0"
