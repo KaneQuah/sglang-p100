@@ -30,10 +30,12 @@ logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_PASCAL_SPARSE_PREFILL", "1") != "0"
 NEO = os.environ.get("SGLANG_PASCAL_SPARSE_PREFILL_NEO", "1") != "0"
-# Turing: stc_kernel (tensor cores) while the packed K/V hold at most this many keys, 0 = never. Above it the
-# reads from VRAM are the limit and the P100 kernel's smaller blocks win. T10, 4,096 rows x 2,051 keys, old -> new ms:
-# 8k 23.9 -> 14.3, 12k 26.2 -> 18.3, 16k 27.1 -> 22.2, 24k 28.4 -> 26.9, 32k 28.7 -> 29.2, 60k 29.2 -> 32.2
-TC_MAX_KEYS = int(os.environ.get("SGLANG_PASCAL_SPARSE_PREFILL_TC", "24576"))
+# Turing: stc_kernel (tensor cores) while the packed K/V hold at most this many keys, 0 = never. No limit by default.
+# It was 24,576 from a test with random keys, where every row reads other keys and VRAM is the limit from about 30k on.
+# Neighbouring rows of a real prompt select many of the same keys and find them in the L2 cache. T10, 4,096 rows of a real
+# prompt (Qwen4), old -> new ms: fp16 20k 23.6 -> 14.0, 36k 24.8 -> 15.3, 70k 26.1 -> 17.1, 131k 26.0 -> 18.6,
+# 254k 27.0 -> 18.9; q8_0 20k 17.7 -> 8.6, 36k 18.6 -> 9.0, 70k 19.5 -> 9.5, 131k 20.0 -> 9.0
+TC_MAX_KEYS = int(os.environ.get("SGLANG_PASCAL_SPARSE_PREFILL_TC", str(1 << 30)))
 
 # spc_kernel below is ported from Project Neo (engine/src/attnc.cu), whose licence is:
 #
@@ -456,7 +458,7 @@ __global__ void __launch_bounds__(64, 4) spc_kernel(
 }
 
 #ifdef SPF_TC
-// Turing: fp16 tensor cores (m16n8k8, fp32 sums), K and V fp16. One query row and its 8 heads a block; each of the 4 warps
+// Turing: fp16 tensor cores (m16n8k8, fp32 sums), K and V fp16 or q8_0 (int8 times its scale, rounded to fp16). One query row and its 8 heads a block; each of the 4 warps
 // takes every 4th group of 64 keys alone with its own running softmax, and the warps are merged at the end.
 // Q.K: A = 16 keys x 8 dims, B = 8 dims x 8 heads. A dot product may take its dims in any order, so lane (g, t) holds dims
 // 64 t .. + 63 of keys g and g + 8 (contiguous 16-byte loads straight into the fragment, no shared memory).
@@ -468,12 +470,26 @@ __device__ __forceinline__ void stc_mma(float (&c)[4], unsigned a0, unsigned a1,
 #endif
 }
 __device__ __forceinline__ unsigned w4(const uint4& u, int i) { return i == 0 ? u.x : i == 1 ? u.y : i == 2 ? u.z : u.w; }
+// 32 values of one row; q8_0 rows also have the scale of these 32
+template <bool Q8>
+struct Vals {
+  uint4 u[Q8 ? 2 : 4];
+  half2 d;
+  __device__ __forceinline__ unsigned pair(int i) const {  // values 2 i, 2 i + 1 as fp16
+    if (!Q8) return w4(u[(i >> 2) & (Q8 ? 1 : 3)], i & 3);
+    // int8 -> fp16 without a conversion: the bits 0x6400 + b are the number 1024 + b, b = value + 128
+    const unsigned b = __byte_perm(w4(u[i >> 3], (i >> 1) & 3) ^ 0x80808080u, 0x64u, i & 1 ? 0x4342 : 0x4140);
+    const half2 x = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&b), __floats2half2_rn(-1152.f, -1152.f)), d);
+    return *reinterpret_cast<const unsigned*>(&x);
+  }
+};
 
+template <bool Q8>
 __global__ void __launch_bounds__(128, 2) stc_kernel(
     const __half* __restrict__ q, long qs0, const __half* __restrict__ k, const __half* __restrict__ v,
     long ks0, long vs0, const int* __restrict__ idx, long is0, long is1, const int* __restrict__ cu_q,
     const int* __restrict__ cu_k, const int* __restrict__ kv_lens, int nb, int topk, __half* __restrict__ out,
-    long os0, float scale, const __half* __restrict__, const __half* __restrict__) {
+    long os0, float scale, const __half* __restrict__ ksc, const __half* __restrict__ vsc) {
   constexpr int D = 256, SC = 64;
   constexpr float kLow = -1e30f;
   const int qrow = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -513,19 +529,23 @@ __global__ void __launch_bounds__(128, 2) stc_kernel(
   // The next loads are issued before the products of the current ones (at long contexts the memory is the limit), in
   // straight-line code: the compiler waits for outstanding loads at a branch.
   struct Pair {
-    uint4 a[4], b[4];
+    Vals<Q8> a, b;
+  };
+  auto row32 = [&](const __half* m, const __half* sc, long stride, long c, int b, Vals<Q8>& r) {  // values 32 b .. of row c
+    const uint4* p = Q8 ? reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(m) + c * D + 32 * b)
+                        : reinterpret_cast<const uint4*>(m + c * stride + 32 * b);
+#pragma unroll
+    for (int i = 0; i < (Q8 ? 2 : 4); ++i) r.u[i] = __ldg(p + i);
+    if (Q8) {
+      const unsigned d = __ldg(reinterpret_cast<const unsigned short*>(sc) + c * 8 + b) * 0x10001u;
+      r.d = *reinterpret_cast<const half2*>(&d);
+    }
   };
   auto loadk = [&](int j, int h, Pair& r) {  // dims 64 t + 32 h .. of keys j + g, j + g + 8
-    const uint4* pa = reinterpret_cast<const uint4*>(k + cell(j + g) * ks0 + 64 * t) + 4 * h;
-    const uint4* pb = reinterpret_cast<const uint4*>(k + cell(j + g + 8) * ks0 + 64 * t) + 4 * h;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) r.a[i] = __ldg(pa + i), r.b[i] = __ldg(pb + i);
+    row32(k, ksc, ks0, cell(j + g), 2 * t + h, r.a), row32(k, ksc, ks0, cell(j + g + 8), 2 * t + h, r.b);
   };
   auto loadv = [&](int j, Pair& r) {  // dims 32 g .. of keys j + 2 t, j + 2 t + 1
-    const uint4* pa = reinterpret_cast<const uint4*>(v + cell(j + 2 * t) * vs0 + 32 * g);
-    const uint4* pb = reinterpret_cast<const uint4*>(v + cell(j + 2 * t + 1) * vs0 + 32 * g);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) r.a[i] = __ldg(pa + i), r.b[i] = __ldg(pb + i);
+    row32(v, vsc, vs0, cell(j + 2 * t), g, r.a), row32(v, vsc, vs0, cell(j + 2 * t + 1), g, r.b);
   };
   Pair raw;
   if (warp * SC < n) loadk(warp * SC, 0, raw);
@@ -540,7 +560,7 @@ __global__ void __launch_bounds__(128, 2) stc_kernel(
         const Pair cur = raw;
         if (kt == 3 && h == 1) loadv(s0, raw); else loadk(s0 + 16 * (kt + h), h ^ 1, raw);
 #pragma unroll
-        for (int i = 0; i < 16; ++i) stc_mma(c, w4(cur.a[i >> 2], i & 3), w4(cur.b[i >> 2], i & 3), qr[16 * h + i]);
+        for (int i = 0; i < 16; ++i) stc_mma(c, cur.a.pair(i), cur.b.pair(i), qr[16 * h + i]);
       }
       s[kt][0] = j < n ? c[0] * scale : kLow, s[kt][1] = j < n ? c[1] * scale : kLow;
       s[kt][2] = j + 8 < n ? c[2] * scale : kLow, s[kt][3] = j + 8 < n ? c[3] * scale : kLow;
@@ -577,7 +597,7 @@ __global__ void __launch_bounds__(128, 2) stc_kernel(
       if (kg == 7) loadk(s0 + 4 * SC, 0, raw); else loadv(s0 + 8 * kg + 8, raw);
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        const unsigned x = w4(cur.a[i >> 2], i & 3), y = w4(cur.b[i >> 2], i & 3);
+        const unsigned x = cur.a.pair(i), y = cur.b.pair(i);
         stc_mma(acc[i], __byte_perm(x, y, 0x5410), __byte_perm(x, y, 0x7632), p);
       }
     }
@@ -624,8 +644,8 @@ __global__ void __launch_bounds__(128, 2) stc_kernel(
 template <bool Q8, class... A>
 void launch(int neo, int R, cudaStream_t st, A... a) {
 #ifdef SPF_TC
-  if (!Q8 && neo == 2) {
-    stc_kernel<<<R, 128, 0, st>>>(a...);
+  if (neo == 2) {
+    stc_kernel<Q8><<<R, 128, 0, st>>>(a...);
     return;
   }
 #endif
@@ -693,7 +713,7 @@ def _load():
         tc = has_tensor_cores()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_sparse_prefill_v6_sm{major}{minor}{"_tc" if tc else ""}",
+            name=f"sglang_pascal_sparse_prefill_v7_sm{major}{minor}{"_tc" if tc else ""}",
             cpp_sources=_CPP,
             cuda_sources=("#define SPF_TC 1\n" if tc else "") + _SRC,
             functions=["sparse_prefill", "sparse_prefill_q8"],
@@ -704,6 +724,10 @@ def _load():
         _failed = True
         logger.warning("Pascal sparse prefill kernel unavailable: %s", e)
     return _mod
+
+
+def _kernel(keys):
+    return 2 if keys <= TC_MAX_KEYS and has_tensor_cores() else int(NEO)
 
 
 def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
@@ -736,7 +760,7 @@ def sparse_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
         h, kv = slice(8 * g, 8 * g + 8), slice(g, g + 1)
         if not m.sparse_prefill(
             q[:, h], k[:, kv], v[:, kv], indices, cu_q, cu_k_t, has_cu_k, kv_lens, out[:, h],
-            float(scale) * 1.4426950408889634, 2 if k.shape[0] <= TC_MAX_KEYS and has_tensor_cores() else int(NEO),
+            float(scale) * 1.4426950408889634, _kernel(k.shape[0]),
         ):
             return None
     return out
@@ -746,5 +770,5 @@ def sparse_prefill_q8(q, pack, total, indices, cu_q, cu_k, kv_lens, scale, out):
     """One KV head and its 8 query heads over the q8_0 rows of kv_hot.HotKVCache.pack."""
     i32 = torch.int32
     _load().sparse_prefill_q8(
-        q, pack, total, indices.to(i32), cu_q.to(i32), cu_k.to(i32), kv_lens.to(i32), out, float(scale) * 1.4426950408889634, int(NEO)
+        q, pack, total, indices.to(i32), cu_q.to(i32), cu_k.to(i32), kv_lens.to(i32), out, float(scale) * 1.4426950408889634, _kernel(total)
     )
