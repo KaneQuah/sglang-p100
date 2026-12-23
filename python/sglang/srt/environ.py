@@ -805,6 +805,9 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
+    # After a prompt arrives, wait up to this long (since the last arrival) for more, so
+    # prompts sent together share a chunk. For models whose chunks cost much at any size.
+    SGLANG_PREFILL_GATHER_MS = EnvInt(0)
     # Force-enable the WAR (write-after-read) barrier for the overlap and PP schedulers
     # off CUDA (e.g. ROCm); it is always on on CUDA or with --enable-unified-memory.
     SGLANG_ENABLE_WAR_BARRIER = EnvBool(False)
