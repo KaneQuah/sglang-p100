@@ -196,6 +196,7 @@ def _module_tc() -> Module:
 FUSED_H = 2048  # kFH in hc_mix_pascal.cuh
 MAX_ROWS_FUSED = 16
 TC_MIN_ROWS = int(os.environ.get("SGLANG_PASCAL_HC_TC_MIN", "3"))  # 9 = never
+TC_PASS_ROWS = int(os.environ.get("SGLANG_PASCAL_HC_TC_PASS", "16"))  # rows a pass; 8 = two passes for 9-16
 _BARS: dict = {}
 _GRID: dict = {}
 
@@ -246,9 +247,9 @@ def hc_mix_fused(x: torch.Tensor, pack, hc: int, hs: int, eps: float):
     out._f32 = torch.empty((m, hs), dtype=torch.float32, device=dev)
     inj = torch.empty((m, hc), dtype=torch.float32, device=dev)
     # tensor cores from 3 rows (T10: 4 rows 36 vs 48 us, 8 rows 40 vs 76 us; 1-2 rows tie or lose)
-    # 9-16 rows (8 chats with MTP): two passes of up to 8
+    # 9-16 rows (8 chats with MTP): one pass as well, two groups of 8 rows a decoded weight
     tc = TC_MIN_ROWS <= min(m, 8) and has_tensor_cores()
-    mod, step = (_module_tc(), 8) if tc else (_module_fused(), MAX_ROWS_FUSED)
+    mod, step = (_module_tc(), TC_PASS_ROWS) if tc else (_module_fused(), MAX_ROWS_FUSED)
     for i in range(0, m, step):
         s = slice(i, i + step)
         n = hc * (min(m, i + step) - i)

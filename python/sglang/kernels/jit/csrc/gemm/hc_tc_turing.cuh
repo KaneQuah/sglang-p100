@@ -1,6 +1,6 @@
 #pragma once
 
-// Fused hyper-connection mix for 3-8 rows on tensor cores (sm_75). Same contract, grid barrier
+// Fused hyper-connection mix for 3-16 rows on tensor cores (sm_75). Same contract, grid barrier
 // and scratch layout as hc_fused_q8_kernel in hc_mix_pascal.cuh; the products are
 // mma.m16n8k8 (16 weight rows x 8 k x 8 batch rows) with fp32 sums.
 //
@@ -8,6 +8,7 @@
 // lane l takes weight rows l/4 and l/4 + 8 (batch row l/4 on the other side) and the 16 bytes
 // k = 64 u + 16 (l % 4), i.e. 8 k pairs = 8 mma steps per 16-byte load. Weights: int8 -> fp16
 // two at a time (0x6400 | (q ^ 0x80) is 1152 + q exactly), times the block scale x 64.
+// MT = 16 pairs each decoded weight with two groups of 8 batch rows (one read of the weights).
 // Phase 1 multiplies x (1 + w) / 16 (no overflow); rsqrt(mean x^2) is applied to the sums.
 
 #include "hc_mix_pascal.cuh"
@@ -35,8 +36,9 @@ __device__ __forceinline__ void unpack4(uint32_t w, __half2 s, uint32_t& p, uint
   q = u32(__hmul2(__hadd2(h2(((w >> 8) & 0x00FF00FFu) | 0x64006400u), bias), s));
 }
 
-// acc += (weight rows a, b) x 16 k of the column pairs y[8] (already in (k, k+2), (k+1, k+3) order)
-__device__ __forceinline__ void mma16k(float (&acc)[4], const uint4& a, float sa, const uint4& b, float sb, const uint32_t (&y)[8]) {
+// acc[g] += (weight rows a, b) x 16 k of the column pairs y[g] (already in (k, k+2), (k+1, k+3) order)
+template <int NG>
+__device__ __forceinline__ void mma16k(float (&acc)[NG][4], const uint4& a, float sa, const uint4& b, float sb, const uint32_t (&y)[NG][8]) {
   const uint32_t wa[4] = {a.x, a.y, a.z, a.w}, wb[4] = {b.x, b.y, b.z, b.w};
   const __half2 ha = __float2half2_rn(sa * kWS), hb = __float2half2_rn(sb * kWS);
 #pragma unroll
@@ -44,11 +46,15 @@ __device__ __forceinline__ void mma16k(float (&acc)[4], const uint4& a, float sa
     uint32_t a0, a1, b0, b1;
     unpack4(wa[i], ha, a0, a1);
     unpack4(wb[i], hb, b0, b1);
-    mma1688(acc, a0, b0, y[2 * i]);
-    mma1688(acc, a1, b1, y[2 * i + 1]);
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+      mma1688(acc[g], a0, b0, y[g][2 * i]);
+      mma1688(acc[g], a1, b1, y[g][2 * i + 1]);
+    }
   }
 }
 
+template <int MT>
 __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
     const __half* __restrict__ x,
     const float* __restrict__ nw,
@@ -65,12 +71,12 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
     int M,
     int hc,
     float eps) {
-  constexpr int H = kFH;
-  __shared__ __align__(16) __half dsm[8][kR];
-  __shared__ float red[8][128];
-  __shared__ float sq[8][8];
-  __shared__ float gx[128][8];
-  __shared__ float rsv[4][8];
+  constexpr int H = kFH, NG = MT / 8;
+  __shared__ __align__(16) __half dsm[MT][kR];
+  __shared__ float red[8][16 * MT];
+  __shared__ float sq[8][MT];
+  __shared__ float gx[128][MT];
+  __shared__ float rsv[4][MT];
   const int K = hc * H, nrd = kR + hc;
   const int G = gridDim.x, groups = G / hc;
   const int b = blockIdx.x % hc, grp = blockIdx.x / hc;
@@ -93,8 +99,7 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
   {
     uint4 w[4][2];
     float sc[4][2];
-    uint4 xr[4][2];
-    const bool lx = row < M;
+    uint4 xr[4][NG][2];
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       const int kk = b * H + warp * 256 + u * 64 + t * 16;
@@ -104,36 +109,44 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
         const bool live = r < nr;
         w[u][q] = live ? __ldg(reinterpret_cast<const uint4*>(dq + (int64_t)(rbeg + r) * K + kk)) : make_uint4(0, 0, 0, 0);
         sc[u][q] = live ? __ldg(dsc + (int64_t)(rbeg + r) * (K / 32) + kk / 32) : 0.f;
-        xr[u][q] = lx ? *reinterpret_cast<const uint4*>(x + (int64_t)row * K + kk + 8 * q) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int g = 0; g < NG; ++g)
+          xr[u][g][q] = row + 8 * g < M ? *reinterpret_cast<const uint4*>(x + (int64_t)(row + 8 * g) * K + kk + 8 * q)
+                                        : make_uint4(0, 0, 0, 0);
       }
     }
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    float ss = 0.f;
+    float acc[NG][4] = {}, ss[NG] = {};
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       const int kk = b * H + warp * 256 + u * 64 + t * 16;
-      uint32_t y[8];
+      uint32_t y[NG][8];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {  // k .. k+3
-        const uint4& v = xr[u][i >> 1];
-        const float2 f0 = __half22float2(h2(i & 1 ? v.z : v.x)), f1 = __half22float2(h2(i & 1 ? v.w : v.y));
         const float4 n = __ldg(reinterpret_cast<const float4*>(nw + kk + 4 * i));
-        ss = fmaf(f0.x, f0.x, ss);
-        ss = fmaf(f0.y, f0.y, ss);
-        ss = fmaf(f1.x, f1.x, ss);
-        ss = fmaf(f1.y, f1.y, ss);
-        y[2 * i] = u32(__floats2half2_rn(f0.x * n.x * kXS, f1.x * n.z * kXS));
-        y[2 * i + 1] = u32(__floats2half2_rn(f0.y * n.y * kXS, f1.y * n.w * kXS));
-      }
-      mma16k(acc, w[u][0], sc[u][0], w[u][1], sc[u][1], y);
-    }
-    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
-    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
-    if (t == 0) sq[warp][row] = ss;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) red[warp][(row + 8 * (i >> 1)) * 8 + 2 * t + (i & 1)] = acc[i];
+        for (int g = 0; g < NG; ++g) {
+          const uint4& v = xr[u][g][i >> 1];
+          const float2 f0 = __half22float2(h2(i & 1 ? v.z : v.x)), f1 = __half22float2(h2(i & 1 ? v.w : v.y));
+          ss[g] = fmaf(f0.x, f0.x, ss[g]);
+          ss[g] = fmaf(f0.y, f0.y, ss[g]);
+          ss[g] = fmaf(f1.x, f1.x, ss[g]);
+          ss[g] = fmaf(f1.y, f1.y, ss[g]);
+          y[g][2 * i] = u32(__floats2half2_rn(f0.x * n.x * kXS, f1.x * n.z * kXS));
+          y[g][2 * i + 1] = u32(__floats2half2_rn(f0.y * n.y * kXS, f1.y * n.w * kXS));
+        }
+      }
+      mma16k<NG>(acc, w[u][0], sc[u][0], w[u][1], sc[u][1], y);
+    }
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+      ss[g] += __shfl_xor_sync(0xffffffffu, ss[g], 1);
+      ss[g] += __shfl_xor_sync(0xffffffffu, ss[g], 2);
+      if (t == 0) sq[warp][row + 8 * g] = ss[g];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) red[warp][(row + 8 * (i >> 1)) * MT + 8 * g + 2 * t + (i & 1)] = acc[g][i];
+    }
     __syncthreads();
-    if (threadIdx.x < 8) {
+    if (threadIdx.x < MT) {
       float s = 0.f;
 #pragma unroll
       for (int v = 0; v < 8; ++v) s += sq[v][threadIdx.x];
@@ -142,8 +155,8 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
       if (grp == 0 && (int)threadIdx.x < M) rs_g[b * M + threadIdx.x] = r;
     }
     __syncthreads();
-    if (threadIdx.x < 128) {
-      const int r = threadIdx.x / 8, m = threadIdx.x % 8;
+    if (threadIdx.x < 16 * MT) {
+      const int r = threadIdx.x / MT, m = threadIdx.x % MT;
       if (r < nr && m < M) {
         float s = 0.f;
 #pragma unroll
@@ -170,7 +183,7 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
       sc[u][q] = live ? __ldg(usc + r * (kR / 32) + kk / 32) : 0.f;
     }
 #pragma unroll
-  for (int e = 0; e < 8; ++e) {
+  for (int e = 0; e < MT; ++e) {
     const int i = threadIdx.x + e * 256, m = i / kR, r = i % kR;
     float s = 0.f;
     if (m < M) {
@@ -191,28 +204,30 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
     }
   }
   __syncthreads();
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc[NG][4] = {};
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
-    uint32_t y[8];
+    uint32_t y[NG][8];
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-      const uint4 v = *reinterpret_cast<const uint4*>(&dsm[row][u * 64 + t * 16 + 8 * q]);
-      y[4 * q] = __byte_perm(v.x, v.y, 0x5410);
-      y[4 * q + 1] = __byte_perm(v.x, v.y, 0x7632);
-      y[4 * q + 2] = __byte_perm(v.z, v.w, 0x5410);
-      y[4 * q + 3] = __byte_perm(v.z, v.w, 0x7632);
-    }
-    mma16k(acc, w[u][0], sc[u][0], w[u][1], sc[u][1], y);
+    for (int g = 0; g < NG; ++g)
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        const uint4 v = *reinterpret_cast<const uint4*>(&dsm[row + 8 * g][u * 64 + t * 16 + 8 * q]);
+        y[g][4 * q] = __byte_perm(v.x, v.y, 0x5410);
+        y[g][4 * q + 1] = __byte_perm(v.x, v.y, 0x7632);
+        y[g][4 * q + 2] = __byte_perm(v.z, v.w, 0x5410);
+        y[g][4 * q + 3] = __byte_perm(v.z, v.w, 0x7632);
+      }
+    mma16k<NG>(acc, w[u][0], sc[u][0], w[u][1], sc[u][1], y);
   }
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int s = warp * 16 + row + 8 * (i >> 1), m = 2 * t + (i & 1);
+  for (int i = 0; i < 4 * NG; ++i) {
+    const int s = warp * 16 + row + 8 * ((i >> 1) & 1), m = 8 * (i >> 2) + 2 * t + (i & 1);
     if (s < hc * nj && m < M) {
       const int br = s / nj;
       const int64_t kx = (int64_t)br * H + jb + s % nj;
       const float xn = __half2float(x[(int64_t)m * K + kx]) * rsv[br][m] * __ldg(nw + kx);
-      gx[s][m] = xn / (1.f + __expf(-acc[i] * (1.f / kWS)));
+      gx[s][m] = xn / (1.f + __expf(-acc[i >> 2][i & 3] * (1.f / kWS)));
     }
   }
   __syncthreads();
@@ -227,7 +242,7 @@ __global__ void __launch_bounds__(256, 2) hc_fused_tc_kernel(
 
 }  // namespace hc_tc
 
-/// Arguments of hc_fused_pascal_q8_run; M in 1..8.
+/// Arguments of hc_fused_pascal_q8_run; M in 1..16.
 inline void hc_fused_tc_run(
     tvm::ffi::TensorView x, tvm::ffi::TensorView nw, tvm::ffi::TensorView down_q, tvm::ffi::TensorView down_d,
     tvm::ffi::TensorView up_q, tvm::ffi::TensorView up_d, tvm::ffi::TensorView part, tvm::ffi::TensorView rs,
@@ -251,7 +266,7 @@ inline void hc_fused_tc_run(
   TensorMatcher({M_s, hc}).with_dtype<float>().with_device(device).verify(inj);
   TensorMatcher({2}).with_dtype<int32_t>().with_device(device).verify(bar);
   const int M = (int)M_s.unwrap(), K = (int)K_s.unwrap(), G = (int)grid;
-  CHECK_HOST(M >= 1 && M <= 8) << "M must be in 1..8";
+  CHECK_HOST(M >= 1 && M <= 16) << "M must be in 1..16";
   CHECK_HOST(hc >= 1 && hc <= 4 && K == hc * kFH && KB_s.unwrap() * 32 == K && RD_s.unwrap() == kR + hc);
   CHECK_HOST(G % hc == 0 && (kR + hc + G / hc - 1) / (G / hc) <= 16 && hc * ((kFH + G - 1) / G) <= 128) << "bad grid " << G;
   CHECK_HOST(part.numel() >= hc * M * (kR + hc) && rs.numel() >= hc * M);
@@ -271,7 +286,7 @@ inline void hc_fused_tc_run(
   int Mi = M, hci = (int)hc;
   float epsf = (float)eps;
   void* args[] = {&X, &NW, &DQ, &DS, &UQ, &US, &P, &RS, &B, &O, &O32, &I, &Mi, &hci, &epsf};
-  CHECK_CUDA(cudaLaunchCooperativeKernel((const void*)hc_tc::hc_fused_tc_kernel, dim3(G), dim3(256), args, 0, stream));
+  CHECK_CUDA(cudaLaunchCooperativeKernel(M <= 8 ? (const void*)hc_tc::hc_fused_tc_kernel<8> : (const void*)hc_tc::hc_fused_tc_kernel<16>, dim3(G), dim3(256), args, 0, stream));
 }
 
 }  // namespace sglang
