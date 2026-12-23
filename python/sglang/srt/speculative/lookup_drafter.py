@@ -6,7 +6,7 @@ drafted token is verified by the target, so a wrong copy costs time, never
 correctness.
 
 Token history, matching and proposals live on the GPU, one row a request slot.
-The host only picks the step width (2, 4 or ``SGLANG_SPEC_LOOKUP_WIDTH``), from the
+The host only picks the step width (2, 4 or ``SGLANG_SPEC_LOOKUP_WIDTH``; no 4 with ``SGLANG_SPEC_LOOKUP_MID=0``), from the
 newest match result that has already arrived: nothing waits for the GPU. Which result
 has arrived differs between the cards of a TP group, so rank 0's choice goes to all.
 
@@ -38,6 +38,12 @@ MAX_MATCH = 12  # longer agreement does not rank higher
 MID_WIDTH = 4
 
 
+def mid_tier() -> bool:
+    """Whether a width above MID_WIDTH + 1 also gets the MID_WIDTH step. SGLANG_SPEC_LOOKUP_MID=0 drops its graphs
+    (80 MiB a card on two T10s), and matches too short for the full width then take a plain MTP step."""
+    return os.environ.get("SGLANG_SPEC_LOOKUP_MID", "1") != "0"
+
+
 def lookup_width() -> int:
     """Tokens a wide verify step checks per request; 0: lookup drafting is off."""
     return int(os.environ.get("SGLANG_SPEC_LOOKUP_WIDTH", "0"))
@@ -45,7 +51,7 @@ def lookup_width() -> int:
 
 def widths() -> list[int]:
     w = lookup_width()
-    return [2, MID_WIDTH, w] if w > MID_WIDTH + 1 else [2, w]
+    return [2, MID_WIDTH, w] if w > MID_WIDTH + 1 and mid_tier() else [2, w]
 
 
 @cache_once
@@ -124,9 +130,9 @@ class LookupDrafter:
 
     def _want(self, match: int) -> int:
         tiers = widths()
-        if match >= MIN_MATCH_WIDE or (match >= MIN_MATCH and len(tiers) == 2):
+        if match >= MIN_MATCH_WIDE or (match >= MIN_MATCH and tiers[-1] <= MID_WIDTH + 1):
             return tiers[-1]
-        return tiers[1] if match >= MIN_MATCH else 2
+        return tiers[1] if match >= MIN_MATCH and len(tiers) == 3 else 2
 
     def tokens(self, batch, d1: torch.Tensor, width: int) -> torch.Tensor:
         """[B, width - 1] drafts."""

@@ -30,8 +30,7 @@ allocated (``plan``), from the VRAM free then: first the prefill chunk is halved
 (down to 2048) until its activations (~190 KB a token) plus decode graphs fit 70% of
 free VRAM (graphs: ``graphs_bytes`` of the largest step); then the cache takes what is left after a spare
 (SGLANG_PASCAL_KV_HOT_SPARE_MB) and the scratch of ``pack`` (544 B a context token;
-SGLANG_PASCAL_KV_HOT_PACK_GB sets it), and never less than half of what is left. With nothing left it
-takes an eighth of a spare of 512 MiB or more (``floor_bytes``).
+SGLANG_PASCAL_KV_HOT_PACK_GB sets it), and never less than half of what is left.
 A cache smaller than asked for logs a warning; SGLANG_PASCAL_KV_HOT_STRICT=1 makes it an error.
 """
 
@@ -80,13 +79,6 @@ def spare_bytes() -> int:
     return int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "512" if has_tensor_cores() else "112")) << 20
 
 
-def floor_bytes() -> int:
-    """What the cache gets of the spare when nothing else is left: without it every step reads its K / V from host
-    RAM. Two T10s, Qwen3.8-Flash-Next with lookup drafting: 29 of 218 ms of an 8-token step."""
-    spare = spare_bytes()
-    return spare // 8 if spare >= 512 << 20 else 0
-
-
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
 PACK_TOKEN = 544  # ``pack`` scratch: one KV head of every token of a request, q8_0
 
@@ -95,7 +87,13 @@ def graphs_bytes(rows: int) -> int:
     """VRAM the decode / verify graphs take after the fit: kernel code, scratch and logits. ``rows``: tokens of the
     largest step. Measured on one P100 (Qwen4, MiB): 102 for 8 rows; with lookup widths 2, 4 and 8, 191 for 16 and
     313 for 32."""
-    return (48 << 20) + rows * (9 << 20) if rows else GRAPHS_BYTES
+    if not rows:
+        return GRAPHS_BYTES
+    from sglang.srt.speculative import lookup_drafter
+
+    no_mid = lookup_drafter.lookup_width() > lookup_drafter.MID_WIDTH + 1 and not lookup_drafter.mid_tier()
+    # without the width-4 graphs: 80 MiB less for 16 rows (two T10s, Flash-Next)
+    return (48 << 20) + rows * ((4 if no_mid else 9) << 20)
 
 
 def pack_bytes() -> int:
@@ -119,7 +117,7 @@ def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: 
     # SPARE: VRAM left for what is allocated after the fit (draft/verify graphs, prompt logprobs)
     left = free - graphs - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - spare_bytes()
     reserve = max(pack - arena, 0)
-    budget = max(left - reserve, left * 0.5 if reserve else left, floor_bytes())
+    budget = max(left - reserve, left * 0.5 if reserve else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
     return chunk, max(WAYS, min(wanted_lines, fit) // WAYS * WAYS)
 
