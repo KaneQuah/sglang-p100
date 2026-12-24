@@ -16,7 +16,16 @@ from sglang.srt.pascal.moe_gguf import Q6R_DENSE_ROW, repack_q6k_dense
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as _k
 
 
+def _is_embedding(layer: torch.nn.Module) -> bool:
+    """Looked up by row (apply_gguf_embedding wants the GGUF layout), unlike an LM head."""
+    from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+
+    return isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead)
+
+
 def repack_linear_weights(layer: torch.nn.Module) -> None:
+    if _is_embedding(layer):
+        return  # token lookups read whole rows with ggml_dequantize, which knows only the file's layouts
     qweight = layer.qweight
     qtype = layer.qweight_type
     offsets = getattr(qweight, "shard_offset_map", None)
