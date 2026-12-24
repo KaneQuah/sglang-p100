@@ -33,6 +33,8 @@ def _is_embedding(layer: torch.nn.Module) -> bool:
 
 
 def repack_linear_weights(layer: torch.nn.Module) -> None:
+    if _is_embedding(layer):
+        return  # token lookups read whole rows with ggml_dequantize, which knows only the file's layouts
     qweight = layer.qweight
     qtype = layer.qweight_type
     offsets = getattr(qweight, "shard_offset_map", None)
@@ -65,7 +67,7 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
             chunk = qweight.data[s : s + 16384]
             chunk.copy_(repack_q6k_dense(chunk))
         qtype.weight_type = _k.Q6R_DENSE
-    elif not _is_embedding(layer):
+    else:
         new = _repack_wide(qweight.data, qtype.weight_type)
         if new is not None:
             qweight.data, qtype.weight_type = new
