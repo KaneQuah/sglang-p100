@@ -20,8 +20,12 @@ import os
 
 import torch
 
+from sglang.srt.pascal import has_tensor_cores
+
 logger = logging.getLogger(__name__)
-HMV_ROWS = 8
+# Rows up to which hmv beats cuBLAS. sm_75: cuBLAS runs on tensor cores and wins from 3 rows on
+# (12288 x 4096, 1 / 2 / 4 / 8 rows: hmv 301 / 335 / 390 / 592 us, cuBLAS 315 / 329 / 330 / 332).
+HMV_ROWS = 2 if has_tensor_cores() else 8
 
 _SRC = r"""
 #include <torch/extension.h>
