@@ -13,6 +13,7 @@ from sglang.srt.platforms.device_mixin import (
     PlatformEnum,
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+from sglang.srt.pascal import flashinfer_runs as _supports_flashinfer
 from sglang.srt.pascal import is_pascal as _is_pascal
 
 logger = logging.getLogger(__name__)
@@ -108,8 +109,8 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_triton=True,
         graph_capture=True,
         piecewise_graph=True,
-        # Pascal (sm_60/61): no FlashInfer, no sgl_kernel HiCache kernels.
+        # Pascal port: no sgl_kernel HiCache kernels; FlashInfer from sm_75 on.
         hicache_device_kernels=not _is_pascal(),
         supports_pynccl=True,
-        supports_flashinfer=not _is_pascal(),
+        supports_flashinfer=_supports_flashinfer(),
     )

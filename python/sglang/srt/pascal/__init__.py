@@ -96,6 +96,25 @@ def has_tensor_cores() -> bool:
     return cap is not None and cap >= (7, 5)
 
 
+@functools.lru_cache(maxsize=1)
+def flashinfer_runs() -> bool:
+    """FlashInfer builds its kernels for sm_75 (Tesla T10) but not for sm_60/61.
+    SGLANG_PASCAL_FLASHINFER=0 turns it off in the port."""
+    return not is_pascal() or (
+        has_tensor_cores() and os.environ.get("SGLANG_PASCAL_FLASHINFER", "1") != "0"
+    )
+
+
+def port_kernels_serve(hf_config) -> bool:
+    """Qwen4 and Qwen3.8-Flash-Next keep Triton attention and PyTorch sampling as their defaults
+    in the port: their prompts and decode steps run on its own kernels, and the VRAM settings in
+    docs/pascal were measured that way."""
+    if not is_pascal():
+        return False
+    text = getattr(hf_config, "text_config", None) or hf_config
+    return str(getattr(text, "model_type", "")).startswith("qwen4_exp")
+
+
 def _install_torch_compile_passthrough() -> None:
     if os.environ.get("SGLANG_PASCAL_TORCH_COMPILE", "0") == "1":
         return

@@ -1273,9 +1273,12 @@ def _enforce_disable_allreduce_fusion(view: Any) -> dict:
 @register_post_process
 def _sampling_backend_default(view: Any) -> dict:
     if view.sampling_backend is None:
+        from sglang.srt.pascal import port_kernels_serve
+
+        port = port_kernels_serve(model_config_of(view).hf_config)
         return {
             "sampling_backend": (
-                "flashinfer" if get_platform().has_flashinfer else "pytorch"
+                "flashinfer" if get_platform().has_flashinfer and not port else "pytorch"
             )
         }
     return {}
@@ -1489,9 +1492,14 @@ def _attention_backend_default(view: Any) -> dict:
     ):  # override the default attention backend
         return {"attention_backend": view.prefill_attention_backend}
     if view.attention_backend is None:
-        backend = get_default_attn_backend(
-            view, use_mla_backend(view), model_config_of(view)
-        )
+        from sglang.srt.pascal import port_kernels_serve
+
+        if port_kernels_serve(model_config_of(view).hf_config):
+            backend = "triton"
+        else:
+            backend = get_default_attn_backend(
+                view, use_mla_backend(view), model_config_of(view)
+            )
         logger.info(
             f"Attention backend not specified. Use {backend} backend by default."
         )
