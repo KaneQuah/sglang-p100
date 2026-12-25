@@ -249,6 +249,10 @@ def _get_unique_name(name: str) -> str:
 _groups: Dict[str, Callable[[], Optional["GroupCoordinator"]]] = {}
 
 
+# Groups that carry layer outputs; the world and PP groups keep NCCL.
+_PASCAL_HOST_AR_GROUPS = ("tp", "attention_tp", "moe_tp")
+
+
 def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
@@ -646,6 +650,16 @@ class GroupCoordinator:
                 device=self.device,
             )
 
+        self.pascal_host_ar: Optional[Any] = None
+        if self.world_size == 2 and group_name in _PASCAL_HOST_AR_GROUPS:
+            from sglang.srt.distributed.device_communicators.pascal_host_ar import (
+                create_pascal_host_all_reduce,
+            )
+
+            self.pascal_host_ar = create_pascal_host_all_reduce(
+                group=self.cpu_group, device=self.device, group_name=group_name
+            )
+
         # Create communicator for other hardware backends
         from sglang.srt.distributed.device_communicators.hpu_communicator import (
             HpuCommunicator,
@@ -874,6 +888,10 @@ class GroupCoordinator:
                 group_name=self.unique_name,
                 outplace_all_reduce_method="auto",
             )
+
+        if self.pascal_host_ar is not None and self.pascal_host_ar.should_use(input_):
+            self._pascal_host_all_reduce(input_)
+            return input_
 
         should_use_pymscclpp_allreduce = (
             self.pymscclpp_comm is not None
@@ -1196,6 +1214,22 @@ class GroupCoordinator:
         return out
 
     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
+        if self.pascal_host_ar is not None and self.pascal_host_ar.should_use(input_):
+            self._pascal_host_all_reduce(input_)
+            return
+        self._nccl_all_reduce_in_place(input_)
+
+    def _pascal_host_all_reduce(self, input_: torch.Tensor) -> None:
+        har = self.pascal_host_ar
+        if har.verify:
+            ref = input_.clone()
+            self._nccl_all_reduce_in_place(ref)
+            har.all_reduce_(input_)
+            har.compare(input_, ref)
+        else:
+            har.all_reduce_(input_)
+
+    def _nccl_all_reduce_in_place(self, input_: torch.Tensor) -> None:
         pynccl_comm = self.get_available_pynccl_comm()
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:

@@ -947,6 +947,15 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
+    # Pascal, 2 ranks without P2P: all-reduce small messages through mapped
+    # pinned host memory instead of NCCL (device_communicators/pascal_host_ar.py).
+    SGLANG_PASCAL_HOST_AR = EnvBool(False)
+    # Largest message on that path; measured break-even against NCCL in a graph.
+    SGLANG_PASCAL_HOST_AR_MAX_KB = EnvInt(64)
+    # A wait for the peer longer than this traps the kernel (CUDA error, not a hang).
+    SGLANG_PASCAL_HOST_AR_TIMEOUT_S = EnvFloat(120.0)
+    # Also run NCCL on a copy of every host all-reduce and count differing words.
+    SGLANG_PASCAL_HOST_AR_VERIFY = EnvBool(False)
 
     # ===================================================================
     # Tool calling and native web search
