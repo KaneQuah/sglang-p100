@@ -21,7 +21,7 @@ key is kept, so short prompts run the dense Triton path, which is exact.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
@@ -69,6 +69,99 @@ def attend_selected(
     return torch.matmul(logits.softmax(dim=-1), v.float()).to(q.dtype)
 
 
+class TokenSparseMQA:
+    """Top-k attention over one KV head and one index key per token, both looked up
+    slot by slot through ``req_to_token``. The caller stores a batch's own keys and
+    values first: a token is a causal key of its own row."""
+
+    def __init__(self, req_to_token: torch.Tensor, index_topk: int, max_context: int):
+        self.req_to_token = req_to_token
+        self.index_topk = index_topk
+        # The longest context a captured decode graph has to cover.
+        self.max_context = max_context
+
+    def decode(
+        self,
+        q: torch.Tensor,
+        scale: float,
+        index_q: torch.Tensor,
+        index_w: torch.Tensor,
+        caches: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        requests: torch.Tensor,
+        seq_lens: torch.Tensor,
+        width: Optional[int] = None,
+    ) -> torch.Tensor:
+        """One token ``q [R, H, D]`` per request over ``caches`` (keys, values, index
+        keys), looking at the first ``width`` positions (default: ``max_context``)."""
+        width = self.max_context if width is None else min(width, self.max_context)
+        index_keys = caches[2]
+        key_bytes = width * index_keys.shape[-1] * index_keys.element_size()
+        step = max(1, _DECODE_KEY_BYTES // key_bytes)
+        positions = torch.arange(width, device=q.device)
+        out = []
+        for start in range(0, q.shape[0], step):
+            chunk = slice(start, start + step)
+            slots = self.req_to_token[requests[chunk], :width]
+            scores = indexer_scores(
+                index_q[chunk].unsqueeze(1),
+                index_w[chunk].unsqueeze(1),
+                index_keys[slots.long()],
+            ).squeeze(1)
+            causal = positions < seq_lens[chunk].unsqueeze(1)
+            out.append(self._attend(q[chunk], scale, scores, causal, slots, caches))
+        return torch.cat(out)
+
+    def extend(
+        self,
+        q: torch.Tensor,
+        scale: float,
+        index_q: torch.Tensor,
+        index_w: torch.Tensor,
+        caches: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        requests: List[int],
+        seq_lens: List[int],
+        new_lens: List[int],
+    ) -> torch.Tensor:
+        """Each request's last ``new_lens`` tokens, concatenated in ``q [T, H, D]``."""
+        out = torch.empty_like(q)
+        end = 0
+        for request, seq_len, num_new in zip(requests, seq_lens, new_lens):
+            begin, end = end, end + num_new
+            all_slots = self.req_to_token[request, :seq_len]
+            keys = caches[2][all_slots.long()].float()
+            prefix = seq_len - num_new
+            for start in range(begin, end, _EXTEND_ROWS):
+                stop = min(start + _EXTEND_ROWS, end)
+                chunk = slice(start, stop)
+                # Keys past the chunk's last token are causal for none of its rows.
+                width = prefix + stop - begin
+                scores = indexer_scores(index_q[chunk], index_w[chunk], keys[:width])
+                context = torch.arange(
+                    prefix + start - begin + 1, width + 1, device=q.device
+                )
+                causal = torch.arange(width, device=q.device) < context.unsqueeze(1)
+                slots = all_slots[:width].expand(stop - start, -1)
+                out[chunk] = self._attend(
+                    q[chunk], scale, scores, causal, slots, caches
+                )
+        return out
+
+    def _attend(self, q, scale, scores, causal, slots, caches) -> torch.Tensor:
+        """``q [R, H, D]`` over each row's best causal keys among ``slots [R, L]``."""
+        scores = scores.masked_fill(~causal, float("-inf"))
+        topk = min(self.index_topk, scores.shape[-1])
+        best = scores.topk(topk, dim=-1, sorted=False).indices
+        picked = slots.gather(1, best).long()
+        keys, values, _ = caches
+        return attend_selected(
+            q,
+            keys[picked].flatten(2),
+            values[picked].flatten(2),
+            causal.gather(1, best),
+            scale,
+        )
+
+
 def create_triton_sdsa_backend(runner: ModelRunner, full_attn_backend):
     if not isinstance(full_attn_backend, TritonAttnBackend):
         raise ValueError(
@@ -98,9 +191,11 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
                 f"SDSA needs a TokenSdsaTokenToKVPool, got {type(pool).__name__}"
             )
         self.index_pool = pool
-        self.index_topk = config.hf_text_config.index_topk
-        # The longest context a captured decode graph has to cover.
-        self.max_context = min(self.req_to_token.shape[1], config.context_len)
+        self.sparse = TokenSparseMQA(
+            self.req_to_token,
+            index_topk=config.hf_text_config.index_topk,
+            max_context=min(self.req_to_token.shape[1], config.context_len),
+        )
 
     def forward_decode(
         self,
@@ -119,27 +214,20 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
         if save_kv_cache:
             self._store(layer, forward_batch, k, v, sdsa_index_k)
         # A captured graph replays at every length, so it covers the longest one.
-        width = self.max_context
+        width = None
         if not get_is_capture_mode() and forward_batch.seq_lens_cpu is not None:
-            width = min(width, int(forward_batch.seq_lens_cpu.max()))
-        index_keys = self.index_pool.get_index_k_buffer(layer.layer_id)
-        rows = q.shape[0]
-        q = q.view(rows, layer.tp_q_head_num, layer.head_dim)
-        key_bytes = width * index_keys.shape[-1] * index_keys.element_size()
-        step = max(1, _DECODE_KEY_BYTES // key_bytes)
-        positions = torch.arange(width, device=q.device)
-        out = []
-        for start in range(0, rows, step):
-            chunk = slice(start, start + step)
-            slots = self.req_to_token[forward_batch.req_pool_indices[chunk], :width]
-            scores = indexer_scores(
-                sdsa_index_q[chunk].unsqueeze(1),
-                sdsa_index_w[chunk].unsqueeze(1),
-                index_keys[slots.long()],
-            ).squeeze(1)
-            causal = positions < forward_batch.seq_lens[chunk].unsqueeze(1)
-            out.append(self._attend(q[chunk], layer, scores, causal, slots))
-        return torch.cat(out).flatten(1)
+            width = int(forward_batch.seq_lens_cpu.max())
+        out = self.sparse.decode(
+            q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim),
+            layer.scaling,
+            sdsa_index_q,
+            sdsa_index_w,
+            self._caches(layer),
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            width,
+        )
+        return out.flatten(1)
 
     def forward_extend(
         self,
@@ -157,7 +245,7 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_target_verify():
             raise NotImplementedError("Triton SDSA does not support verify.")
-        if int(forward_batch.seq_lens_cpu.max()) <= self.index_topk:
+        if int(forward_batch.seq_lens_cpu.max()) <= self.sparse.index_topk:
             if save_kv_cache:
                 self._store_index(layer, forward_batch, sdsa_index_k)
             return super().forward_extend(
@@ -165,69 +253,29 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
             )
         if save_kv_cache:
             self._store(layer, forward_batch, k, v, sdsa_index_k)
-
-        index_keys = self.index_pool.get_index_k_buffer(layer.layer_id)
-        q = q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim)
-        out = torch.empty_like(q)
-        requests = forward_batch.req_pool_indices.tolist()
-        end = 0
-        for request, seq_len, num_new in zip(
-            requests,
+        out = self.sparse.extend(
+            q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim),
+            layer.scaling,
+            sdsa_index_q,
+            sdsa_index_w,
+            self._caches(layer),
+            forward_batch.req_pool_indices.tolist(),
             forward_batch.seq_lens_cpu.tolist(),
             forward_batch.extend_seq_lens_cpu,
-        ):
-            begin, end = end, end + num_new
-            all_slots = self.req_to_token[request, :seq_len]
-            keys = index_keys[all_slots.long()].float()
-            prefix = seq_len - num_new
-            for start in range(begin, end, _EXTEND_ROWS):
-                stop = min(start + _EXTEND_ROWS, end)
-                chunk = slice(start, stop)
-                # Keys past the chunk's last token are causal for none of its rows.
-                width = prefix + stop - begin
-                scores = indexer_scores(
-                    sdsa_index_q[chunk], sdsa_index_w[chunk], keys[:width]
-                )
-                context = torch.arange(
-                    prefix + start - begin + 1, width + 1, device=q.device
-                )
-                causal = torch.arange(width, device=q.device) < context.unsqueeze(1)
-                slots = all_slots[:width].expand(stop - start, -1)
-                out[chunk] = self._attend(q[chunk], layer, scores, causal, slots)
+        )
         return out.flatten(1)
 
-    def _attend(
-        self,
-        q: torch.Tensor,
-        layer: RadixAttention,
-        scores: torch.Tensor,
-        causal: torch.Tensor,
-        slots: torch.Tensor,
-    ) -> torch.Tensor:
-        """``q [R, H, D]`` over each row's best causal keys among ``slots [R, L]``."""
-        scores = scores.masked_fill(~causal, float("-inf"))
-        topk = min(self.index_topk, scores.shape[-1])
-        best = scores.topk(topk, dim=-1, sorted=False).indices
-        picked = slots.gather(1, best).long()
-        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
-        return attend_selected(
-            q,
-            k_cache[picked].flatten(2),
-            v_cache[picked].flatten(2),
-            causal.gather(1, best),
-            layer.scaling,
-        )
+    def _caches(self, layer: RadixAttention):
+        keys, values = self.kv_layers.read(layer.layer_id).kv()
+        return keys, values, self.index_pool.get_index_k_buffer(layer.layer_id)
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
-        # A token is a causal key of its own row, so it is written before the read.
         self._set_kv_buffer(
             forward_batch, layer, KVWriteLoc.for_batch(forward_batch), k, v
         )
         self._store_index(layer, forward_batch, index_k)
 
-    def _store_index(
-        self, layer, forward_batch, index_k: Optional[torch.Tensor]
-    ) -> None:
+    def _store_index(self, layer, forward_batch, index_k: torch.Tensor) -> None:
         self.index_pool.set_index_k_buffer(
             layer.layer_id, forward_batch.out_cache_loc, index_k
         )

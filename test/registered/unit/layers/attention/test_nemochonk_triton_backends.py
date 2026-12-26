@@ -18,12 +18,12 @@ from sglang.srt.layers.attention.linear.gdp_triton_backend import (  # noqa: E40
     gdp_prefill_triton,
 )
 from sglang.srt.layers.attention.sdsa_triton_backend import (  # noqa: E402
-    TritonSdsaAttnBackend,
+    TokenSparseMQA,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+_SDSA = "sglang.srt.layers.attention.sdsa_triton_backend"
 _PREFILL = "sglang.kernels.ops.attention.fla.chunk.chunk_gated_delta_rule"
 _DECODE = (
     "sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent"
@@ -157,24 +157,6 @@ class TestGDPOnDeltaRule(CustomTestCase):
 HEAD_DIM, INDEX_HEADS, INDEX_DIM, TOPK = 8, 3, 6, 4
 
 
-class _Pool:
-    """KV and index keys by slot, as the backend reads and writes them."""
-
-    def __init__(self, slots):
-        self.k = torch.zeros(slots, 1, HEAD_DIM)
-        self.v = torch.zeros(slots, 1, HEAD_DIM)
-        self.index = torch.zeros(slots, INDEX_DIM)
-
-    def get_index_k_buffer(self, layer_id):
-        return self.index
-
-    def set_index_k_buffer(self, layer_id, loc, index_k):
-        self.index[loc] = index_k
-
-    def read(self, layer_id):
-        return SimpleNamespace(kv=lambda: (self.k, self.v))
-
-
 class TestTokenSparseAttention(CustomTestCase):
     """Two requests of 21 and 9 tokens scattered over the KV slots; the first 5
     and 2 tokens are cached, and the last token of each is a decode step."""
@@ -184,40 +166,19 @@ class TestTokenSparseAttention(CustomTestCase):
     def setUp(self):
         torch.manual_seed(1)
         total = sum(self.lengths)
-        self.inputs = dict(
-            q=torch.randn(total, 2, HEAD_DIM),
-            k=torch.randn(total, 1, HEAD_DIM),
-            v=torch.randn(total, 1, HEAD_DIM),
-            index_q=torch.randn(total, INDEX_HEADS, INDEX_DIM),
-            index_w=torch.randn(total, INDEX_HEADS),
-            index_k=torch.randn(total, INDEX_DIM),
-        )
+        self.q = torch.randn(total, 2, HEAD_DIM)
+        self.k = torch.randn(total, 1, HEAD_DIM)
+        self.v = torch.randn(total, 1, HEAD_DIM)
+        self.index_q = torch.randn(total, INDEX_HEADS, INDEX_DIM)
+        self.index_w = torch.randn(total, INDEX_HEADS)
+        self.index_k = torch.randn(total, INDEX_DIM)
         self.slots = torch.randperm(40)[:total]
         self.offsets = (0, self.lengths[0])
-        self.pool = _Pool(40)
-        req_to_token = torch.zeros(3, 32, dtype=torch.int32)
         self.requests = (2, 0)
+        req_to_token = torch.zeros(3, 32, dtype=torch.int32)
         for request, offset, length in zip(self.requests, self.offsets, self.lengths):
             req_to_token[request, :length] = self.slots[offset : offset + length]
-        backend = object.__new__(TritonSdsaAttnBackend)
-        backend.req_to_token = req_to_token
-        backend.index_pool = self.pool
-        backend.token_to_kv_pool = SimpleNamespace(layer_router=self.pool)
-        backend.index_topk = TOPK
-        backend.max_context = 32
-        backend._set_kv_buffer = self._set_kv_buffer
-        self.backend = backend
-        self.layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=2,
-            tp_k_head_num=1,
-            head_dim=HEAD_DIM,
-            scaling=HEAD_DIM**-0.5,
-        )
-
-    def _set_kv_buffer(self, forward_batch, layer, loc, k, v):
-        self.pool.k[forward_batch.out_cache_loc] = k
-        self.pool.v[forward_batch.out_cache_loc] = v
+        self.attention = TokenSparseMQA(req_to_token, index_topk=TOPK, max_context=32)
 
     def _rows(self, starts, ends):
         return torch.cat(
@@ -227,87 +188,73 @@ class TestTokenSparseAttention(CustomTestCase):
             ]
         )
 
-    def _batch(self, rows, seq_lens, new):
-        return SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            req_pool_indices=torch.tensor(self.requests),
-            seq_lens=torch.tensor(seq_lens),
-            seq_lens_cpu=torch.tensor(seq_lens),
-            extend_seq_lens_cpu=new,
-            out_cache_loc=self.slots[rows],
-            out_cache_loc_is_physical=False,
-        )
+    def _caches(self):
+        """All tokens stored, and other requests' leftovers, which would win every
+        selection, in the remaining slots."""
+        caches = []
+        for tokens in (self.k, self.v, self.index_k):
+            cache = torch.full((40, *tokens.shape[1:]), 100.0)
+            cache[self.slots] = tokens
+            caches.append(cache)
+        return tuple(caches)
 
     def _expected(self, row):
         offset = self.offsets[int(row >= self.offsets[1])]
-        x = self.inputs
         scores = torch.stack(
             [
                 sum(
-                    x["index_w"][row, h]
-                    * max(torch.dot(x["index_q"][row, h], x["index_k"][key]), 0)
+                    self.index_w[row, h]
+                    * max(torch.dot(self.index_q[row, h], self.index_k[key]), 0)
                     for h in range(INDEX_HEADS)
                 )
                 for key in range(offset, row + 1)
             ]
         )
         keys = offset + scores.topk(min(TOPK, len(scores))).indices
-        probs = (x["q"][row] @ x["k"][keys, 0].T * self.layer.scaling).softmax(-1)
-        return (probs @ x["v"][keys, 0]).flatten()
+        probs = (self.q[row] @ self.k[keys, 0].T * HEAD_DIM**-0.5).softmax(-1)
+        return probs @ self.v[keys, 0]
 
-    def _run(self, forward, rows, batch):
-        x = {name: value[rows] for name, value in self.inputs.items()}
-        out = forward(
-            x["q"].flatten(1),
-            x["k"],
-            x["v"],
-            self.layer,
-            batch,
-            sdsa_index_q=x["index_q"],
-            sdsa_index_w=x["index_w"],
-            sdsa_index_k=x["index_k"],
-        )
+    def _check(self, out, rows):
         expected = torch.stack([self._expected(int(row)) for row in rows])
         torch.testing.assert_close(out, expected)
 
-    def _cache(self, rows):
-        slots = self.slots[rows]
-        self.pool.k[slots] = self.inputs["k"][rows]
-        self.pool.v[slots] = self.inputs["v"][rows]
-        self.pool.index[slots] = self.inputs["index_k"][rows]
-
-    def test_extend_then_decode(self):
-        self._cache(self._rows((0, 0), self.cached))
+    def test_extend_attends_to_the_prefix_and_earlier_chunks(self):
         ends = [length - 1 for length in self.lengths]
         rows = self._rows(self.cached, ends)
-        new = [end - start for start, end in zip(self.cached, ends)]
-        # Small chunks: a chunk must still see the keys of the ones before it.
-        with patch("sglang.srt.layers.attention.sdsa_triton_backend._EXTEND_ROWS", 4):
-            self._run(self.backend.forward_extend, rows, self._batch(rows, ends, new))
-
-        rows = self._rows(ends, self.lengths)
-        batch = self._batch(rows, list(self.lengths), None)
-        # A decode chunk of one row: rows are attended in memory-bounded groups.
-        with patch(
-            "sglang.srt.layers.attention.sdsa_triton_backend._DECODE_KEY_BYTES", 1
-        ):
-            self._run(self.backend.forward_decode, rows, batch)
-
-    def test_captured_decode_masks_past_each_context(self):
-        # A captured graph reads the full width, where other slots' keys lie.
-        self.pool.index.fill_(100.0)
-        ends = [length - 1 for length in self.lengths]
-        self._cache(self._rows((0, 0), ends))
-        rows = self._rows(ends, self.lengths)
-        with patch(
-            "sglang.srt.layers.attention.sdsa_triton_backend.get_is_capture_mode",
-            return_value=True,
-        ):
-            self._run(
-                self.backend.forward_decode,
-                rows,
-                self._batch(rows, list(self.lengths), None),
+        with patch(f"{_SDSA}._EXTEND_ROWS", 4):
+            out = self.attention.extend(
+                self.q[rows],
+                HEAD_DIM**-0.5,
+                self.index_q[rows],
+                self.index_w[rows],
+                self._caches(),
+                requests=list(self.requests),
+                seq_lens=ends,
+                new_lens=[end - start for start, end in zip(self.cached, ends)],
             )
+        self._check(out, rows)
+
+    def test_decode_masks_past_each_context(self):
+        rows = self._rows([length - 1 for length in self.lengths], self.lengths)
+        # The width of the longest request, and a captured graph's full width;
+        # one byte of index keys makes every request its own chunk.
+        for width in (max(self.lengths), None):
+            for budget in (1, 1 << 20):
+                with (
+                    self.subTest(width=width, budget=budget),
+                    patch(f"{_SDSA}._DECODE_KEY_BYTES", budget),
+                ):
+                    out = self.attention.decode(
+                        self.q[rows],
+                        HEAD_DIM**-0.5,
+                        self.index_q[rows],
+                        self.index_w[rows],
+                        self._caches(),
+                        requests=torch.tensor(self.requests),
+                        seq_lens=torch.tensor(self.lengths),
+                        width=width,
+                    )
+                    self._check(out, rows)
 
 
 if __name__ == "__main__":
