@@ -144,6 +144,8 @@ class TestResolutionInputs(CustomTestCase):
             ),
         ):
             self.assertEqual(legacy_gpu_dtype("cuda"), torch.float16)
+            # An explicit --dtype float32 is not cut down to float16.
+            self.assertIsNone(legacy_gpu_dtype("cuda", torch.float32))
             initialize_moe_config()
             resolve_role_shared_experts(
                 ModelRole.TARGET, model_config, build_moe_backends(ModelRole.TARGET)

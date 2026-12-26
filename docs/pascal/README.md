@@ -68,6 +68,26 @@ cards on CPU root ports. `SGLANG_QWEN4_GGUF_HOST_EMBED=1` keeps the IQ4_NL
 token table in pinned host RAM too (UVA gather): KV grows from 48.5k to 96.6k
 tokens at the same speed.
 
+### Older model families
+
+These GGUF families load with the weights of the original checkpoint: checked on CPU with tiny random
+Q8_0 models, whole and split for two cards. None has been run on a P100 yet.
+
+| Family | Before | `config.json` + tokenizer next to the `.gguf` |
+|---|---|---|
+| Llama, Granite | ran on scrambled query/key heads | needed for Llama 3.1+ and Granite |
+| Mistral | refused with a `config.json`, scrambled without | optional |
+| Mixtral, Qwen2-MoE | refused | needed for Mixtral |
+| Gemma 1, 2 | norms off by one | needed for Gemma 1 |
+| Gemma 3 (text) | refused | needed for 4B and larger; the vision tower is not loaded |
+| GPT-OSS | refused | needed |
+
+Start from `--load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1`. GPT-OSS and Gemma 3
+can exceed the fp16 range, so give them `--dtype float32`: the quantized weights stay packed, while
+activations, KV cache, embedding and (for GPT-OSS) LM head take twice the memory. GPT-OSS experts are
+converted from MXFP4 to Q8_0 without loss while loading, which makes 20B about 20 GB, so it needs two cards;
+120B does not fit.
+
 MTP drafting (the GGUF's `blk.40` NextN layer) adds:
 
 ```bash
