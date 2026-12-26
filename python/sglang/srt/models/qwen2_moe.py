@@ -946,11 +946,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if out is not None:
                 return out.view(num_tokens, hidden_dim)
 
-        if _is_cuda and not defer_finalize and 0 < num_tokens <= 4 and _pascal_moe_block():
+        if _is_cuda and not defer_finalize and 0 < num_tokens <= 16 and _pascal_moe_block():
             # Pascal: router, routed GGUF experts and the shared expert in one launch
-            from sglang.srt.pascal.moe_block import block_forward
+            # (1-2 rows) or five (verify windows)
+            from sglang.srt.pascal import moe_block, moe_window
 
-            out = block_forward(self, hidden_states, forward_batch)
+            out = moe_block.block_forward(self, hidden_states, forward_batch)
+            if out is None:
+                out = moe_window.block_forward(self, hidden_states, forward_batch)
             if out is not None:
                 if self.reduce_results:
                     out = reduce_moe_output(out)

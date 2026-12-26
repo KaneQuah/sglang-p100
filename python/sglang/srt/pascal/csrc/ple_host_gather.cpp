@@ -151,3 +151,8 @@ extern "C" void ple_server_stop(void* p) {
   s->t.join();
   delete s;
 }
+
+// Read-ahead: asks the kernel for the pages of n rows, without waiting for them (SsdRowGather.read_ahead)
+extern "C" void ple_host_read_ahead(const int64_t* ids, int64_t n, const uint8_t* table, int64_t rows, int64_t row_bytes, int64_t vstart) {
+  prefetch(Args{ids, n, table, rows, row_bytes, vstart, nullptr, 1}, 0, n);
+}

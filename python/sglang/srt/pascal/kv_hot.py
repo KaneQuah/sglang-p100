@@ -43,6 +43,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
 from sglang.srt.pascal import vram
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,13 @@ def free_vram_bytes(device=None) -> int:
 GRAPHS_BYTES = int(0.3 * (1 << 30))  # decode CUDA graphs and their scratch, when their rows are not known
 SPARE_BYTES = int(os.environ.get("SGLANG_PASCAL_KV_HOT_SPARE_MB", "112")) << 20
 ACT_BYTES_PER_TOKEN = 190 << 10  # prefill activations a chunk token (measured 184 KiB, IQ3_S)
+OVERLAP_ACT_BYTES_PER_TOKEN = 124 << 10  # measured 120 KiB, UD-Q4_K_XL, 3,072 a chunk
 PACK_TOKEN = 544  # ``pack`` scratch: one KV head of every token of a request, q8_0
+
+
+def activation_bytes_per_token() -> int:
+    """VRAM a prefill chunk needs per token of it. Reading in two halves (prefill_overlap.py) keeps half the streams."""
+    return OVERLAP_ACT_BYTES_PER_TOKEN if envs.SGLANG_PASCAL_PREFILL_OVERLAP.get() else ACT_BYTES_PER_TOKEN
 
 
 def graphs_bytes(rows: int) -> int:
@@ -97,11 +104,12 @@ def plan(free: int, chunk: int, wanted_lines: int, layers: int, bytes_per_line: 
          graphs: int = GRAPHS_BYTES):
     """(chunk, lines per layer) that fit ``free`` bytes of VRAM. ``arena``: bytes of the
     prefill arena (already allocated, so not in ``free``) the QSA pack can use."""
+    act = activation_bytes_per_token()
     if chunk and chunk > 0:
-        while chunk > 2048 and graphs + chunk * ACT_BYTES_PER_TOKEN > 0.7 * free:
+        while chunk > 2048 and graphs + chunk * act > 0.7 * free:
             chunk //= 2
     # SPARE: VRAM left for what is allocated after the fit (draft/verify graphs, prompt logprobs)
-    left = free - graphs - max(chunk or 0, 0) * ACT_BYTES_PER_TOKEN - SPARE_BYTES
+    left = free - graphs - max(chunk or 0, 0) * act - SPARE_BYTES
     reserve = max(pack - arena, 0)
     budget = max(left - reserve, left * 0.5 if reserve else left, 0)
     fit = int(budget // max(1, layers * bytes_per_line))
@@ -150,6 +158,7 @@ def line_bytes(heads: int, dim: int) -> int:
     return 2 * heads * (dim + dim // 16) + 8  # K, V with their scales, tag, stamp
 
 
+_FEW_KEYS = 40  # kFewKeys of hot_attn_pascal.cuh: the most CTAs a row's scratch is for
 _fitted = 0  # lines a layer of the first cache; a draft model's cache gets as many, kept free by the first
 
 
@@ -253,7 +262,7 @@ class HotKVCache:
         """Attention of q [R, 8 G, 256] over the first n_valid[r] selected positions of each row."""
         c = self.layers[layer_id]
         (rows, topk), groups, i32 = indices.shape, k.shape[1], torch.int32
-        n = rows * groups * -(-topk // 64)
+        n = rows * groups * -(-topk // _FEW_KEYS)
         scratch = torch.empty((n * 2064,), dtype=torch.float32, device=q.device)
         out = torch.empty_like(q)
         _module().run(

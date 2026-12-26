@@ -3,6 +3,10 @@
 // Host-memory all-reduce for two Pascal GPUs that cannot use P2P (an IOMMU in
 // DMA mode corrupts card-to-card copies), for decode-sized messages.
 //
+// The scheme, tagged words that each card stores into the other's inbox and spins on,
+// is the one Project Neo (github.com/JahadTK/Project-Neo, duo.cu) and Scream-P100
+// (github.com/Megla123/Scream-P100, engine-mg) use between two P100s; the code is new.
+//
 // Both ranks map one block of page-locked host memory (POSIX shared memory,
 // cudaHostRegister'ed by each process on its own card). Each rank owns an inbox
 // of kSlots slots; a slot holds the message as 16-byte vectors
@@ -68,7 +72,7 @@ __device__ __forceinline__ uint64_t global_ns() {
   return t;
 }
 
-// kDType: 0 fp16, 1 bf16, 2 fp32. a is this rank's word, b the peer's.
+// kDType: 0 fp16, 1 bf16, 2 fp32, 3 no sum: take the peer's word. a is this rank's word, b the peer's.
 template <int kDType>
 __device__ __forceinline__ uint32_t add_word(uint32_t a, uint32_t b) {
   if constexpr (kDType == 0) {
@@ -89,6 +93,8 @@ __device__ __forceinline__ uint32_t add_word(uint32_t a, uint32_t b) {
     uint32_t r;
     memcpy(&r, &s, 4);
     return r;
+  } else if constexpr (kDType == 3) {
+    return b;
   } else {
     return __float_as_uint(__uint_as_float(a) + __uint_as_float(b));
   }
@@ -188,6 +194,7 @@ __global__ void __launch_bounds__(256) compare_kernel(
 /// In place: x += the peer's x. x contiguous, 4-byte aligned, nbytes % 4 == 0,
 /// at most slot_vecs * 12 bytes; state int32 [4] on x's device (zero at start);
 /// peer_base / my_base / err are device addresses of the mapped host block.
+/// int64 x is exchanged instead: x = the peer's x.
 inline void pascal_host_ar_run(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView state,
@@ -225,8 +232,11 @@ inline void pascal_host_ar_run(
   } else if (dt.code == kDLFloat && dt.bits == 32) {
     host_ar_kernel<2><<<grid, kThreads, 0, stream>>>(
         data, (int)nwords, peer, mine, (int)slot_vecs, st, e, (unsigned long long)timeout_ns, (int)rank);
+  } else if (dt.code == kDLInt && dt.bits == 64) {
+    host_ar_kernel<3><<<grid, kThreads, 0, stream>>>(
+        data, (int)nwords, peer, mine, (int)slot_vecs, st, e, (unsigned long long)timeout_ns, (int)rank);
   } else {
-    RuntimeCheck(false, "pascal_host_ar: dtype must be fp16, bf16 or fp32");
+    RuntimeCheck(false, "pascal_host_ar: dtype must be fp16, bf16, fp32 or int64");
   }
   CHECK_CUDA(cudaGetLastError());
 }

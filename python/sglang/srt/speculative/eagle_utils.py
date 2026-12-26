@@ -167,9 +167,11 @@ def should_split_prefill_draft_extend(
     mm_input_embeds: Optional[torch.Tensor],
     draft_prefill_graph_max_tokens: int,
     target_prefill_graph_max_tokens: int,
+    min_tokens: Optional[int] = None,
 ) -> bool:
     """Whether the draft extend after this prefill runs as a KV-only pass over
-    every request's tokens but its last, plus a pass over the last tokens."""
+    every request's tokens but its last, plus a pass over the last tokens.
+    ``min_tokens`` replaces the DSA-measured limits on tokens and request length."""
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     return (
@@ -186,11 +188,17 @@ def should_split_prefill_draft_extend(
         and min(batch.extend_lens) > 1
         # DSA attends to requests no longer than this densely, which costs little to skip;
         # the last-token pass would also read their prefixes back from the cache.
-        and batch.seq_lens_cpu.max().item()
-        > envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()
+        and (
+            min_tokens is not None
+            or batch.seq_lens_cpu.max().item()
+            > envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()
+        )
         # A captured draft prefill graph replays the full layer for batches it fits.
         and batch.extend_num_tokens - len(batch.extend_lens)
-        > max(_MAX_UNSPLIT_PREFILL_DRAFT_EXTEND_TOKENS, draft_prefill_graph_max_tokens)
+        > max(
+            _MAX_UNSPLIT_PREFILL_DRAFT_EXTEND_TOKENS if min_tokens is None else min_tokens,
+            draft_prefill_graph_max_tokens,
+        )
         # 0 = the target captured no prefill graph. A batch above that bound can
         # replay none of them, and splitting those measured slower on B300.
         and (

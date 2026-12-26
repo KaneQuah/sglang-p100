@@ -70,10 +70,12 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     SpecRuntimeState,
 )
 from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
+from sglang.srt.pascal import ple_ssd
 from sglang.srt.speculative.lookup_drafter import (
     LookupDrafter,
     LookupPolicy,
     lookup_width,
+    mtp_steps,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
@@ -264,6 +266,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
+        self.split_prefill_draft_extend_above: Optional[int] = getattr(
+            self.draft_runner.model, "split_prefill_draft_extend_above", None
+        )
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
@@ -592,8 +597,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Capture draft
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
         capture_bs, _ = get_batch_sizes_to_capture(self.draft_runner)
-        # The wide lookup state only verifies: its drafts are copied, not run.
-        lookup_only = lookup_width() and self.speculative_num_steps > 1
+        # A wide lookup state only verifies: its drafts are copied, not run. One may
+        # also run the MTP layer several times (SGLANG_SPEC_LOOKUP_MTP_STEPS).
+        lookup_only = (
+            lookup_width() and 1 < self.speculative_num_steps != mtp_steps()
+        )
         draft_runner_cls = (
             _select_spec_graph_runner_cls(
                 builtin_runner_cls=lambda: Device2DraftCudaGraphRunner[
@@ -1185,6 +1193,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
                 self.target_worker.model_runner.prefill_cuda_graph_runner
             ),
+            min_tokens=self.split_prefill_draft_extend_above,
         ):
             return self._draft_extend_for_prefill_split(
                 batch,
@@ -1276,6 +1285,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         kv_batch, last_batch, kv_rows, last_rows = split_prefill_draft_extend(
             batch, tail_tokens=tail_tokens
         )
+        if self.split_prefill_draft_extend_above is not None:
+            # QSA takes a group's earlier keys from its ring only in a mixed batch.
+            last_batch.forward_mode = ForwardMode.MIXED
 
         kv_batch.spec_info = EagleDraftExtendInput(
             hidden_states=target_hidden_states[kv_rows],
@@ -1710,6 +1722,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+        self._ple_read_ahead = ple_ssd.read_ahead_for(
+            model=target_worker.model_runner.model,
+            chunk_tokens=get_schedule().chunked_prefill_size,
+        )
 
     @property
     def last_shared_read_runner(self):
@@ -1833,6 +1849,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 width = self._lookup.choose(
                     batch,
                     gated=self.adaptive_controller.params.gated(len(batch.reqs)),
+                    widest=self.adaptive_controller.params.widest(len(batch.reqs)),
                 )
                 self.adaptive_controller._activate(width - 1)
             else:
@@ -1871,7 +1888,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     spec_stage_span("draft"),
                 ):
                     verify_input: EagleVerifyInput = self.draft_worker.draft(
-                        batch, lookup=self._lookup if width > 2 else None
+                        batch,
+                        lookup=(
+                            self._lookup if width > 2 and not self._lookup.chain else None
+                        ),
                     )
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
@@ -1949,6 +1969,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def _forward_prefill_batch(
         self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None
     ):
+        if self._ple_read_ahead is not None and not batch.forward_mode.is_idle():
+            for req, start, tokens in zip(
+                batch.reqs, batch.prefix_lens, batch.extend_lens
+            ):
+                self._ple_read_ahead.after_chunk(req=req, end=int(start) + int(tokens))
         # Target prefill
         target_capture_mode = (
             CaptureHiddenMode.NULL

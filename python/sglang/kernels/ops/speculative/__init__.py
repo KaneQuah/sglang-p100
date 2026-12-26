@@ -63,6 +63,13 @@ _register_op(
     "speculative.dflash_simulated_accept", KernelBackend.JIT, capabilities=CUDA_ONLY
 )
 _register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")
+for _fn in ("draft_top1_local", "draft_top1_merge"):
+    _register_op(
+        f"speculative.{_fn}",
+        KernelBackend.JIT,
+        module="draft_top1",
+        capabilities=CUDA_ONLY,
+    )
 _register_op(
     "speculative.pack_verify_mask_into", KernelBackend.TRITON, module="pack_verify_mask"
 )

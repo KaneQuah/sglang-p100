@@ -1514,6 +1514,11 @@ class GroupCoordinator:
                 ca_comm.all_gather_unreg(input, out=output, dim=0)
                 return
 
+        host_ar = self.pascal_host_ar
+        if host_ar is not None and host_ar.should_gather(input) and output.is_contiguous():
+            host_ar.all_gather_into(output, input)
+            return
+
         pymscclpp_comm = self.pymscclpp_comm
         if pymscclpp_comm is not None and pymscclpp_comm.should_mscclpp_allgather(
             output, input

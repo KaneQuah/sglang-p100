@@ -139,6 +139,12 @@ _register_op(
 )
 _register_op("quantization.mxfp4_dequant", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op(
+    "quantization.fake_quant_compressed_kv_pair",
+    KernelBackend.JIT,
+    module="fp4_kv_round_trip",
+    capabilities=CUDA_ONLY,
+)
+_register_op(
     "quantization.quantize_fp4_indexer_tensor",
     KernelBackend.TRITON,
     module="fp4_indexer_quant",

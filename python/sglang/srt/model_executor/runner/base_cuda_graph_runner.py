@@ -30,7 +30,9 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_spec,
 )
+from sglang.srt.speculative.lookup_drafter import cap_capture_bs
 from sglang.srt.utils import ceil_align
 
 if TYPE_CHECKING:
@@ -123,6 +125,7 @@ def get_batch_sizes_to_capture(
     capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     capture_bs = list(sorted(set(capture_bs)))
+    capture_bs = cap_capture_bs(capture_bs, get_spec().speculative_num_draft_tokens)
 
     assert len(capture_bs) > 0 and capture_bs[0] > 0, f"{capture_bs=}"
     compile_bs = (

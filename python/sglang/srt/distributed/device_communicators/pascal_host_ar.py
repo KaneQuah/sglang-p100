@@ -144,11 +144,16 @@ class PascalHostAllReduce:
         threading.Thread(target=self._watch, name="pascal-host-ar", daemon=True).start()
 
     def should_use(self, inp: torch.Tensor) -> bool:
+        return inp.dtype in _DTYPES and self._fits(inp)
+
+    def should_gather(self, inp: torch.Tensor) -> bool:
+        return inp.dtype == torch.int64 and self._fits(inp)
+
+    def _fits(self, inp: torch.Tensor) -> bool:
         nbytes = inp.numel() * inp.element_size()
         return (
             not self.disabled
             and inp.is_cuda
-            and inp.dtype in _DTYPES
             and 0 < nbytes <= self.max_bytes
             and nbytes % 4 == 0
             and inp.data_ptr() % 4 == 0
@@ -168,6 +173,12 @@ class PascalHostAllReduce:
             self._timeout_ns,
             self.rank,
         )
+
+    def all_gather_into(self, out: torch.Tensor, inp: torch.Tensor) -> None:
+        """int64 only: out is both ranks' inp, in rank order."""
+        halves = out.view(2, -1)
+        halves.copy_(inp.view(1, -1).expand(2, -1))
+        self.all_reduce_(halves[1 - self.rank])  # int64 takes the peer's words
 
     def compare(self, out: torch.Tensor, ref: torch.Tensor) -> None:
         """Verify mode: count words where out and ref differ bitwise."""

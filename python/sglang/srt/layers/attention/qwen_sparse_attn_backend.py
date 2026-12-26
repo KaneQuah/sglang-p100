@@ -16,6 +16,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_mtp_indices import (
+    qsa_mtp_capture,
+    qsa_mtp_lookup,
+)
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -354,6 +358,12 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     kv_shard_slot_table: Optional[torch.Tensor] = None
 
 
+def _use_mtp_index_kernels(indices: torch.Tensor) -> bool:
+    from sglang.srt.pascal import is_pascal
+
+    return indices.is_cuda and is_pascal()
+
+
 class QSAMTPSharedSparseIndices:
     """Draft-extend top-k reused by one MTP iteration's decode steps,
     causally valid because a draft moves at most speculative_num_steps positions.
@@ -402,6 +412,14 @@ class QSAMTPSharedSparseIndices:
         """Frozen selection plus the positions drafted since the capture, up to
         current_position; the rest of the row holds -1, which downstream drops."""
         slot = self.layer_slots[int(layer_id)]
+        if _use_mtp_index_kernels(self.indices):
+            return qsa_mtp_lookup(
+                indices=self.indices[slot],
+                captured_len=self.captured_len[slot],
+                req_pool_indices=req_pool_indices,
+                positions=current_positions,
+                tail_width=self.tail_width,
+            )
         rows = req_pool_indices.to(torch.long)
         out = self.indices[slot, rows]
         frozen_width = out.shape[1] - self.tail_width
@@ -1649,11 +1667,28 @@ class QwenSparseAttnBackend(AttentionBackend):
         bs = int(forward_batch.batch_size)
         if bs == 0 or forward_batch.req_pool_indices.numel() < bs:
             return
-        request_extend_lens = self._capture_extend_seq_lens(forward_batch)[:bs].long()
-        block_ends = request_extend_lens.cumsum(0) - 1
+        request_extend_lens = self._capture_extend_seq_lens(forward_batch)[:bs]
         spec_info = forward_batch.spec_info
         num_accept_tokens = getattr(spec_info, "num_accept_tokens", None)
-        if num_accept_tokens is not None and num_accept_tokens.numel() >= bs:
+        if num_accept_tokens is not None and num_accept_tokens.numel() < bs:
+            num_accept_tokens = None
+        if _use_mtp_index_kernels(topk_indices):
+            slot = state.layer_slots[int(layer_id)]
+            has_window = num_accept_tokens is not None
+            qsa_mtp_capture(
+                topk_indices,
+                indices=state.indices[slot],
+                captured_len=state.captured_len[slot],
+                extend_lens=request_extend_lens,
+                num_accept_tokens=num_accept_tokens[:bs] if has_window else None,
+                num_front_tokens=int(spec_info.num_front_tokens) if has_window else 0,
+                req_pool_indices=forward_batch.req_pool_indices[:bs],
+                seq_lens=metadata.get_seqlens_expanded(),
+            )
+            return
+        request_extend_lens = request_extend_lens.long()
+        block_ends = request_extend_lens.cumsum(0) - 1
+        if num_accept_tokens is not None:
             # Only EagleDraftExtendInput carries accept counts;
             # prefill-side EXTEND has no draft window, so its rows end at the seed.
             front_tokens = int(spec_info.num_front_tokens)
@@ -1875,6 +1910,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._finish_output(output, q.dtype, output_gate)
 
+    def store_kv(
+        self, k: torch.Tensor, v: torch.Tensor, *, layer, forward_batch
+    ) -> None:
+        """The cache write of forward_extend, without attention."""
+        self._hot_invalidate(layer, forward_batch, (k, v))
+        self.kv_layers.layer(layer.layer_id).store(
+            layer, forward_batch.out_cache_loc, k, v
+        )
+
     def _forward_extend(
         self,
         q: torch.Tensor,
@@ -1996,9 +2040,10 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
+        # Pinned: a pageable upload would wait for all queued work, once a layer.
         sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
-        )
+            sequence_lens, dtype=torch.int32, pin_memory=q.is_cuda
+        ).to(q.device, non_blocking=True)
         max_seqlen = max(sequence_lens, default=1)
         if save_kv_cache and fp4_kv is None and not _is_pascal():
             # Every selected token, prefix or new, is in the pool now, so read
@@ -2081,7 +2126,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         heads = k_cache.shape[1]
-        if _is_pascal() and fp4_kv is None and heads > 1 and q.shape[1] == 8 * heads:
+        by_head = heads > 1 or self._hot_rows(layer) is not None
+        if _is_pascal() and fp4_kv is None and by_head and q.shape[1] == 8 * heads:
             output = self._pascal_prefill_by_head(
                 layer, q, k_cache, v_cache, req_to_token, req_indices, cu_seqlens_k, sequence_lens,
                 max_seqlen, topk_indices, cu_seqlens_q, sequence_lens_tensor,
@@ -2140,6 +2186,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             return_scratch(arena[0])
         return self._pad_extend_output(output, num_output_rows)
 
+    def _hot_rows(self, layer):
+        """The VRAM cache if it keeps this layer's K/V."""
+        if self._hot is None or layer.layer_id not in self._hot.layers:
+            return None
+        return self._hot
+
     def _pascal_prefill_by_head(
         self, layer, q, k_cache, v_cache, req_to_token, req_indices, cu_k, sequence_lens,
         max_seqlen, indices, cu_q, kv_lens,
@@ -2150,7 +2202,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         from sglang.srt.pascal.sparse_prefill import sparse_prefill, sparse_prefill_q8
 
         total, dim, heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1]
-        hot = self._hot if self._hot is not None and layer.layer_id in self._hot.layers and dim == 256 else None
+        hot = self._hot_rows(layer) if dim == 256 else None
+        if hot is None and heads == 1:
+            return None
         one = (total * (272 if hot else dim * q.element_size()) + 255) // 256 * 256
         step = 16 << 20
         size = (2 * one + step - 1) // step * step

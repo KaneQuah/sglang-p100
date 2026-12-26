@@ -7,7 +7,12 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_select_blocks import (
+    can_select_blocks,
+    qsa_select_blocks,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -288,6 +293,30 @@ class QSAIndexer(MultiPlatformOp):
             self.rotary_emb.is_neox_style,
         )
 
+    def forward_k_only(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        forward_batch,
+        indexer_metadata,
+    ) -> None:
+        """Store the index keys a prefill chunk's forward stores, without scoring queries."""
+        qk, _ = self.index_qk_proj(hidden_states)
+        token_k = qk[:, self.index_n_heads * self.index_head_dim :].reshape(
+            -1, self.index_kv_heads, self.index_head_dim
+        )
+        logical_positions = forward_batch.positions
+        if logical_positions.ndim == 2:
+            logical_positions = logical_positions[0]
+        self.update_key_state_and_compress(
+            token_k,
+            logical_positions.flatten(),
+            positions,
+            indexer_metadata,
+            state_slots=indexer_metadata.pending_ring_slots,
+        )
+
     def _pending_ring_slots(
         self, metadata, logical_positions: torch.Tensor, is_extend: bool
     ) -> torch.Tensor:
@@ -464,6 +493,15 @@ class QSAIndexer(MultiPlatformOp):
         )
         return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
 
+    @staticmethod
+    def _use_fused_select(q: torch.Tensor, compressed_keys: torch.Tensor) -> bool:
+        return (
+            is_pascal()
+            and envs.SGLANG_PASCAL_QSA_SELECT.get()
+            and deterministic_topk_enabled()
+            and can_select_blocks(q, compressed_keys)
+        )
+
     def select_prefill_tokens(
         self,
         q: torch.Tensor,
@@ -498,6 +536,23 @@ class QSAIndexer(MultiPlatformOp):
         )
         if rows == 0:
             return output
+        if self._use_fused_select(q, compressed_keys):
+            blocks = qsa_select_blocks(
+                q,
+                compressed_keys,
+                row_starts=row_starts,
+                row_ends=row_ends,
+                topk=self.block_topk,
+            )
+            if defer_expansion:
+                return blocks
+            return expand_qsa_block_indices(
+                blocks,
+                query_positions,
+                sequence_lengths_for_rows,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.token_topk,
+            )
 
         relative = (
             not _is_npu

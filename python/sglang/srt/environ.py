@@ -956,6 +956,22 @@ class Envs:
     SGLANG_PASCAL_HOST_AR_TIMEOUT_S = EnvFloat(120.0)
     # Also run NCCL on a copy of every host all-reduce and count differing words.
     SGLANG_PASCAL_HOST_AR_VERIFY = EnvBool(False)
+    # Token ids the MTP draft head scores on Pascal, from 0 up; 0 is the whole vocabulary
+    # (pascal/draft_head.py).
+    SGLANG_PASCAL_DRAFT_VOCAB = EnvInt(98304)
+    # Two cards: read a prompt chunk in two halves, so that one half computes while
+    # the other half's outputs are summed over the cards (pascal/prefill_overlap.py).
+    SGLANG_PASCAL_PREFILL_OVERLAP = EnvBool(False)
+    # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
+    # torch ones (kernels/ops/attention/qsa_select_blocks.py).
+    SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
+    # Lookup drafting (speculative/lookup_drafter.py): most tokens one verify step
+    # checks, all requests together. 0 is no cap.
+    SGLANG_SPEC_LOOKUP_ROWS = EnvInt(0)
+    # Tokens the MTP layer drafts in a step with nothing to copy, and the most
+    # running requests for which it does.
+    SGLANG_SPEC_LOOKUP_MTP_STEPS = EnvInt(1)
+    SGLANG_SPEC_LOOKUP_MTP_CHATS = EnvInt(1)
 
     # ===================================================================
     # Tool calling and native web search

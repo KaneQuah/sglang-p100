@@ -237,7 +237,17 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
         from sglang.srt.pascal.draft_head import draft_head
 
-        self.lm_head = draft_head(target_lm_head)
+        tp_group = get_parallel().tp_group
+        spec = get_spec()
+        cut = draft_head(
+            target_lm_head,
+            tp_group=tp_group,
+            greedy=spec.speculative_eagle_topk in (None, 1)
+            and not spec.speculative_use_rejection_sampling,
+        )
+        self.lm_head = target_lm_head if cut is None else cut
+        if cut is not None and tp_group.world_size > 1:
+            self.logits_processor = LogitsProcessor(self.config, skip_all_gather=True)
 
     @torch.no_grad()
     def forward(

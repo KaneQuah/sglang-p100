@@ -316,6 +316,7 @@ _register_op(
 )
 # Same contract as gemm.dual_gemm_swiglu; a separate op because the registry holds one spec per (op, backend).
 _register_op("gemm.quack_swiglu_gemm", KernelBackend.CUTE_DSL, capabilities=_SM120)
+_register_op("gemm.q8_gemm_half", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op(
     "gemm.dual_gemm_swiglu_fp8",
     KernelBackend.CUTE_DSL,
