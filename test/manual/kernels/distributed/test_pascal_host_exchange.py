@@ -18,7 +18,7 @@ def _pattern(rank, step, rows):
 
 
 def _receive(ex, rows):
-    return ex.receive(rows=[rows], width=2048, dtype=torch.float16)[0]
+    return ex.receive(ex.reserve(rows=[rows], width=2048, dtype=torch.float16))[0]
 
 
 def _timed(fn, n=20):

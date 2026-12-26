@@ -5,6 +5,11 @@ Each card has a ring of blocks it writes and the peer reads. The cards order the
 with stream memory operations on two counters a block: `full` (writer) and `read` (reader). A block
 is written again only once the peer has read it, so a tensor may be larger than the ring.
 
+An allocation that finds the card full makes torch wait for all work queued on it. A send that
+overruns the ring ends only once the peer has queued its receive, so if both cards allocate between
+such a send and its receive, neither ever gets there. Hence: no allocation while more than
+RING_BYTES are sent and not yet received.
+
 The scheme, swapping prompt rows beside the computation, is the one Project Neo
 (github.com/JahadTK/Project-Neo, duo.cu) uses between two P100s; the code is new.
 """
@@ -22,6 +27,7 @@ from sglang.srt.distributed.device_communicators import pascal_host_ar
 
 _BLOCKS = 32
 _BLOCK_BYTES = 1 << 19  # small enough that the peer's copy starts early
+RING_BYTES = _BLOCKS * _BLOCK_BYTES
 _COUNTER_STRIDE = 64  # a host cache line each
 _COUNTERS = 4096  # bytes before a card's blocks: `full` counters, then `read` counters
 _WAIT_GEQ = 0  # CU_STREAM_WAIT_VALUE_GEQ
@@ -62,7 +68,7 @@ class HostExchange:
     k-th receive, of the same size."""
 
     def __init__(self, *, group: ProcessGroup, rank: int, device: torch.device):
-        ring = _COUNTERS + _BLOCKS * _BLOCK_BYTES
+        ring = _COUNTERS + RING_BYTES
         self._mm = pascal_host_ar._map_shared(group=group, rank=rank, nbytes=2 * ring)
         self._host = ctypes.addressof(ctypes.c_char.from_buffer(self._mm))
         with torch.cuda.device(device):
@@ -95,15 +101,25 @@ class HostExchange:
             _check(cuda.cuStreamWriteValue32_v2(handle, full, uses + 1, 0))
             self._num_sent += 1
 
-    def receive(
+    def reserve(
         self, *, rows: list[int], width: int, dtype: torch.dtype
-    ) -> list[Arriving]:
-        """The peer's next len(rows) sends, [n, width] each, side by side in one tensor."""
-        cuda, stream = _cuda(), self._receive_stream
-        with torch.cuda.stream(stream):
+    ) -> list[torch.Tensor]:
+        """Room for `receive`: [n, width] each, side by side in one tensor."""
+        with torch.cuda.stream(self._receive_stream):
             x = torch.empty((sum(rows), width), dtype=dtype, device=self._device)
+        return list(x.split(rows))
+
+    def receive(
+        self, parts: list[torch.Tensor], *, after: Optional[torch.cuda.Stream] = None
+    ) -> list[Arriving]:
+        """The peer's next len(parts) sends, into `parts`. Allocates nothing. `after`: the
+        stream `parts` were allocated on, when they do not come from `reserve`."""
+        cuda, stream = _cuda(), self._receive_stream
+        if after is not None:
+            stream.wait_stream(after)
         arriving = []
-        for part in x.split(rows):
+        for part in parts:
+            assert part.is_contiguous()
             self._receive_into(part, cuda=cuda, handle=stream.cuda_stream)
             arriving.append(Arriving(part, stream.record_event()))
         return arriving

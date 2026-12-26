@@ -21,6 +21,7 @@ from sglang.srt.eplb.expert_distribution import (
 )
 from sglang.srt.pascal import gdn_step
 from sglang.srt.pascal.host_exchange import (
+    RING_BYTES,
     Arriving,
     HostExchange,
     get_host_exchange,
@@ -45,6 +46,8 @@ def takes(*, model, rows: int, forward_batch: ForwardBatch) -> bool:
     return (
         envs.SGLANG_PASCAL_PREFILL_OVERLAP.get()
         and rows >= MIN_ROWS
+        # mix() allocates between its sends
+        and _cut(rows, 2)[0] * layer.hidden_size * 2 <= RING_BYTES
         and parallel.tp_size == 2
         and parallel.attn_tp_size == 2
         and parallel.attn_dp_size == 1
@@ -73,6 +76,7 @@ class _Rows:
     """Which rows of a chunk this card keeps, and the cuts of its own and the peer's."""
 
     def __init__(self, *, total: int, rank: int):
+        self.total = total
         halves = _cut(total, 2)
         self._rank = rank
         self.own, self.peer = (_cut(halves[r], _PARTS) for r in (rank, 1 - rank))
@@ -116,19 +120,21 @@ class _Block:
             self._exchange.send(x)
             mixed.append(x)
             self._residuals.append(residuals)
-        arriving = self._exchange.receive(
+        room = self._exchange.reserve(
             rows=self._rows.peer, width=mixed[0].shape[1], dtype=mixed[0].dtype
         )
-        return mixed, arriving
+        return mixed, self._exchange.receive(room)
 
     def send(self, output: torch.Tensor) -> list[Arriving]:
         """Hands over this card's share of the output for the peer's rows; returns the peer's
         share for this card's."""
-        for part in output.contiguous().split(self._rows.peer):
-            self._exchange.send(part)
-        return self._exchange.receive(
+        output = output.contiguous()
+        room = self._exchange.reserve(
             rows=self._rows.own, width=output.shape[1], dtype=output.dtype
         )
+        for part in output.split(self._rows.peer):
+            self._exchange.send(part)
+        return self._exchange.receive(room)
 
     def owed(self, output: torch.Tensor, arriving: list[Arriving]) -> list[_Part]:
         return [
@@ -176,12 +182,18 @@ def _all_streams(
     *, parts: list[_Part], rows: _Rows, exchange: HostExchange
 ) -> torch.Tensor:
     own = [part.streams().contiguous() for part in parts]
+    # These sends overrun the ring: nothing may be allocated until the receive is queued.
+    whole = own[0].new_empty((rows.total, own[0].shape[1]))
     for x in own:
         exchange.send(x)
     arriving = exchange.receive(
-        rows=rows.peer, width=own[0].shape[1], dtype=own[0].dtype
+        list(whole[rows.peer_span].split(rows.peer)), after=torch.cuda.current_stream()
     )
-    return torch.cat(rows.in_order(own=own, peer=[x.get() for x in arriving]))
+    for target, x in zip(whole[rows.own_span].split(rows.own), own):
+        target.copy_(x)
+    for x in arriving:
+        x.get()
+    return whole
 
 
 def _own_parts(streams: torch.Tensor, rows: _Rows) -> list[_Part]:
