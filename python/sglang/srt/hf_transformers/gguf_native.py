@@ -103,6 +103,37 @@ def has_native_gguf_support(gguf_path: str) -> bool:
     return arch == "dflash" and is_plain_dflash_gguf(gguf_path)
 
 
+def check_gguf_config_readable(gguf_path: str) -> None:
+    """Refuse files whose metadata transformers misreads into a wrong config.
+
+    transformers takes a Mixtral file (architecture ``llama`` with an expert
+    count) for a dense Llama, reads the wrong part of GPT-OSS's rope fields, and
+    drops rope scaling (Gemma 3 4B and larger; Llama 3.1 and later store it as a
+    ``rope_freqs`` tensor), after which the model runs but answers badly.
+    """
+    from gguf import GGUFReader
+
+    arch = read_gguf_architecture(gguf_path)
+    reader = GGUFReader(gguf_path)
+
+    def value(key):
+        field = reader.fields.get(f"{arch}.{key}")
+        return None if field is None else field.contents()
+
+    if arch == "gpt-oss" or (arch == "llama" and value("expert_count")):
+        reason = "its mixture-of-experts settings"
+    elif value("rope.scaling.type") not in (None, "none") or any(
+        t.name == "rope_freqs.weight" for t in reader.tensors
+    ):
+        reason = "its rope scaling"
+    else:
+        return
+    raise RuntimeError(
+        f"Cannot read {reason} from the {arch!r} GGUF file. Place the original "
+        "model's config.json and tokenizer files next to the .gguf file."
+    )
+
+
 def build_gguf_config(gguf_path: str) -> PretrainedConfig:
     arch, _, is_lilicorr = _read_gguf_metadata(gguf_path)
     if is_lilicorr:

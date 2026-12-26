@@ -201,6 +201,39 @@ class TestHeldRowAdmission(CustomTestCase):
                         )
                 self.assertEqual(built.exception.args[0], ["first", "third"])
 
+    def test_mixed_chunk_on_a_page_grid_keeps_its_prompt_share(self):
+        """Admission used to raise NameError here: Qwen4 (prompt cuts on pages)
+        with --enable-mixed-chunk, a prompt arriving while a chat is writing. The
+        writing rows ride on top of the chunk, or it would round down by a page."""
+        built = {}
+
+        class Adder:
+            def __init__(self, *args, **kwargs):
+                built["max_prefill_tokens"], built["chunk"], built["rows"] = args[5:8]
+                raise _BatchBuilt
+
+        running = [_Req(holds_row=True, rid=rid) for rid in ("a", "b")]
+        s = self._scheduler(
+            running=running,
+            final_chunk=_Req(holds_row=True, rid="prompt", input_len=4),
+            waiting=[],
+            adder_class=Adder,
+        )
+        s.is_mixed_chunk = True
+        s.chunk_cut_grid = 64
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            self.assertRaises(_BatchBuilt),
+        ):
+            s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None,
+                running_batch=ScheduleBatch(reqs=running),
+            )
+        self.assertEqual(
+            built,
+            {"max_prefill_tokens": (1 << 20) + 2, "chunk": 8192 + 2, "rows": 2},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1460,6 +1460,24 @@ class FusedMoE(torch.nn.Module):
 
         return False
 
+    def load_gguf_expert_bias(self, loaded_weight: torch.Tensor, shard_id: str) -> None:
+        """Load a [num_experts, features] GGUF bias of the gate (w1), up (w3) or
+        down (w2) projections of every expert."""
+        start = self.moe_ep_rank * self.num_local_experts
+        loaded_weight = loaded_weight[start : start + self.num_local_experts]
+        if shard_id == "w2":
+            # The ranks' outputs are summed, so only one of them adds the bias.
+            if self.moe_tp_rank == 0:
+                self.w2_weight_bias.data.copy_(loaded_weight)
+            else:
+                self.w2_weight_bias.data.zero_()
+            return
+        size = self.w13_weight_bias.shape[1] // 2
+        offset = 0 if shard_id == "w1" else size
+        self.w13_weight_bias.data[:, offset : offset + size].copy_(
+            loaded_weight.narrow(1, self.moe_tp_rank * size, size)
+        )
+
     def _weight_loader_impl(
         self,
         param: torch.nn.Parameter,

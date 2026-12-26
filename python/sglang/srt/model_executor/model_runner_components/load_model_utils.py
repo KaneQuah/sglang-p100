@@ -121,16 +121,24 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
     startup_weight_load: Any | None = None
 
 
-def legacy_gpu_dtype(device: str) -> torch.dtype | None:
+def legacy_gpu_dtype(
+    device: str, configured: torch.dtype | None = None
+) -> torch.dtype | None:
     """float16 on a CUDA device below sm80, which lacks bfloat16; None where the
-    model keeps its configured dtype."""
+    model keeps its configured dtype.
+
+    An explicit float32 stays: ``--dtype auto`` never resolves to it, and models
+    whose activations can exceed the float16 range (GPT-OSS, Gemma 3) need it.
+    """
     if device == "cuda" and torch.cuda.get_device_capability()[0] < 8:
-        return torch.float16
+        return None if configured == torch.float32 else torch.float16
     return None
 
 
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
-    if legacy_gpu_dtype("cuda") is not None:
+    if legacy_gpu_dtype("cuda") is None:
+        return
+    if legacy_gpu_dtype("cuda", model_config.dtype) is not None:
         logger.info(
             "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
         )
@@ -139,10 +147,10 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
         # the per-runner truth is model_config.dtype, this is the record.
         get_context().override("ModelRunner._sm80_dtype_fallback", dtype="float16")
         model_config.dtype = torch.float16
-        from sglang.srt.pascal import is_pascal
+    from sglang.srt.pascal import is_pascal
 
-        if torch.cuda.get_device_capability()[1] < 5 and not is_pascal():
-            raise RuntimeError("SGLang only supports sm75 and above.")
+    if torch.cuda.get_device_capability()[1] < 5 and not is_pascal():
+        raise RuntimeError("SGLang only supports sm75 and above.")
 
 
 def maybe_trigger_remote_instance_nccl_send_group(

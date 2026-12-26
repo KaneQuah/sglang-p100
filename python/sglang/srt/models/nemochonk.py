@@ -460,7 +460,8 @@ class NemoChonkMoE(nn.Module):
             both = torch.cat([routed, shared], dim=-1)
             both = tensor_model_parallel_all_reduce(both)
             routed, shared = both.split([routed.shape[-1], shared.shape[-1]], dim=-1)
-        return shared + self.latent_up(self.routed_norm(routed))[0]
+        # In FP32, like the streams it is written to: the sum can leave FP16's range.
+        return shared.float() + self.latent_up(self.routed_norm(routed))[0].float()
 
 
 # ---------------------------------------------------------------------------

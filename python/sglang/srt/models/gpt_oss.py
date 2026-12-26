@@ -76,6 +76,7 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
 )
+from sglang.srt.pascal import is_pascal
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -120,6 +121,17 @@ logger = logging.getLogger(__name__)
 # SGLang assumes exclusive
 def get_attention_sliding_window_size(config):
     return config.sliding_window - 1
+
+
+def _is_gguf(quant_config: Optional[QuantizationConfig]) -> bool:
+    return quant_config is not None and quant_config.get_name() == "gguf"
+
+
+def _params_dtype(
+    config: GptOssConfig, quant_config: Optional[QuantizationConfig]
+) -> torch.dtype:
+    # config.dtype describes the safetensors; a GGUF file runs in the served dtype.
+    return torch.get_default_dtype() if _is_gguf(quant_config) else config.dtype
 
 
 class TinyGemmLinear(ReplicatedLinear):
@@ -206,7 +218,9 @@ class GptOssSparseMoeBlock(nn.Module):
         self.hidden_size = config.hidden_size
         self.activation = config.hidden_act
         self.gemm1_alpha = getattr(config, "hidden_act_alpha", 1.702)
-        self.gemm1_clamp_limit = config.swiglu_limit
+        # A config built from GGUF metadata has no swiglu_limit; 7.0 is the value
+        # HF's GptOssExperts hardcodes.
+        self.gemm1_clamp_limit = getattr(config, "swiglu_limit", 7.0)
 
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
@@ -223,7 +237,8 @@ class GptOssSparseMoeBlock(nn.Module):
             )
             extra_kwargs = {
                 # for moe gate_up_proj and down_proj and their bias loading
-                "use_weight_loader_fused": quant_config_name != "mxfp4"
+                # (GGUF files hold gate and up as separate per-expert blocks)
+                "use_weight_loader_fused": quant_config_name not in ("mxfp4", "gguf")
             }
 
         self.experts = experts_type(
@@ -261,7 +276,7 @@ class GptOssSparseMoeBlock(nn.Module):
             bias=True,
             quant_config=None,
             prefix=add_prefix("gate", prefix),
-            params_dtype=config.dtype,
+            params_dtype=_params_dtype(config, quant_config),
         )
 
     def forward(
@@ -426,7 +441,12 @@ class GptOssAttention(nn.Module):
         # Choose dtype of sinks based on attention backend: trtllm_mha requires float32,
         # others can use bfloat16
         attn_backend = get_exec().kernel.attention_backend
-        sinks_dtype = torch.float32 if attn_backend == "trtllm_mha" else torch.bfloat16
+        # (and Pascal has no bfloat16)
+        sinks_dtype = (
+            torch.float32
+            if attn_backend == "trtllm_mha" or is_pascal()
+            else torch.bfloat16
+        )
         self.sinks = nn.Parameter(
             torch.empty(self.num_heads, dtype=sinks_dtype), requires_grad=False
         )
@@ -540,7 +560,9 @@ class GptOssDecoderLayer(nn.Module):
             prefix=add_prefix("self_attn", prefix),
             sliding_window_size=self.sliding_window_size,
             layer_type=config.layer_types[layer_id],
-            params_dtype=config.dtype,
+            params_dtype=_params_dtype(config, quant_config),
+            # Every other checkpoint keeps the attention projections unquantized.
+            quant_config=quant_config if _is_gguf(quant_config) else None,
         )
 
         self.layer_id = layer_id
@@ -903,6 +925,8 @@ class GptOssForCausalLM(nn.Module):
                 is_nextn=is_nextn,
                 weight_name_mapping=weight_name_mapping,
             )
+        elif quant_config_name == "gguf":
+            self._load_weights_gguf(weights)
         else:
             self._load_normal_weights(
                 weights, is_nextn=is_nextn, weight_name_mapping=weight_name_mapping
@@ -921,6 +945,56 @@ class GptOssForCausalLM(nn.Module):
             or not hasattr(self.model, "start_layer")
             or self.model.start_layer <= layer_id < self.model.end_layer
         )
+
+    def _load_weights_gguf(self, weights):
+        """Load the stream of ``gpt_oss_gguf_weights``.
+
+        One tensor at a time: ``_load_normal_weights`` collects the whole
+        checkpoint first, which for 20B is over 20 GB of host RAM per rank.
+        """
+        params_dict = dict(self.named_parameters())
+        expert_shards = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+        for name, loaded_weight in weights:
+            if not self._is_on_this_pp_rank(name):
+                continue
+            prefix, is_expert, rest = name.partition(".mlp.experts.")
+            if is_expert and rest.endswith("_bias"):
+                shard_id = expert_shards[rest.removesuffix("_bias")]
+                self.get_submodule(f"{prefix}.mlp.experts").load_gguf_expert_bias(
+                    loaded_weight, shard_id
+                )
+            elif is_expert:
+                expert_id, proj, suffix = rest.split(".")
+                shard_id = expert_shards[proj]
+                fused = "w2" if shard_id == "w2" else "w13"
+                target = f"{prefix}.mlp.experts.{fused}_{suffix}"
+                param = params_dict[target]
+                param.weight_loader(
+                    param,
+                    loaded_weight,
+                    target,
+                    shard_id=shard_id,
+                    expert_id=int(expert_id),
+                )
+            elif name.endswith(".sinks"):
+                param = params_dict[name]
+                projection = unwrap_lora_layer(
+                    self.get_submodule(name.rpartition(".")[0]).qkv_proj
+                )
+                tp_rank, _ = get_group_rank_size(projection.tp_group)
+                start = tp_rank * param.numel()
+                param.data.copy_(loaded_weight[start : start + param.numel()])
+            else:
+                for shard in ("q", "k", "v"):
+                    if f".{shard}_proj." in name:
+                        param = params_dict[name.replace(f"{shard}_proj", "qkv_proj")]
+                        param.weight_loader(param, loaded_weight, shard)
+                        break
+                else:
+                    param = params_dict[name]
+                    getattr(param, "weight_loader", default_weight_loader)(
+                        param, loaded_weight
+                    )
 
     def _load_weights_mxfp4(self, weights, is_nextn, weight_name_mapping):
         normal_weights = []

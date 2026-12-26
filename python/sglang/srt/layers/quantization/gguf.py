@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import functools
-import os
 import logging
+import os
 import warnings
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -300,6 +300,70 @@ def _pascal_moe_by_expert(x, w1, w2, topk_weights, topk_ids, qtype1, qtype2, act
     w = topk_weights.masked_fill(topk_ids < 0, 0).to(routed.dtype).unsqueeze(-1)
     torch.sum(routed * w, dim=1, out=out)
     return out
+
+
+def _swiglu_clamped(
+    x: torch.Tensor, alpha: float, limit: Optional[float]
+) -> torch.Tensor:
+    """GPT-OSS's gated activation on [gate | up] rows."""
+    gate, up = x.chunk(2, dim=-1)
+    if limit is not None:
+        gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def fused_moe_gguf_gpt_oss(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    bias1: torch.Tensor,
+    bias2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    qweight_type: int,
+    qweight_type2: int,
+    alpha: float,
+    limit: Optional[float],
+) -> torch.Tensor:
+    """GGUF experts with biases and a clamped SwiGLU; ids < 0 contribute zero."""
+    num_tokens, top_k = topk_ids.shape
+    flat = topk_ids.reshape(-1)
+
+    if (
+        _is_cuda
+        and 0 < num_tokens <= 64
+        and qweight_type in MMVQ_QUANT_TYPES
+        and qweight_type2 in MMVQ_QUANT_TYPES
+    ):
+        ids = topk_ids.clamp_min(-1).to(torch.int32).contiguous()
+        safe = flat.clamp_min(0)
+        h = ggml_moe_a8_vec(
+            x.contiguous(), w1, ids, top_k, qweight_type, w1.shape[1], num_tokens
+        )
+        h = _swiglu_clamped(h.float() + bias1[safe], alpha, limit).to(x.dtype)
+        routed = ggml_moe_a8_vec(
+            h, w2, ids, 1, qweight_type2, w2.shape[1], num_tokens * top_k
+        )
+        routed = routed.float() + bias2[safe]
+    else:
+        # One matmul per routed expert over the tokens it received.
+        order = torch.argsort(flat, stable=True)
+        experts, counts = torch.unique_consecutive(flat[order], return_counts=True)
+        routed = torch.zeros(
+            flat.numel(), x.shape[1], dtype=torch.float32, device=x.device
+        )
+        start = 0
+        for e, n in zip(experts.tolist(), counts.tolist()):
+            rows = order[start : start + n]
+            start += n
+            if e < 0:
+                continue
+            h = fused_mul_mat_gguf(x[rows // top_k], w1[e], qweight_type)
+            h = _swiglu_clamped(h.float() + bias1[e], alpha, limit).to(x.dtype)
+            out = fused_mul_mat_gguf(h, w2[e], qweight_type2)
+            routed[rows] = out.float() + bias2[e]
+    weights = topk_weights.masked_fill(topk_ids < 0, 0).float().unsqueeze(-1)
+    return (routed.view(num_tokens, top_k, -1) * weights).sum(dim=1).to(x.dtype)
 
 
 def fused_moe_gguf(
@@ -789,6 +853,17 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
 
+        if extra_weight_attrs.get("with_bias"):
+            for name, features in (
+                ("w13_weight_bias", 2 * intermediate_size_per_partition),
+                ("w2_weight_bias", hidden_size),
+            ):
+                bias = Parameter(
+                    torch.zeros(num_experts, features, dtype=torch.float32),
+                    requires_grad=False,
+                )
+                layer.register_parameter(name, bias)
+
     def process_weights_after_loading(self, layer: torch.nn.Module):
         # Per-expert GGUF blocks are collected in data_container while loading;
         # stack them into the packed [experts, rows, bytes] tensors the kernels read.
@@ -868,6 +943,27 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         topk_output = dispatch_output.topk_output
 
         topk_weights, topk_ids, _ = topk_output
+        gemm1_alpha = moe_runner_config.gemm1_alpha
+        if gemm1_alpha is not None or hasattr(layer, "w13_weight_bias"):
+            if gemm1_alpha is None or not hasattr(layer, "w13_weight_bias"):
+                raise NotImplementedError(
+                    "GGUF experts support biases and the clamped SwiGLU only together (GPT-OSS)."
+                )
+            return StandardCombineInput(
+                hidden_states=fused_moe_gguf_gpt_oss(
+                    x=x,
+                    w1=layer.w13_qweight,
+                    w2=layer.w2_qweight,
+                    bias1=layer.w13_weight_bias,
+                    bias2=layer.w2_weight_bias,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    qweight_type=layer.w13_qweight_type.weight_type,
+                    qweight_type2=layer.w2_qweight_type.weight_type,
+                    alpha=gemm1_alpha,
+                    limit=moe_runner_config.gemm1_clamp_limit,
+                )
+            )
         w1, w2, staged = layer.w13_qweight, layer.w2_qweight, None
         if getattr(layer, "_pascal_host_experts", False):
             from sglang.srt.pascal.host_experts import staged_experts

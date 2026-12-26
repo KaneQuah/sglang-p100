@@ -68,6 +68,41 @@ cards on CPU root ports. `SGLANG_QWEN4_GGUF_HOST_EMBED=1` keeps the IQ4_NL
 token table in pinned host RAM too (UVA gather): KV grows from 48.5k to 96.6k
 tokens at the same speed.
 
+### Older model families
+
+These GGUF families load with the weights of the original checkpoint: checked on CPU with tiny random
+Q8_0 models, whole and split for two cards. Of the families in the table, only Llama has run on P100s
+(below).
+
+| Family | Before | `config.json` + tokenizer next to the `.gguf` |
+|---|---|---|
+| Llama, Granite | ran on scrambled query/key heads | needed for Llama 3.1+ and Granite |
+| Mistral | refused with a `config.json`, scrambled without | optional |
+| Mixtral, Qwen2-MoE | refused | needed for Mixtral |
+| Gemma 1, 2 | norms off by one | needed for Gemma 1 |
+| Gemma 3 (text) | refused | needed for 4B and larger; the vision tower is not loaded |
+| GPT-OSS | refused | needed |
+
+Start from `--load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1`. GPT-OSS and Gemma 3
+can exceed the fp16 range, so give them `--dtype float32`: the quantized weights stay packed, while
+activations, KV cache, embedding and (for GPT-OSS) LM head take twice the memory. GPT-OSS experts are
+converted from MXFP4 to Q8_0 without loss while loading, which makes 20B about 20 GB, so it needs two cards;
+120B does not fit.
+
+Run on 2x P100 16GB (commit cdc6e20f, fp16, `--tp 2`, 8k context, about 1,000 tokens in and 256 out, prompt
+cache cleared, mean of 3 runs):
+
+| Model | Write, 1 chat | Write, 4 chats total | Read, 1 chat | Right answers |
+|---|---|---|---|---|
+| Qwen3 8B Q8_0 GGUF | 84 tok/s | 133 tok/s | 697 tok/s | 5 of 5 |
+| Llama 3.1 8B Instruct Q8_0 GGUF | 89 tok/s | 133 tok/s | 733 tok/s | 5 of 5 |
+| Llama 3.1 8B Instruct safetensors | 49 tok/s | 80 tok/s | 753 tok/s | 4 of 5 |
+
+The two Llama versions gave the same text on four of the five questions; on the fifth the safetensors run
+made an arithmetic slip. Five questions are a smoke test, not an accuracy benchmark. These runs kept the
+prefill CUDA graph, which took 2 to 6 minutes of each start and 1.1 to 1.3 GB per card;
+`--disable-prefill-cuda-graph` skips it.
+
 MTP drafting (the GGUF's `blk.40` NextN layer) adds:
 
 ```bash

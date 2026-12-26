@@ -53,7 +53,11 @@ from .common import (
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
 )
-from .gguf_native import build_gguf_config, has_native_gguf_support
+from .gguf_native import (
+    build_gguf_config,
+    check_gguf_config_readable,
+    has_native_gguf_support,
+)
 from .mistral_utils import is_mistral_model, load_mistral_config
 
 # The base and revision that get_config read for each Kev LoRA checkpoint, which
@@ -425,6 +429,7 @@ def get_config(
                 config.update(model_override_args)
             return config
         if not gguf_has_sidecar_config:
+            check_gguf_config_readable(model)
             kwargs["gguf_file"] = model
         model = Path(model).parent
         # Skip auto-resolution for GGUF: the name-based Mistral heuristic
@@ -471,6 +476,17 @@ def get_config(
         config = copy.deepcopy(base.text_config)
         _set_architectures(config, "Qwen3_5ForCausalLM")
         POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
+
+    if gguf_has_sidecar_config and config.model_type == "gemma3":
+        # llama.cpp keeps the vision tower in a separate mmproj file, so the
+        # model file of a multimodal Gemma 3 is its language model.
+        config = config.text_config
+        _set_architectures(config, "Gemma3ForCausalLM")
+
+    if gguf_has_sidecar_config and getattr(config, "quantization_config", None):
+        # It describes the safetensors the config.json came with (mxfp4 for
+        # GPT-OSS), not the GGUF file being loaded.
+        del config.quantization_config
 
     if model_override_args:
         if isinstance(config, DeepseekV41Config):
