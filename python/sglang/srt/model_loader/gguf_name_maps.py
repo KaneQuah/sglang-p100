@@ -29,6 +29,10 @@ from typing import Callable, Dict, Iterable, Iterator, Tuple
 import torch
 from transformers import PretrainedConfig
 
+from sglang.srt.model_loader.nemochonk_gguf import (
+    build_nemochonk_name_map,
+    nemochonk_gguf_weights,
+)
 from sglang.srt.model_loader.qwen35_gguf import build_qwen35_name_map, qwen35_gguf_weights
 from sglang.srt.model_loader.qwen4exp_gguf import build_qwen4exp_name_map, qwen4exp_gguf_weights
 
@@ -73,6 +77,7 @@ def build_muse_glimmer_name_map(config: PretrainedConfig) -> Dict[str, str]:
 # llama.cpp spells the arch "muse-glimmer" while the HF config says "muse_glimmer".
 GGUF_HF_NAME_MAP_BUILDERS: Dict[str, Callable[[PretrainedConfig], Dict[str, str]]] = {
     "muse_glimmer": build_muse_glimmer_name_map,
+    "nemochonk": build_nemochonk_name_map,
     "qwen3_5_text": build_qwen35_name_map,
     "qwen4_exp": build_qwen4exp_name_map,
 }
@@ -83,6 +88,7 @@ GGUF_WEIGHT_TRANSFORMS: Dict[
     str,
     Callable[[PretrainedConfig, Iterable[Tuple[str, torch.Tensor]]], Iterator[Tuple[str, torch.Tensor]]],
 ] = {
+    "nemochonk": nemochonk_gguf_weights,
     "qwen3_5_text": qwen35_gguf_weights,
     "qwen4_exp": qwen4exp_gguf_weights,
 }

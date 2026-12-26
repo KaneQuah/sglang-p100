@@ -82,6 +82,29 @@ llama.cpp normalizes `nextn.hnorm` per hc stream; that is the default for GGUF
 8 requests x 2 verify tokens = 16 rows, the widest the GGUF mat-vec kernels
 take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 
+### NemoChonk (Mistral 5 Nano, 95B-A7B)
+
+Text only, from a llama.cpp GGUF whose tensors use the legacy, K-quant or IQ types. MXFP4 tensors (the Q3_K_XL file)
+are not supported. **Not yet run on a P100:** loading and the model's maths are checked on a CPU against a
+transcription of llama.cpp's graph (`test/registered/unit/models/test_nemochonk.py`); speed and memory are not measured.
+
+```bash
+# IQ3_XXS (37 GB) on 2 cards: the weights without the token table are 33.0 GiB, so
+# some MoE layers have to live in system RAM. The layer list is an estimate.
+SGLANG_PASCAL_HOST_EXPERTS="3-5,7-9" NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
+  --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 \
+  --mem-fraction-static 0.90 --chunked-prefill-size 4096 --max-mamba-cache-size 10
+```
+
+- The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
+- `--tp` is 1 or 2, without data, expert or pipeline parallelism.
+- The token table (1.6 GB as fp16) always stays in pinned RAM.
+- MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
+- Experts run on the generic GGUF kernels; the fused Pascal ones cover gated SiLU experts only. Prompts of more than
+  64 tokens take one product per routed expert, which is slow with 512 experts.
+- No MTP drafting, HiCache or PD disaggregation.
+
 ## Neo kernels (optional, faster)
 
 [Project Neo](https://github.com/JahadTK/Project-Neo) (MIT, (c) 2026 JahadTK) is a P100 engine with fast CUDA kernels

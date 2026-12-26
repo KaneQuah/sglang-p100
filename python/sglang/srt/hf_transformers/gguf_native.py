@@ -41,6 +41,7 @@ from typing import Any, Callable, Dict, Optional
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig
+from sglang.srt.configs.nemochonk import NemoChonkConfig
 from sglang.srt.hf_transformers.dflash_gguf import (
     _extract_dflash_gguf_metadata,
     build_plain_dflash_gguf_config,
@@ -50,6 +51,7 @@ from sglang.srt.hf_transformers.lilicorr_gguf import build_lilicorr_gguf_config
 
 GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
     "muse-glimmer": MuseGlimmerConfig.from_gguf,
+    "nemochonk": NemoChonkConfig.from_gguf,
 }
 
 
@@ -127,6 +129,15 @@ _PRE_TOKENIZER_REGEX = {
     ),
     "gpt-4o": _GPT4O_SPLIT_REGEX,
     "llama4": _GPT4O_SPLIT_REGEX,
+    # LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3: digits in groups of 3 from the right
+    "tekken-num3": (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+        r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+        r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+        r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|"
+        r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ),
 }
 
 _GGML_TOKEN_TYPE_CONTROL = 3

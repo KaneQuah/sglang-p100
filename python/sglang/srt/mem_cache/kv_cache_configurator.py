@@ -3304,9 +3304,9 @@ class KVCacheConfigurator:
 
         sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
         if sdsa_head_dim is not None:
-            from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+            from sglang.srt.mem_cache.sdsa_kv_pool import sdsa_kv_pool_class
 
-            pool_class = SdsaTokenToKVPool
+            pool_class = sdsa_kv_pool_class(self.model_config.hf_config)
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool

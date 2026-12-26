@@ -79,6 +79,7 @@ from sglang.srt.configs.nano_nemotron_vl import (
     NemotronH_Nano_VL_V2_Config,
     NemotronH_Omni_Reasoning_V3_Config,
 )
+from sglang.srt.configs.nemochonk import NemoChonkConfig
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: F401  registers its layout
@@ -181,6 +182,7 @@ __all__ = [
     "MiniCPMV4_6VisionConfig",
     "MiniCPMV4_7Config",
     "NemotronLabsDiffusionConfig",
+    "NemoChonkConfig",
     "NemotronHConfig",
     "NemotronHPuzzleConfig",
     "NemotronH_Nano_VL_V2_Config",

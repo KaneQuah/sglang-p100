@@ -308,7 +308,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = text_config.gdp_num_householder
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
-        self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        self._init_kernels()
         # Scratch row of each verify batch row (request slot i owns row i).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -316,6 +316,9 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
         )
         self.track_plan: Optional[GDPTrackPlan] = None
+
+    def _init_kernels(self) -> None:
+        self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -384,7 +387,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
+        out = self._decode(
             layer=layer,
             query=query,
             key=key,
@@ -422,9 +425,11 @@ class GDPAttnBackend(MambaAttnBackendBase):
 
         if plan is not None:
             # The conv window ending at each snapshot point, from raw inputs.
-            conv_states[plan.conv_dst] = mixed_qkv[
-                metadata.track_conv_indices
-            ].transpose(1, 2)
+            conv_states[plan.conv_dst] = (
+                mixed_qkv[metadata.track_conv_indices]
+                .transpose(1, 2)
+                .to(conv_states.dtype)
+            )
             if plan.pre_src is not None:
                 # T == 0: no extend token precedes the snapshot, so the window is
                 # the incoming one, read before causal_conv1d_fn updates it.
@@ -441,13 +446,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        alpha, beta = gdp_gates(
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            a=a,
-            b=b,
-            num_householder=self.num_householder,
-        )
+        alpha, beta = self._gates(layer, a, b)
         if plan is not None and plan.pre_src is not None:
             ssm_states[plan.pre_dst] = ssm_states[plan.pre_src]
         if plan is None or plan.first_tokens is None:
@@ -468,6 +467,18 @@ class GDPAttnBackend(MambaAttnBackendBase):
         if plan is not None and plan.post_src is not None:
             ssm_states[plan.post_dst] = ssm_states[plan.post_src]
         return out.unsqueeze(0)
+
+    def _gates(
+        self, layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The decay and beta in the form this backend's ``_prefill`` takes."""
+        return gdp_gates(
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            a=a,
+            b=b,
+            num_householder=self.num_householder,
+        )
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
         metadata = self.forward_metadata
@@ -508,6 +519,9 @@ class GDPAttnBackend(MambaAttnBackendBase):
             scratch_rows=scratch_rows,
             num_draft_tokens=num_draft_tokens,
         )
+
+    def _decode(self, **kwargs) -> torch.Tensor:
+        return gdp_decode_flashinfer(**kwargs)
 
     def _prefill(
         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
