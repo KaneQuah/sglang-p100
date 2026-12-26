@@ -3390,6 +3390,12 @@ class GGUFModelLoader(BaseModelLoader):
             model_type = "gemma4"
         elif model_type == "qwen3_moe":
             model_type = "qwen3moe"
+        elif model_type == "qwen2_moe":
+            model_type = "qwen2moe"
+        elif model_type == "mistral":
+            model_type = "llama"  # llama.cpp has no separate Mistral architecture
+        elif model_type == "gemma3_text":
+            model_type = "gemma3"
         arch = None
         for key, value in gguf.MODEL_ARCH_NAMES.items():
             if value == model_type:
@@ -3399,9 +3405,10 @@ class GGUFModelLoader(BaseModelLoader):
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)
-        dummy_config = config
+        # from_config() records an attention implementation on the config it is
+        # given, which SGLang's own Gemma 3 classes then refuse.
+        dummy_config = copy.deepcopy(config)
         if model_type == "gemma4":
-            dummy_config = copy.deepcopy(config)
             # SGLang keeps K/V projections in shared-KV layers.
             dummy_config.num_kv_shared_layers = 0
         with torch.device("meta"):

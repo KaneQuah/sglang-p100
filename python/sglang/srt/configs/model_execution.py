@@ -163,7 +163,7 @@ def resolve_role_shared_experts(
     )
     # The runner builds the model in the dtype this device supports; its quant
     # config is validated against that dtype, so resolve with the same one.
-    runner_dtype = legacy_gpu_dtype(get_device().device)
+    runner_dtype = legacy_gpu_dtype(get_device().device, model_config.dtype)
     if runner_dtype is not None:
         model_config = copy.copy(model_config)
         model_config.dtype = runner_dtype

@@ -1834,7 +1834,8 @@ def gguf_quant_weights_iterator(
         tensor_name = tensor.name
 
         # Check if this is a MoE expert weight (packed format)
-        is_moe_weight = any(
+        # (GPT-OSS expert biases, ``ffn_*_exps.bias``, go through the name map)
+        is_moe_weight = tensor_name.endswith(".weight") and any(
             pattern in tensor_name for pattern in MOE_WEIGHT_PATTERNS.keys()
         )
 
@@ -1871,7 +1872,8 @@ def gguf_quant_weights_iterator(
         tensor_name = tensor.name
 
         # Check if this is a MoE expert weight (packed format)
-        is_moe_weight = any(
+        # (GPT-OSS expert biases, ``ffn_*_exps.bias``, go through the name map)
+        is_moe_weight = tensor_name.endswith(".weight") and any(
             pattern in tensor_name for pattern in MOE_WEIGHT_PATTERNS.keys()
         )
 
