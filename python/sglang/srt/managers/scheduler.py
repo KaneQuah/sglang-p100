@@ -5456,7 +5456,7 @@ class Scheduler(
         if self.chunk_cut_grid > 1 and num_mixed_decode_tokens:
             # The adder takes the decode rows out of the chunk, which would round
             # every chunk of a mixed step down by a page: let them ride on top.
-            if chunked_prefill_size is not None and token_budget is None:
+            if chunked_prefill_size is not None:
                 chunked_prefill_size += num_mixed_decode_tokens
                 max_prefill_tokens += num_mixed_decode_tokens
 
