@@ -1973,6 +1973,41 @@ class TestMambaCheckpointGrid(MambaCheckpointGridFixtures, CustomTestCase):
             self._branching_seqlen(tree_page_size=32, full_hit_length=160), 128
         )
 
+    def test_resent_prompt_checkpoints_where_it_branches(self):
+        """A prompt resent after its shared prefix lost its state must checkpoint
+        where the prompts branch, not at its own end, which no other prompt
+        reaches; otherwise its siblings never share the prefix again."""
+        cache, allocator, req_to_token_pool = build_fixture(
+            self.cfg, mamba_cache_chunk_size=64
+        )
+        shared = list(range(1, 161))
+        prompts = [shared + [1000 + i] * 96 for i in range(2)]
+        for i, prompt in enumerate(prompts):
+            req = Req(
+                rid=f"resent-{i}",
+                origin_input_text="",
+                origin_input_ids=array("q"),
+                sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+            )
+            acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", prompt)),
+                    value=allocator.alloc(len(prompt)),
+                    mamba_value=req.kv.mamba_pool_idx.unsqueeze(0),
+                )
+            )
+        for prompt in prompts:
+            leaf = match_prefix(cache, prompt).last_device_node
+            cache.tree_core.set_component_device_value_raw(
+                leaf, ComponentType.MAMBA, None
+            )
+
+        result = match_prefix(cache, prompts[0])
+        self.assertEqual(result.device_prefix_len, 0)
+        self.assertEqual(result.full_kv_hit_length, 256)
+        self.assertEqual(result.mamba_branching_seqlen, 128)
+
 
 class TestMambaFinishedOvershootCheckpoint(
     MambaFinishedOvershootCheckpointFixtures, CustomTestCase

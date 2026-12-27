@@ -947,6 +947,31 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
+    # Pascal, 2 ranks without P2P: all-reduce small messages through mapped
+    # pinned host memory instead of NCCL (device_communicators/pascal_host_ar.py).
+    SGLANG_PASCAL_HOST_AR = EnvBool(False)
+    # Largest message on that path; measured break-even against NCCL in a graph.
+    SGLANG_PASCAL_HOST_AR_MAX_KB = EnvInt(64)
+    # A wait for the peer longer than this traps the kernel (CUDA error, not a hang).
+    SGLANG_PASCAL_HOST_AR_TIMEOUT_S = EnvFloat(120.0)
+    # Also run NCCL on a copy of every host all-reduce and count differing words.
+    SGLANG_PASCAL_HOST_AR_VERIFY = EnvBool(False)
+    # Token ids the MTP draft head scores on Pascal, from 0 up; 0 is the whole vocabulary
+    # (pascal/draft_head.py).
+    SGLANG_PASCAL_DRAFT_VOCAB = EnvInt(98304)
+    # Two cards: read a prompt chunk in two halves, so that one half computes while
+    # the other half's outputs are summed over the cards (pascal/prefill_overlap.py).
+    SGLANG_PASCAL_PREFILL_OVERLAP = EnvBool(False)
+    # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
+    # torch ones (kernels/ops/attention/qsa_select_blocks.py).
+    SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
+    # Lookup drafting (speculative/lookup_drafter.py): most tokens one verify step
+    # checks, all requests together. 0 is no cap.
+    SGLANG_SPEC_LOOKUP_ROWS = EnvInt(0)
+    # Tokens the MTP layer drafts in a step with nothing to copy, and the most
+    # running requests for which it does.
+    SGLANG_SPEC_LOOKUP_MTP_STEPS = EnvInt(1)
+    SGLANG_SPEC_LOOKUP_MTP_CHATS = EnvInt(1)
 
     # ===================================================================
     # Tool calling and native web search

@@ -1,4 +1,4 @@
-"""Qwen4's n-gram embedding layer of a verify step (up to 8 tokens a request) in one launch after its two
+"""Qwen4's n-gram embedding layer of a verify step (1-8 or 16 tokens a request) in one launch after its two
 projections: ``kernels/jit/csrc/mamba/ple_step_pascal.cuh``. ~225 us -> ~15 us for 2 tokens on a P100.
 
 ``SGLANG_PASCAL_PLE_STEP=0`` turns it off.
@@ -14,7 +14,7 @@ import torch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 _TYPES = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}
-MAX_W = 8
+WIDTHS = (*range(1, 9), 16)  # the kernel's cases
 
 
 @cache_once
@@ -49,7 +49,7 @@ def supported(ple, hidden: torch.Tensor, batch) -> bool:
         and hidden.dtype == torch.float16
         and hidden.dim() == 2
         and hidden.is_contiguous()
-        and 0 < batch.tokens_per_seq <= MAX_W
+        and batch.tokens_per_seq in WIDTHS
         and 0 < batch.processed_tokens == batch.physical_tokens == hidden.shape[0]
         and (ple.hc_count, ple.hidden_size, ple.conv_kernel_size, ple.short_conv_dilation) == (4, 2048, 4, 3)
         and ple.norm_key.eps == ple.norm_query.eps == ple.norm_conv.eps

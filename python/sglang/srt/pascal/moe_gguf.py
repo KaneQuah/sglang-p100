@@ -288,6 +288,36 @@ def _module_pf() -> Module:
     )
 
 
+@cache_once
+def _module_pf_half() -> Module:
+    return load_jit(
+        "gguf_moe_pf_half",
+        cuda_files=["moe/gguf_moe_pf_half.cuh"],
+        cuda_wrappers=[("run", "gguf_moe_pf_half_run")],
+    )
+
+
+_HALF_TILE = 64  # slots of one expert a block takes: 64 or 128
+_HALF_MIN_TOKENS = 128  # measured (test/manual/pascal_moe_pf_half_test.py)
+
+
+def _pf_half_takes(tokens: int, qtype1: int, t2: int) -> bool:
+    return tokens >= _HALF_MIN_TOKENS and qtype1 in (12, 13) and t2 in (12, 13, Q6R)
+
+
+def _prefill_half(x, w1, w2, wts, ids, qtype1: int, t2: int, out, bt: int) -> None:
+    """One chunk through gguf_moe_pf_half.cuh; writes out [T, N]."""
+    S, dev = ids.numel(), x.device
+    ints = torch.empty(2 * S + 1, dtype=torch.int32, device=dev)
+    tiles = torch.empty(((S + bt - 1) // bt + w1.shape[0], 4), dtype=torch.int32, device=dev)
+    scales = torch.empty((S, 2), dtype=torch.float32, device=dev)
+    h = torch.empty((S, w1.shape[1] // 2), dtype=torch.float16, device=dev)
+    y = torch.empty((S, w2.shape[1]), dtype=torch.float16, device=dev)
+    _module_pf_half().run(
+        x, w1, w2, ids, wts, ints[:S], ints[S : 2 * S], tiles, ints[2 * S :], scales, h, y, out, qtype1, t2, bt,
+    )
+
+
 def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
     if not pf_enabled() or x.dtype != torch.float16 or x.dim() != 2 or w1.dim() != 3:
         return False
@@ -329,6 +359,11 @@ def moe_gguf_prefill(x, w1, w2, topk_weights, topk_ids, qtype1: int, qtype2: int
         e_ = min(T, s + PF_MAX_CHUNK)
         n = e_ - s
         S = n * topk
+        if _pf_half_takes(n, qtype1, t2):
+            _prefill_half(
+                x[s:e_], w1, w2, wts[s:e_].contiguous(), ids[s:e_].contiguous(), qtype1, t2, out[s:e_], _HALF_TILE
+            )
+            continue
         bt = 64 if S >= int(os.environ.get("SGLANG_PASCAL_MOE_PF_BT64", "128")) * E else 32
         dev = x.device
         list_ = torch.empty(S, dtype=torch.int32, device=dev)

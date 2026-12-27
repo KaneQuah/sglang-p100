@@ -12,6 +12,9 @@ memory (SGLANG_PASCAL_PLE_MAILBOX=0: off). The thread spins while steps keep com
 The host node is a cuLaunchHostFunc callback (csrc/ple_host_gather.cpp), so CUDA graphs capture
 the whole sequence and decode replays it like any other kernel. The rows come from the page cache
 when hot and fault in from the SSD otherwise; nothing of the table is pinned or copied at load.
+
+Prompt chunks of text not read lately wait for ~16 random reads a token (~180 ms per 2,048 tokens, the
+cards idle). ``ReadAhead`` asks for the next chunk's pages while the current chunk is computed.
 """
 
 from __future__ import annotations
@@ -22,8 +25,10 @@ import logging
 import mmap
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Optional
 
+import numpy as np
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
@@ -193,3 +198,67 @@ class SsdRowGather:
             raise RuntimeError(f"cuLaunchHostFunc failed: {err}")
         self.dev[:n].copy_(self.out[:n], non_blocking=True)
         return self.dev[:n], self.arange[:n]
+
+
+class ReadAhead:
+    """Pages in the n-gram rows of the prompt chunk after the one being computed. Only a hint to the
+    kernel: a wrong or late guess costs disk reads, never correctness."""
+
+    def __init__(self, ngram, chunk_tokens: int):
+        table = ngram.ngram_embedding
+        self._table, self._vstart = table.host_table, table.ssd_vstart
+        self._multipliers = ngram.layer_multipliers.cpu().numpy()
+        self._sizes = ngram.ngram_heads_vocab_sizes.cpu().numpy()
+        self._offsets = ngram.ngram_heads_offsets.cpu().numpy()
+        self._ngram_size, self._heads = ngram.ngram_size, ngram.heads_per_ngram
+        self._eos, self._chunk_tokens = ngram.eos_token_id, chunk_tokens
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="ple-read-ahead")
+
+    def row_ids(self, tokens: np.ndarray) -> np.ndarray:
+        """[n, heads] global rows of tokens[ngram_size - 1 :], as Qwen4ExpNGramEmbedding hashes them."""
+        n = len(tokens) - (self._ngram_size - 1)
+        first = self._ngram_size - 1
+        mix = tokens[first:] * self._multipliers[0]
+        ended = np.zeros(n, dtype=bool)
+        blocks = []
+        for shift in range(1, self._ngram_size):
+            previous = tokens[first - shift : first - shift + n]
+            ended = ended | (previous == self._eos)
+            mix = mix ^ (np.where(ended, self._eos, previous) * self._multipliers[shift])
+            heads = slice((shift - 1) * self._heads, shift * self._heads)
+            blocks.append(mix[:, None] % self._sizes[heads] + self._offsets[heads])
+        return np.concatenate(blocks, axis=1)
+
+    def _read(self, tokens: np.ndarray) -> None:
+        ids = np.unique(self.row_ids(tokens))
+        # ctypes releases the GIL for the call
+        _lib().ple_host_read_ahead(
+            ctypes.c_void_p(ids.ctypes.data), ctypes.c_int64(len(ids)), ctypes.c_void_p(self._table.data_ptr()),
+            ctypes.c_int64(self._table.shape[0]), ctypes.c_int64(self._table.shape[1]), ctypes.c_int64(self._vstart),
+        )
+
+    def after_chunk(self, req, end: int) -> None:
+        """The chunk being computed ends at token ``end`` of ``req``: read ahead for the next one."""
+        prompt = req.origin_input_ids
+        start = end - (self._ngram_size - 1)
+        if start < 0 or end >= len(prompt):
+            return
+        tokens = np.asarray(prompt[start : end + self._chunk_tokens], dtype=np.int64)
+        self._pool.submit(self._read, tokens)
+
+
+def read_ahead_for(model: torch.nn.Module, chunk_tokens: Optional[int]) -> Optional[ReadAhead]:
+    """A ReadAhead for the model's n-gram table, or None when no table is read from SSD."""
+    from sglang.srt.models.qwen4_exp import Qwen4ExpGGUFHostEmbedding, Qwen4ExpNGramEmbedding
+
+    if not chunk_tokens or chunk_tokens < 0:
+        return None
+    for module in model.modules():
+        if (
+            isinstance(module, Qwen4ExpNGramEmbedding)
+            and isinstance(module.ngram_embedding, Qwen4ExpGGUFHostEmbedding)
+            and module.ngram_embedding.ssd_vstart is not None
+        ):
+            logger.info("PLE rows of the next prompt chunk are read ahead from SSD")
+            return ReadAhead(module, chunk_tokens)
+    return None

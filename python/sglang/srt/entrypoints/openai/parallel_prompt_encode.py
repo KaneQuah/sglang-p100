@@ -30,6 +30,8 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+``encode_rendered_prompt`` gives long prompts that arrive as one string the
+same cache, by splitting them at their special tokens.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -451,3 +453,26 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def _split_at_added_tokens(text, pattern):
+    segments, pos = [], 0
+    for m in pattern.finditer(text):
+        segments += [text[pos : m.start()], m.group()]
+        pos = m.end()
+    segments.append(text[pos:])
+    return segments
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode``. The ids between special tokens of a
+    long prompt are cached, so a follow-up turn only encodes its new messages."""
+    if (
+        isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        encoder = _segment_encoder_for(tokenizer)
+        if encoder is not None and encoder.pattern is not None:
+            segments = _split_at_added_tokens(text, encoder.pattern)
+            return encode_prompt_segments(tokenizer, segments, encode_kwargs)
+    return parallel_prompt_encode(tokenizer, text, encode_kwargs)

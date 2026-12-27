@@ -74,12 +74,14 @@ def _should_split(
     mm_input_embeds=None,
     draft_prefill_graph_max_tokens=0,
     target_prefill_graph_max_tokens=0,
+    min_tokens=None,
 ):
     return should_split_prefill_draft_extend(
         batch,
         mm_input_embeds=mm_input_embeds,
         draft_prefill_graph_max_tokens=draft_prefill_graph_max_tokens,
         target_prefill_graph_max_tokens=target_prefill_graph_max_tokens,
+        min_tokens=min_tokens,
     )
 
 
@@ -155,6 +157,13 @@ class TestSplitPrefillDraftExtend(CustomTestCase):
         the KV pool planner rejects an empty extend, so such a batch stays whole."""
         self.assertTrue(_should_split(_prefill_batch([0, 4], [_LONG, 2])))
         self.assertFalse(_should_split(_prefill_batch([0, 4], [_LONG, 1])))
+
+    def test_model_minimum_replaces_the_dsa_limits(self):
+        """A model may split chunks that DSA's token and request-length limits keep whole."""
+        batch = _prefill_batch([0], [1024])
+        self.assertFalse(_should_split(batch))
+        self.assertTrue(_should_split(batch, min_tokens=512))
+        self.assertFalse(_should_split(_prefill_batch([0], [512]), min_tokens=512))
 
     def test_multimodal_batch_needs_the_target_embeddings(self):
         """The KV-only pass embeds token ids, so a multimodal batch splits only

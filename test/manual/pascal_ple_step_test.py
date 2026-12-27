@@ -22,7 +22,7 @@ def one(R, W, dt, eager_idx):
     key, val, hid = r(T, HC * H).half(), r(T, H).half(), (3 * r(T, HC * H)).half()
     n = [NS(weight=NS(data=(0.2 * r(HC * H)).half()), eps=eps) for _ in range(3)]
     cw = (0.3 * r(HC * H, 1, 4)).half()
-    state, inter = r(R + 3, HC * H, 9).to(dt), r(R + 2, 8, HC * H, 9).to(dt)
+    state, inter = r(R + 3, HC * H, 9).to(dt), r(R + 2, max(8, W), HC * H, 9).to(dt)
     slots = torch.randperm(R + 3, device=d)[:R]
     valid = torch.ones(T, dtype=torch.bool, device=d)
     valid[-1] = W == 1
@@ -50,7 +50,7 @@ def one(R, W, dt, eager_idx):
 
 
 if __name__ == "__main__":
-    for R, W in ((1, 2), (2, 2), (1, 4), (1, 8), (3, 3), (1, 1)):
+    for R, W in ((1, 2), (2, 2), (1, 4), (1, 8), (3, 3), (1, 1), (1, 16)):
         for dt in (torch.float16, torch.bfloat16, torch.float32):
             one(R, W, dt, eager_idx=R > 1)
     print("ok")

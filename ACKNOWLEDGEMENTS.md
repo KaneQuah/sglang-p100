@@ -16,7 +16,22 @@ Everything under `python/sglang/srt/pascal/`, the `*_pascal*` kernels under
 `python/sglang/kernels/jit/csrc/`, `test/manual/pascal_*`, `tools/`, `docs/pascal/` and the
 Pascal-gated changes elsewhere are this port's own work (same Apache-2.0 license). Each
 change is gated on `sglang.srt.pascal.is_pascal()`, and the new kernels have
-`SGLANG_PASCAL_*=0` off switches.
+`SGLANG_PASCAL_*=0` off switches. The exceptions, which contain code from other projects, are
+listed next.
+
+## Ported code
+
+The files carry the licence text of the project they come from.
+
+- **[Project Neo](https://github.com/JahadTK/Project-Neo)** (MIT, (c) 2026 JahadTK): the
+  expert window kernels (`kernels/jit/csrc/moe/gguf_moe_window_neo.cuh`) and the mat-vec for 3
+  to 8 inputs (`q8r_win` in `srt/pascal/sgl_kernel_shim/_q8r_cuda.py`).
+- **[Scream-P100](https://github.com/Megla123/Scream-P100)** (MIT, (c) 2026 Niko1221 and the
+  Strata contributors, (c) 2026 Megla123): the fp16 prompt tiles of `engine-ds4`, in
+  `kernels/jit/csrc/gemm/q8_gemm_half.cuh` and `kernels/jit/csrc/moe/gguf_moe_pf_half.cuh`.
+
+The way the cards exchange data and overlap a prompt's work (`pascal_host_ar.cuh`,
+`host_exchange.py`, `prefill_overlap.py`) follows these two projects; that code is new.
 
 ## Components used at run time
 
@@ -49,7 +64,7 @@ change is gated on `sglang.srt.pascal.is_pascal()`, and the new kernels have
 
 ## Inspiration and design references
 
-None of the code below was copied. We read it, compared numbers against it, and in places
+Apart from the ported code listed above, none of the code below was copied. We read it, compared numbers against it, and in places
 followed its design.
 
 - **[Scream-P100](https://github.com/Megla123/Scream-P100)** (Megla123, MIT), especially its

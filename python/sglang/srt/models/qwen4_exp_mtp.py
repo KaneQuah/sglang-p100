@@ -13,6 +13,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
@@ -24,6 +25,7 @@ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel, pascal_pack_mixes
 from sglang.srt.pascal import is_pascal
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,9 @@ logger = logging.getLogger(__name__)
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     draft_extend_hidden_only = False
+    # Prompt rows a request needs before the K/V-only pass pays for its extra forward.
+    # Arbitrary: a 2,048-token chunk saves 45 ms on a P100, the extra pass takes about 5.
+    split_prefill_draft_extend_above = 512
 
     def __init__(
         self,
@@ -239,6 +244,34 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
         logits_output.hidden_states = hc_hidden_states
 
+    def supports_forward_kv_only(self, *, kv_cache_dtype: torch.dtype) -> bool:
+        # Validated on Pascal only: the last-row pass reads its prefix back from the cache.
+        return is_pascal() and self.pp_group.world_size == 1 and self.model.layers[0].is_qsa
+
+    @torch.no_grad()
+    def forward_kv_only(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> LogitsProcessorOutput:
+        """Write the draft KV cache of these tokens; no logits or hidden states."""
+        input_embeds = forward_batch.mm_input_embeds
+        if input_embeds is None:
+            input_embeds = self.model.embed_tokens(input_ids)
+        streams = self._mtp_input_fusion(
+            input_embeds, forward_batch.spec_info.hidden_states
+        )
+        residual_batch.start(forward_batch)
+        try:
+            self.model.layers[0].forward_kv_only(
+                positions=positions, hidden_states=streams, forward_batch=forward_batch
+            )
+        finally:
+            residual_batch.clear(forward_batch)
+        return LogitsProcessorOutput(next_token_logits=None)
+
     @torch.no_grad()
     def forward(
         self,
@@ -248,6 +281,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        spec_info = forward_batch.spec_info
+        if isinstance(spec_info, EagleDraftExtendInput) and spec_info.kv_only:
+            return self.forward_kv_only(
+                input_ids, positions=positions, forward_batch=forward_batch
+            )
         with self._npu_quant_context():
             input_embeds = self._prepare_input_embeds(
                 input_ids, forward_batch, input_embeds

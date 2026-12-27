@@ -3780,7 +3780,7 @@ class KVCacheConfigurator:
             from sglang.srt.pascal import kv_hot
 
             chunk = get_schedule().chunked_prefill_size or 0
-            need_gb = (kv_hot.GRAPHS_BYTES + max(chunk, 0) * kv_hot.ACT_BYTES_PER_TOKEN) / (1 << 30)
+            need_gb = (kv_hot.GRAPHS_BYTES + max(chunk, 0) * kv_hot.activation_bytes_per_token()) / (1 << 30)
             short = need_gb + 0.4 - slack_gb  # 0.1 still OOMed at 128k
             if short > 0 and short < rest_memory:
                 logger.info(

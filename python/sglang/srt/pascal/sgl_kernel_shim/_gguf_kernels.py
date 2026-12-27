@@ -422,6 +422,9 @@ def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: tor
 # Above this many activation rows, dequantize once and use cuBLAS hgemm.
 # (P100: fused Q8_0R beats dequant+cuBLAS up to ~24 rows; other types: ~16)
 FUSED_MAX_M = 24
+# From here the fp16-pair kernel beats dequant + cuBLAS (test/manual/pascal_q8_gemm_half_test.py).
+HALF_GEMM_MIN_M = 512
+_HALF_GEMM_MIN_SIZE = 224 * 8192  # tokens * rows: four tiles for each of a P100's 56 SMs
 _DEQUANT_MAX_ROWS = 16384  # up to here a weight is expanded to fp16 at once (64 MB at 2,048 columns)
 _HEAD_PART = 4096  # rows of a larger one (LM head) expanded at a time
 # Q4_K, Q5_K, Q6_K, IQ4_NL: dense M<=16 mat-vec through the CUDA vecdot kernel.
@@ -457,6 +460,11 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
 
         if l8_mv_supported(x, quant_type):
             return l8_mv(x, weight, quant_type, rows)
+    if quant_type == Q8_0R and M >= HALF_GEMM_MIN_M and M * rows >= _HALF_GEMM_MIN_SIZE:
+        from sglang.kernels.ops.gemm.q8_gemm_half import q8_gemm_half, supports
+
+        if supports(x, rows):
+            return q8_gemm_half(x, weight[:, :N], weight[:, N : N + N // 16].view(torch.uint16), rows)
     if M > FUSED_MAX_M or quant_type == Q6R_DENSE:
         if rows <= _DEQUANT_MAX_ROWS:
             w = dequantize(weight, quant_type, rows, N, x.dtype)
@@ -470,8 +478,8 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
     if M == 0:
         return y
-    if quant_type == Q8_0R and M <= 8:
-        # CUDA batched GEMV: ~1.2-2.6x the Triton kernels at M<=8 on P100; slower above
+    if quant_type == Q8_0R and M <= 16:
+        # CUDA batched GEMV: ~1.2-2.6x the Triton kernels at M<=8 on P100
         from . import _q8r_cuda
 
         out = _q8r_cuda.gemv(weight, x, rows)

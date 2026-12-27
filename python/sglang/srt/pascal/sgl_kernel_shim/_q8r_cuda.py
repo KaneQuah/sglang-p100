@@ -17,6 +17,29 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# q8r_win below is ported from Project Neo 0.9.0 (engine/src/matvec.cu), whose licence is:
+#
+# MIT License
+#
+# Copyright (c) 2026 JahadTK
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 _SRC = r"""
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -248,6 +271,134 @@ __global__ void __launch_bounds__(256) q8r_mv_small(const MvSegs segs, const __h
   }
 }
 
+// ---- 3 <= M <= 8 inputs over many rows: k_q8l_win of Project Neo 0.9.0 (engine/src/matvec.cu, MIT License, Copyright (c) 2026
+// JahadTK) for q8_0r rows. One block an SM keeps every input in shared memory as fp16 for its whole life; its warps take a row each
+// and load the next one while they multiply. Products are fp16 pairs: inputs times a power of two (exact, per input and 256
+// values, the largest in [16, 32)), so 8 products with an int8 stay below fp16's end; then fp32. Changes from Neo: whole rows, so
+// no partial sums to add in a second launch; several weights in one launch.
+struct WinSegs { MvSeg s[4]; int start[5]; };  // start: first row of a weight, counted over all of them
+
+__device__ __forceinline__ uint4 win_scaled(const uint4 u, float& back) {
+  const __half2* h = reinterpret_cast<const __half2*>(&u);
+  float2 f[4];
+  float mx = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) f[i] = __half22float2(h[i]), mx = fmaxf(mx, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  const int e = mx > 0.f && mx < 65536.f ? 131 - (int)(__float_as_uint(mx) >> 23 & 255) : 0;  // 131 = 127 + 4
+  const float sc = __uint_as_float((unsigned)(127 + e) << 23);
+  back = __uint_as_float((unsigned)(127 - e) << 23);
+  uint4 r;
+  __half2* o = reinterpret_cast<__half2*>(&r);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) o[i] = __floats2half2_rn(f[i].x * sc, f[i].y * sc);
+  return r;
+}
+
+template <int H, int O, int G>
+__device__ __forceinline__ void win_sums(float (&w)[G], int lane) {  // G values over 32 lanes: lane l ends with value l * G / 32
+  if constexpr (O > 0) {
+    if constexpr (H > 0) {
+      const bool up = lane & O;
+#pragma unroll
+      for (int i = 0; i < H; ++i) {
+        const float lo = w[i], hi = w[i + H];
+        w[i] = (up ? hi : lo) + __shfl_xor_sync(0xffffffffu, up ? lo : hi, O);
+      }
+    } else {
+      w[0] += __shfl_xor_sync(0xffffffffu, w[0], O);
+    }
+    win_sums<H / 2, O / 2>(w, lane);
+  }
+}
+
+template <int K, int NC>
+__global__ void __launch_bounds__(512, 1) q8r_win(const WinSegs s, const __half* __restrict__ x, int M, long ldx) {
+  constexpr int NW = 16, CH = K / 512;
+  __shared__ __align__(16) uint4 xs[NC][CH][2][32];  // [input][512 values][first / second 8 of a lane's 16][lane]
+  __shared__ float xi[NC][2 * CH];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rows = s.start[4], step = gridDim.x * NW;
+  int g = blockIdx.x * NW + warp;
+  uint4 nq[CH];
+  unsigned short nd[CH];
+  auto load = [&](int row) {
+    const int i = (row >= s.start[1]) + (row >= s.start[2]) + (row >= s.start[3]);
+    const uint8_t* w = s.s[i].w + (row - s.start[i]) * s.s[i].row_bytes;
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+      nq[c] = __ldg(reinterpret_cast<const uint4*>(w + 512 * c) + lane);
+      nd[c] = __ldg(reinterpret_cast<const unsigned short*>(w + K) + 16 * c + (lane >> 1));
+    }
+  };
+  if (g < rows) load(g);
+  for (int u = warp; u < NC * 2 * CH; u += NW) {  // a warp takes 256 values of an input
+    const int c = u / (2 * CH), part = u % (2 * CH);
+    float back;
+    const uint4 v = win_scaled(__ldg(reinterpret_cast<const uint4*>(x + min(c, M - 1) * ldx + 256 * part) + lane), back);
+    xs[c][part >> 1][lane & 1][16 * (part & 1) + (lane >> 1)] = v;
+    if (lane == 0) xi[c][part] = back;
+  }
+  __syncthreads();
+  float si[NC][CH];
+#pragma unroll
+  for (int c = 0; c < NC; ++c)
+#pragma unroll
+    for (int k = 0; k < CH; ++k) si[c][k] = xi[c][2 * k + (lane >> 4)];
+  while (g < rows) {
+    uint4 q[CH];
+    float d[CH], acc[NC];
+#pragma unroll
+    for (int k = 0; k < CH; ++k) q[k] = nq[k], d[k] = __half2float(__ushort_as_half(nd[k]));
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+    const int row = g;
+    g += step;
+    if (g < rows) load(g);
+#pragma unroll
+    for (int k = 0; k < CH; ++k) {
+      const unsigned v[4] = {q[k].x ^ 0x80808080u, q[k].y ^ 0x80808080u, q[k].z ^ 0x80808080u, q[k].w ^ 0x80808080u}, one = 0x64806480u;
+      __half2 f[8];  // int8 as fp16: 1024 + byte (0x64 is 1024's high byte) less 1152
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const unsigned b = __byte_perm(v[i >> 1], 0x64646464u, i & 1 ? 0x4342 : 0x4140);
+        f[i] = __hsub2(*reinterpret_cast<const __half2*>(&b), *reinterpret_cast<const __half2*>(&one));
+      }
+#pragma unroll
+      for (int c = 0; c < NC; ++c) {
+        const uint4 a = xs[c][k][0][lane], b = xs[c][k][1][lane];
+        const unsigned xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        __half2 t = __hmul2(f[0], *reinterpret_cast<const __half2*>(&xv[0]));
+#pragma unroll
+        for (int i = 1; i < 8; ++i) t = __hfma2(f[i], *reinterpret_cast<const __half2*>(&xv[i]), t);
+        acc[c] = fmaf(__low2float(t) + __high2float(t), d[k] * si[c][k], acc[c]);
+      }
+    }
+    win_sums<NC / 2, 16>(acc, lane);
+    const int c = lane / (32 / NC);
+    if (lane % (32 / NC) == 0 && c < M) {
+      const int i = (row >= s.start[1]) + (row >= s.start[2]) + (row >= s.start[3]);
+      s.s[i].y[c * s.s[i].stride_y + row - s.start[i]] = __float2half(acc[0]);
+    }
+  }
+}
+
+// rows from which one block an SM beats the blocks of 8 rows above
+constexpr int WIN_ROWS = 1024;
+
+template <int K, int NC>
+static void launch_win(const MvSegs& segs, const torch::Tensor& x, int M) {
+  WinSegs win{};
+  int rows = 0;
+  for (int i = 0; i < 4; ++i) {
+    win.start[i] = rows;
+    if (i < segs.n) win.s[i] = segs.s[i], rows += segs.s[i].rows;
+  }
+  win.start[4] = rows;
+  q8r_win<K, NC><<<std::min(56, (rows + 15) / 16), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+      win, reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), M, x.stride(0));
+}
+
 static bool q8r_tune() {
   static const int v = [] { const char* e = getenv("SGLANG_PASCAL_Q8R_TUNE"); return (e && e[0] == '0') ? 0 : 1; }();
   return v;
@@ -302,6 +453,13 @@ bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::
     if (w.stride(1) != 1 || w.stride(0) % 16 || reinterpret_cast<uintptr_t>(w.data_ptr()) % 16) return false;
     if (w.size(1) < N + N / 16 || w.size(0) < rows || rows < 1 || y.size(0) != M || y.stride(1) != 1) return false;
     segs.s[i] = MvSeg{w.data_ptr<uint8_t>(), reinterpret_cast<__half*>(y.data_ptr<at::Half>()), w.stride(0), y.stride(0), rows};
+  }
+  int total = 0;
+  for (int i = 0; i < n; ++i) total += segs.s[i].rows;
+  if (N == 2048 && M >= 3 && total >= WIN_ROWS) {
+    if (M <= 4) launch_win<2048, 4>(segs, x, M);
+    else launch_win<2048, 8>(segs, x, M);
+    return true;
   }
   auto run = [&](auto k) {
     constexpr int K = decltype(k)::value;
@@ -473,7 +631,7 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_q8r_gemv_v8_sm{major}{minor}",
+            name=f"sglang_pascal_q8r_gemv_v11_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
             functions=["q8r_gemv", "q8r_mv", "q8r_mvg", "q8r_bmv"],
@@ -486,14 +644,14 @@ def _load():
     return _mod
 
 
-_MV_ROWS = int(os.environ.get("SGLANG_PASCAL_Q8R_MV_ROWS", "8"))
+_MV_ROWS = int(os.environ.get("SGLANG_PASCAL_Q8R_MV_ROWS", "16"))
 _MV_SMALL = os.environ.get("SGLANG_PASCAL_Q8R_MV", "1") != "0"
 # 3..16 rows: decode-once kernel (q8r_bmv); SGLANG_PASCAL_Q8R_BATCH=0 -> q8r_gemv
 _BMV = os.environ.get("SGLANG_PASCAL_Q8R_BATCH", "1") != "0"
 
 
 def gemv_multi(x: torch.Tensor, weights, rows):
-    """[x @ W_i[:rows_i].T] for up to 4 Q8_0R weights sharing x (M <= 2), one launch; None if not applicable."""
+    """[x @ W_i[:rows_i].T] for up to 4 Q8_0R weights sharing x (M <= 16), one launch for 8 rows; None if not applicable."""
     M = x.shape[0]
     if not (_MV_SMALL and 1 <= M <= _MV_ROWS and x.dtype == torch.float16 and 1 <= len(weights) <= 4):
         return None
@@ -501,9 +659,17 @@ def gemv_multi(x: torch.Tensor, weights, rows):
     if mod is None:
         return None
     ys = [torch.empty((M, r), dtype=x.dtype, device=x.device) for r in rows]
-    if mod.q8r_mvg(x, list(weights), ys):
-        return ys
-    return None
+    return ys if _mvg(mod, x, list(weights), ys) else None
+
+
+def _mvg(mod, x: torch.Tensor, weights, ys) -> bool:
+    """The products into ``ys``; 9-16 rows of x as two launches of at most 8."""
+    if x.shape[0] <= 8:
+        return mod.q8r_mvg(x, weights, ys)
+    return all(
+        mod.q8r_mvg(x[part], weights, [y[part] for y in ys])
+        for part in (slice(0, 8), slice(8, None))
+    )
 
 
 def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
@@ -513,7 +679,7 @@ def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
         mod = _load()
         if mod is not None:
             y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
-            if mod.q8r_mv(weight, x, y):
+            if _mvg(mod, x, [weight], [y]):
                 return y
     if not (1 <= M <= 16) or N % 512 or x.dtype != torch.float16 or x.stride(-1) != 1 or x.stride(0) % 2:
         return None
