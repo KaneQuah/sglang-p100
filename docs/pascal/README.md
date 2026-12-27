@@ -81,6 +81,7 @@ Q8_0 models, whole and split for two cards. Of the families in the table, only L
 | Mixtral, Qwen2-MoE | refused | needed for Mixtral |
 | Gemma 1, 2 | norms off by one | needed for Gemma 1 |
 | Gemma 3 (text) | refused | needed for 4B and larger; the vision tower is not loaded |
+| Gemma 4, all sizes (text) | refused | recommended; the vision and audio towers are not loaded |
 | GPT-OSS | refused | needed |
 
 Start from `--load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1`. GPT-OSS and Gemma 3
@@ -88,6 +89,12 @@ can exceed the fp16 range, so give them `--dtype float32`: the quantized weights
 activations, KV cache, embedding and (for GPT-OSS) LM head take twice the memory. GPT-OSS experts are
 converted from MXFP4 to Q8_0 without loss while loading, which makes 20B about 20 GB, so it needs two cards;
 120B does not fit.
+
+Gemma 4 has not run on a P100 yet. By file size, E2B and E4B fit one card and 12B, 26B A4B and 31B need both;
+start with `--dtype float32` as for Gemma 3 until fp16 has been checked. The 26B A4B experts are 704 wide,
+which is not a whole number of 256-value blocks, so llama.cpp stores `ffn_down_exps` in a 32-value type (Q8_0,
+Q5_0, Q4_0, IQ4_NL) in every file. The experts run on the generic GGUF kernels: the fused Pascal
+ones take SiLU only.
 
 Run on 2x P100 16GB (commit cdc6e20f, fp16, `--tp 2`, 8k context, about 1,000 tokens in and 256 out, prompt
 cache cleared, mean of 3 runs):

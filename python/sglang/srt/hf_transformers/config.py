@@ -86,6 +86,14 @@ _GEMMA4_MODEL_TYPES = (
 )
 
 
+# Multimodal config.json next to a .gguf -> the text model that file holds.
+_GGUF_TEXT_MODELS = {
+    "gemma3": "Gemma3ForCausalLM",
+    "gemma4": "Gemma4ForCausalLM",
+    "gemma4_unified": "Gemma4ForCausalLM",
+}
+
+
 _GEMMA4_FLATTENED_PER_LAYER_ATTRS = frozenset({"head_dim", "num_key_value_heads"})
 
 
@@ -192,6 +200,21 @@ def _try_load_qwen4_config(model, config_dict, unused_kwargs):
     return config
 
 
+def _try_load_gemma4_gguf_config(gguf_file: str, config_dict: dict, unused_kwargs):
+    """transformers' reader, completed with the Gemma 4 fields it leaves out."""
+    if config_dict.get("model_type") != "gemma4_text":
+        return None
+
+    from transformers import Gemma4TextConfig
+
+    from sglang.srt.model_loader.gemma4_gguf import gemma4_gguf_config_kwargs
+
+    fields = {**config_dict, **gemma4_gguf_config_kwargs(gguf_file)}
+    config = Gemma4TextConfig.from_dict(fields, **unused_kwargs)
+    config._name_or_path = str(gguf_file)
+    return config
+
+
 def _try_load_longcat_config(
     model, revision: Optional[str], config_dict: dict, **kwargs
 ):
@@ -262,6 +285,10 @@ class HfModelConfigParser(ModelConfigParserBase):
         )
         if config is None:
             config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+        if config is None and "gguf_file" in kwargs:
+            config = _try_load_gemma4_gguf_config(
+                kwargs["gguf_file"], config_dict, unused_kwargs
+            )
         if config is None:
             config = _try_load_longcat_config(
                 model, revision, config_dict=config_dict, **kwargs
@@ -275,18 +302,6 @@ class HfModelConfigParser(ModelConfigParserBase):
                 revision=revision,
                 **kwargs,
             )
-
-        if config.model_type == "gemma4_text" and "gguf_file" in kwargs:
-            from gguf import GGUFReader
-
-            # Transformers omits these fields when converting Gemma4 GGUF configs.
-            fields = GGUFReader(kwargs["gguf_file"]).fields
-            shared_kv = fields.get("gemma4.attention.shared_kv_layers")
-            if shared_kv is not None:
-                config.num_kv_shared_layers = int(shared_kv.contents())
-            softcap = fields.get("gemma4.final_logit_softcapping")
-            if softcap is not None:
-                config.final_logit_softcapping = float(softcap.contents())
 
         if (
             config.architectures is not None
@@ -477,11 +492,17 @@ def get_config(
         _set_architectures(config, "Qwen3_5ForCausalLM")
         POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
 
-    if gguf_has_sidecar_config and config.model_type == "gemma3":
+    if gguf_has_sidecar_config and config.model_type in _GGUF_TEXT_MODELS:
         # llama.cpp keeps the vision tower in a separate mmproj file, so the
-        # model file of a multimodal Gemma 3 is its language model.
+        # model file of a multimodal Gemma is its language model.
+        architecture = _GGUF_TEXT_MODELS[config.model_type]
         config = config.text_config
-        _set_architectures(config, "Gemma3ForCausalLM")
+        _set_architectures(config, architecture)
+        if config.model_type == "gemma4_unified_text":  # the 12B
+            # Parsed as a Gemma4TextConfig, whose default is a per-layer
+            # embedding that this model does not have.
+            config.model_type = "gemma4_text"
+            config.hidden_size_per_layer_input = 0
 
     if gguf_has_sidecar_config and getattr(config, "quantization_config", None):
         # It describes the safetensors the config.json came with (mxfp4 for

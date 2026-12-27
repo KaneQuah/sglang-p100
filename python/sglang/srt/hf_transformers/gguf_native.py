@@ -122,6 +122,8 @@ def check_gguf_config_readable(gguf_path: str) -> None:
 
     if arch == "gpt-oss" or (arch == "llama" and value("expert_count")):
         reason = "its mixture-of-experts settings"
+    elif arch == "gemma4":
+        return  # rope_freqs only restates its fixed rope (see gemma4_gguf.py)
     elif value("rope.scaling.type") not in (None, "none") or any(
         t.name == "rope_freqs.weight" for t in reader.tensors
     ):
