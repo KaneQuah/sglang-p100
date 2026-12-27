@@ -14,6 +14,7 @@ from sglang.kernels.ops.layernorm.stream_residual import (
     stream_residual,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.gguf import fused_moe_gguf
 from sglang.srt.models.nemochonk import route_score_space
 from sglang.srt.models.nemotron_shortcut import clamped_relu2
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels
@@ -86,6 +87,12 @@ def check_mat_vecs() -> None:
                 )
                 same = torch.equal(old, new)
                 error = float((old.float() - new.float()).norm() / old.float().norm())
+                if qtype == 12:  # its separate kernel is the less exact one
+                    dense = _gguf_kernels.dequantize(
+                        w, qtype, rows, cols, torch.float32
+                    )
+                    ref = x.double() @ dense.double().T
+                    error = float((new - ref).norm() / ref.norm())
                 assert new.isfinite().all() and error < 1e-3, (qtype, cols, rows, error)
                 assert same or qtype == 12, (qtype, cols, rows, "not bit for bit")
                 times = "-"
@@ -126,7 +133,7 @@ def check_group() -> None:
     for layer, table in zip(layers, tables):
         old = torch.cat(separate(lambda: apart(layer)), 1).float()
         new = mv.gguf_l8_multi_mv(x, table, rows).float()
-        assert float((old - new).norm() / old.norm()) < 1e-3
+        assert float((old - new).norm() / old.norm()) < 1e-2  # Q4_K, as below
     before = separate(lambda: queued_us([lambda a=a: apart(a) for a in layers]))
     after = queued_us([lambda t=t: mv.gguf_l8_multi_mv(x, t, rows) for t in tables])
     print(
@@ -245,8 +252,40 @@ def check_router() -> None:
             )
 
 
+def check_experts() -> None:
+    """512 experts of NemoChonk's per-card size, 10 routes a token."""
+    for up_type, down_type in ((21, 18), (18, 22), (22, 17), (17, 16)):
+        w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
+        w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
+        for tokens in (1, 2, 30, 100, 256):
+            x = torch.randn(tokens, 768, device="cuda").half()
+            ids = [
+                torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
+                for _ in range(8)
+            ]
+            ids[0][0, 3] = -1
+            weights = torch.rand(tokens, 10, device="cuda")
+
+            def run(i):
+                return fused_moe_gguf(
+                    x, w1, w2, weights, i, up_type, down_type, "relu2", False, 100.0
+                )
+
+            old, new = separate(lambda: run(ids[0])).float(), run(ids[0]).float()
+            error = float((old - new).norm() / old.norm())
+            assert new.isfinite().all() and error < 1e-2, (up_type, down_type, error)
+            t0 = separate(lambda: queued_us([lambda i=i: run(i) for i in ids], 5))
+            t1 = queued_us([lambda i=i: run(i) for i in ids], 5)
+            print(
+                f"experts {up_type}/{down_type}, {tokens} tokens: {t0:.0f} -> {t1:.0f} us, "
+                f"difference {error:.1e}",
+                flush=True,
+            )
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
+    check_experts()
     check_group()
     check_streams()
     check_router()

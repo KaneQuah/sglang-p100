@@ -71,3 +71,22 @@ def router_logits(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor | None:
     ):
         return None
     return mv.fp32_mv(x, gate)
+
+
+# Above this the experts run one by one, each as a matmul over its tokens.
+_RELU2_MAX_TOKENS = 256
+
+
+def relu2_experts(
+    x, w1, w2, topk_weights, topk_ids, up_type: int, down_type: int, clamp: float, out
+) -> torch.Tensor | None:
+    """Ungated squared-ReLU experts, routed and summed into ``out`` [T, H], or None."""
+    if not enabled(x) or not 0 < x.shape[0] <= _RELU2_MAX_TOKENS:
+        return None
+    from sglang.kernels.ops.moe import gguf_l8_relu2_moe as moe
+
+    if not moe.supports(x, w1, w2, up_type, down_type):
+        return None
+    return moe.gguf_l8_relu2_moe(
+        x, w1, w2, topk_weights, topk_ids, up_type, down_type, clamp, out
+    )

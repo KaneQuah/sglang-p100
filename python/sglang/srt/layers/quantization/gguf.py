@@ -420,6 +420,14 @@ def fused_moe_gguf(
         return neo.moe(
             x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
         )
+    if _is_pascal_gguf() and not is_gated and clamp_limit:
+        from sglang.srt.pascal import merged_steps
+
+        merged = merged_steps.relu2_experts(
+            x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, clamp_limit, out_hidden_states
+        )
+        if merged is not None:
+            return merged
     if _is_pascal_gguf() and x.shape[0] <= 64 and activation == "silu":
         from sglang.srt.pascal.moe_gguf import moe_gguf, moe_supported
 
