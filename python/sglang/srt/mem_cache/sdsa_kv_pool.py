@@ -37,6 +37,10 @@ SDSA_INDEX_PAGE = 64
 class SdsaTokenToKVPool(HybridLinearKVPool):
     """Hybrid full/linear KV pool plus a per-slot SDSA index-key cache."""
 
+    index_dtype: torch.dtype = SDSA_INDEX_DTYPE
+    # KV page sizes must be a multiple of the indexer's key page.
+    index_page: int = SDSA_INDEX_PAGE
+
     @staticmethod
     def sdsa_bytes_per_token(*, index_head_dim: int, num_layers: int) -> int:
         return index_head_dim * SDSA_INDEX_DTYPE.itemsize * num_layers
@@ -60,9 +64,9 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
     ):
-        if page_size % SDSA_INDEX_PAGE != 0:
+        if page_size % self.index_page != 0:
             raise ValueError(
-                f"SDSA needs a KV page size that is a multiple of {SDSA_INDEX_PAGE} "
+                f"SDSA needs a KV page size that is a multiple of {self.index_page} "
                 f"(FlashInfer's SDSA key pages), got {page_size}."
             )
         # super().__init__ sizes mem_usage through the overridden
@@ -99,7 +103,7 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         ):
             self.sdsa_index_k_flat = torch.zeros(
                 (len(full_attention_layer_ids), num_slots, sdsa_index_head_dim),
-                dtype=SDSA_INDEX_DTYPE,
+                dtype=self.index_dtype,
                 device=device,
             )
         self.sdsa_index_k_buffer_pool = list(self.sdsa_index_k_flat.unbind(0))
@@ -125,3 +129,17 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
             t.numel() * t.element_size() for t in self.sdsa_index_k_buffer_pool
         )
         return k_size + index_size, v_size
+
+
+class TokenSdsaTokenToKVPool(SdsaTokenToKVPool):
+    """Index keys looked up slot by slot (``TritonSdsaAttnBackend``): any KV page
+    size, and FP16 keys, which GPUs without BF16 arithmetic read directly."""
+
+    index_dtype = torch.float16
+    index_page = 1
+
+
+def sdsa_kv_pool_class(hf_config) -> type[SdsaTokenToKVPool]:
+    if hf_config.get_text_config().model_type == "nemochonk":
+        return TokenSdsaTokenToKVPool
+    return SdsaTokenToKVPool

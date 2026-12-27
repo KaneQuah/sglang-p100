@@ -4726,6 +4726,23 @@ class ServingChatTestCase(CustomTestCase):
             special_case="mistral"
         )
 
+    def test_mistral_template_thinking_by_default_is_separated(self):
+        self._setup_mistral_reasoning()
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="mistral",
+            default_effort="high",
+            default_effort_covers_null=True,
+        )
+        adapted, request = self._convert_rendered_as(
+            "", messages=[{"role": "user", "content": "Hi?"}]
+        )
+        self.assertFalse(adapted.sampling_params["skip_special_tokens"])
+        self.assertTrue(self.chat._get_reasoning_from_request(request))
+
+        # The template takes low, high and max, so not the usual "medium".
+        self.chat.apply_reasoning_enabled(request, True)
+        self.assertEqual(request.reasoning_effort, "high")
+
     def test_mistral_common_thinking_capability(self):
         self._setup_mistral_reasoning()
         self.chat._uses_mistral_common_tokenizer = True

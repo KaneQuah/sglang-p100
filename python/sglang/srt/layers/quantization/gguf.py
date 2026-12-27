@@ -376,8 +376,12 @@ def fused_moe_gguf(
     qweight_type2: int,
     activation: str,
     is_gated: bool = True,
+    clamp_limit: float | None = None,
 ) -> torch.Tensor:
     def relu2(x: torch.Tensor) -> torch.Tensor:
+        if clamp_limit is not None:
+            # relu(c * tanh(x / c))^2, the soft clamp in FP32
+            x = (clamp_limit * torch.tanh(x.float() / clamp_limit)).to(x.dtype)
         return torch.relu(x).square()
 
     def act(x: torch.Tensor, *, routed: bool = False):
@@ -416,10 +420,10 @@ def fused_moe_gguf(
         return neo.moe(
             x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
         )
-    if _is_pascal_gguf() and x.shape[0] <= 64:
+    if _is_pascal_gguf() and x.shape[0] <= 64 and activation == "silu":
         from sglang.srt.pascal.moe_gguf import moe_gguf, moe_supported
 
-        if moe_supported(x, w1, w2, qweight_type, qweight_type2) and activation == "silu":
+        if moe_supported(x, w1, w2, qweight_type, qweight_type2):
             # fp32-dequant expert mat-vecs, SiLU and the weighted sum fused (2 launches)
             return moe_gguf(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
@@ -928,14 +932,15 @@ class GGUFMoEMethod(FusedMoEMethodBase):
     ) -> CombineInput:
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
-        assert self.moe_runner_config.activation == "silu", (
-            "Only SiLU activation is supported."
+        moe_runner_config = self.moe_runner_config
+        expected = "silu" if moe_runner_config.is_gated else "relu2"
+        assert moe_runner_config.activation == expected, (
+            "GGUF experts support gated SiLU or ungated squared ReLU, got "
+            f"{moe_runner_config.activation} with is_gated={moe_runner_config.is_gated}."
         )
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
-
-        moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
         gemm1_alpha = moe_runner_config.gemm1_alpha
@@ -976,6 +981,12 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             qweight_type=layer.w13_qweight_type.weight_type,
             qweight_type2=layer.w2_qweight_type.weight_type,
             activation=moe_runner_config.activation,
+            is_gated=moe_runner_config.is_gated,
+            clamp_limit=(
+                None
+                if moe_runner_config.is_gated
+                else moe_runner_config.gemm1_clamp_limit
+            ),
         )
         if staged is not None:
             from sglang.srt.pascal.host_experts import release_staged

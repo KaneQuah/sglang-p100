@@ -166,7 +166,10 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     if (hf_config.architectures or [None])[0] == MTP_ARCH:
         return None
     text_config = hf_config.get_text_config()
-    if is_nemotron_shortcut_text_config(text_config):
+    if (
+        is_nemotron_shortcut_text_config(text_config)
+        or text_config.model_type == "nemochonk"
+    ):
         return text_config.index_head_dim
     return None
 

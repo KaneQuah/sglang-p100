@@ -1438,14 +1438,23 @@ class FusedMoE(torch.nn.Module):
             # 35B-A3B, and both ranks at once run a 64 GB host out of memory. (Collecting the
             # blocks on the GPU instead fragments its memory by ~0.9 GB.)
             n_exp = (getattr(param, "tensor_shape", None) or (0,))[0]
-            need = n_exp * (1 if shard_id == "w2" else 2)
-            if n_exp and torch.cuda.is_available() and len(param.data_container) == need:
+            if (
+                n_exp
+                and torch.cuda.is_available()
+                and len(param.data_container)
+                == n_exp
+                * (2 if shard_id != "w2" and self.moe_runner_config.is_gated else 1)
+            ):
                 from sglang.srt.pascal.host_experts import is_host_layer
 
                 # SGLANG_PASCAL_HOST_EXPERTS layers stack on the host; process_weights_after_loading
                 # moves them to pinned RAM, so they never stage through the GPU whole.
                 self._materialize_gguf_param(
-                    param, shard_id == "w2", n_exp, on_host=is_host_layer(self.layer_id)
+                    param,
+                    shard_id == "w2",
+                    n_exp,
+                    on_host=is_host_layer(self.layer_id),
+                    is_gated=self.moe_runner_config.is_gated,
                 )
             return True
 
@@ -2192,12 +2201,16 @@ class FusedMoE(torch.nn.Module):
             self.meta_overlap_args = None
 
     @staticmethod
-    def _materialize_gguf_param(param, is_w2: bool, n_exp: int, on_host: bool = False) -> None:
+    def _materialize_gguf_param(
+        param, is_w2: bool, n_exp: int, on_host: bool = False, is_gated: bool = True
+    ) -> None:
         """Stack one GGUF expert parameter's collected blocks into [experts, rows, bytes] on
-        the GPU (gate rows then up rows for w13) and drop the host blocks."""
+        the GPU (gate rows then up rows for a gated w13) and drop the host blocks."""
         m = param.expert_data_map
         if is_w2:
             blocks = [m.get((e, "w2")) for e in range(n_exp)]
+        elif not is_gated:
+            blocks = [m.get((e, "w1")) for e in range(n_exp)]
         else:
             blocks = [
                 torch.cat([m[(e, "w1")], m[(e, "w3")]], dim=0)
@@ -2244,7 +2257,7 @@ class FusedMoE(torch.nn.Module):
 
                     # Build the full tensor
                     if "w13" in name:
-                        # w13 is gate+up fused
+                        # w13 is gate+up fused, or up alone for ungated experts
                         weight_list = []
                         for e in range(num_experts):
                             if e in expert_weights:
@@ -2254,6 +2267,11 @@ class FusedMoE(torch.nn.Module):
                                 if w1 is not None and w3 is not None:
                                     fused = torch.cat([w1, w3], dim=0)
                                     weight_list.append(fused)
+                                elif (
+                                    w1 is not None
+                                    and not self.moe_runner_config.is_gated
+                                ):
+                                    weight_list.append(w1)
 
                         if weight_list:
                             stacked = torch.stack(weight_list, dim=0)

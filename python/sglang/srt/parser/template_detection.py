@@ -131,7 +131,8 @@ def _template_omission_default(template: str, param: str) -> Optional[Tuple[str,
     """The constant a top-level ``{% if param is not defined %}{% set param =
     '…' %}{% endif %}`` assigns, if nothing else binds ``param`` or reads it
     earlier; only then does passing that value render the same as omitting it.
-    The flag says whether the guard also assigns it over an explicit None."""
+    The flag says whether the guard also assigns it over an explicit None.
+    A ``param | default('…')`` at every read counts the same way."""
     tree = _parse_template(template)
     if tree is None:
         return None
@@ -140,6 +141,8 @@ def _template_omission_default(template: str, param: str) -> Optional[Tuple[str,
         for node in tree.find_all(jinja2.nodes.Name)
         if node.name == param and node.ctx in ("store", "param")
     ]
+    if not bindings:
+        return _filter_omission_default(tree, param)
     if len(bindings) != 1:
         return None
     for node in tree.body:
@@ -162,6 +165,35 @@ def _template_omission_default(template: str, param: str) -> Optional[Tuple[str,
         if any(name.name == param for name in node.find_all(jinja2.nodes.Name)):
             return None
     return None
+
+
+def _filter_omission_default(
+    tree: jinja2.nodes.Template, param: str
+) -> Optional[Tuple[str, bool]]:
+    """The constant that every read of ``param`` falls back to through the
+    ``default`` filter, and whether that covers an explicit None as well."""
+    reads = sum(name.name == param for name in tree.find_all(jinja2.nodes.Name))
+    defaults = []
+    for node in tree.find_all(jinja2.nodes.Filter):
+        if (
+            node.name in ("default", "d")
+            and isinstance(node.node, jinja2.nodes.Name)
+            and node.node.name == param
+        ):
+            if node.dyn_args or node.dyn_kwargs:
+                return None
+            kwargs = {kw.key: kw.value for kw in node.kwargs}
+            args = dict(zip(("default_value", "boolean"), node.args), **kwargs)
+            value = args.get("default_value")
+            boolean = args.get("boolean", jinja2.nodes.Const(False))
+            if not isinstance(value, jinja2.nodes.Const) or not isinstance(
+                boolean, jinja2.nodes.Const
+            ):
+                return None
+            defaults.append((value.value, bool(boolean.value)))
+    if len(defaults) != reads or len(set(defaults)) != 1:
+        return None
+    return defaults[0] if isinstance(defaults[0][0], str) else None
 
 
 def _has_toggle_default_assignment(
