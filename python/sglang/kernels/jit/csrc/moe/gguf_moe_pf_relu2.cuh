@@ -28,7 +28,8 @@ inline void gguf_moe_pf_relu2_run(
   // squares reach clamp^2, and 16 products of them are added in fp16
   constexpr float kHidden = 1.f / 16;
   auto device = SymbolicDevice{};
-  auto T_ = SymbolicSize{"T"}, K_ = SymbolicSize{"K"}, E_ = SymbolicSize{"E"}, I_ = SymbolicSize{"I"}, N_ = SymbolicSize{"N"};
+  auto T_ = SymbolicSize{"T"}, K_ = SymbolicSize{"K"}, E_ = SymbolicSize{"E"}, I_ = SymbolicSize{"I"},
+       N_ = SymbolicSize{"N"};
   auto TK_ = SymbolicSize{"topk"}, S_ = SymbolicSize{"S"};
   TensorMatcher({T_, K_})  //
       .with_dtype<fp16_t>()
@@ -66,7 +67,8 @@ inline void gguf_moe_pf_relu2_run(
       .with_device<kDLGPU>(device)
       .ensure_alignment(8)
       .verify(out);
-  const int T = (int)T_.unwrap(), K = (int)K_.unwrap(), E = (int)E_.unwrap(), I = (int)I_.unwrap(), N = (int)N_.unwrap();
+  const int T = (int)T_.unwrap(), K = (int)K_.unwrap(), E = (int)E_.unwrap(), I = (int)I_.unwrap(),
+            N = (int)N_.unwrap();
   const int topk = (int)TK_.unwrap(), S = (int)S_.unwrap(), max_tiles = (S + BT - 1) / BT + E;
   TensorMatcher({2 * S_.unwrap() + 1})  //
       .with_dtype<int32_t>()
@@ -91,7 +93,8 @@ inline void gguf_moe_pf_relu2_run(
   const auto* W1 = static_cast<const uint8_t*>(w1.data_ptr());
   const auto* W2 = static_cast<const uint8_t*>(w2.data_ptr());
   const auto* WT = static_cast<const float*>(wts.data_ptr());
-  prep_kernel<<<1, 1024, 3 * E * sizeof(int), st>>>(static_cast<const int32_t*>(ids.data_ptr()), S, E, BT, L, P, TL, NT);
+  prep_kernel<<<1, 1024, 3 * E * sizeof(int), st>>>(
+      static_cast<const int32_t*>(ids.data_ptr()), S, E, BT, L, P, TL, NT);
   gemm_kernel<UP, 2, BT, __half, true, __half><<<dim3(max_tiles, I / BN), kThreads, 0, st>>>(
       X, K, W1, (long)I * b1, (int)b1, L, TL, NT, WT, H, I, K, I, topk, kHidden, (float)clamp);
   gemm_kernel<DOWN, 1, BT, __half, true, __half><<<dim3(max_tiles, N / BN), kThreads, 0, st>>>(

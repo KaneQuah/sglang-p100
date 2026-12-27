@@ -22,14 +22,13 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/utils.cuh>
 
-#include <cuda_fp16.h>
-
-#include <cstdint>
-#include <type_traits>
-
 #include "gguf_iq_lane.cuh"
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <type_traits>
 
 namespace sglang {
 namespace gguf_moe_pf {
@@ -42,13 +41,20 @@ constexpr int BN = 256;  // weight rows a block (gate_up: 128 gate + 128 up)
 // ids [S] local expert or -1. list[p] = slot, pos[slot] = p or -1,
 // tiles[i] = (expert, start p, count, 0), ntiles[0] = number of tiles.
 __global__ void __launch_bounds__(1024) prep_kernel(
-    const int32_t* __restrict__ ids, int S, int E, int BT, int32_t* __restrict__ list, int32_t* __restrict__ pos,
-    int4* __restrict__ tiles, int32_t* __restrict__ ntiles) {
+    const int32_t* __restrict__ ids,
+    int S,
+    int E,
+    int BT,
+    int32_t* __restrict__ list,
+    int32_t* __restrict__ pos,
+    int4* __restrict__ tiles,
+    int32_t* __restrict__ ntiles) {
   extern __shared__ int sm[];
   int* cnt = sm;
   int* off = sm + E;
   int* toff = sm + 2 * E;
-  for (int i = threadIdx.x; i < E; i += blockDim.x) cnt[i] = 0;
+  for (int i = threadIdx.x; i < E; i += blockDim.x)
+    cnt[i] = 0;
   __syncthreads();
   for (int s = threadIdx.x; s < S; s += blockDim.x) {
     const int e = ids[s];
@@ -68,7 +74,8 @@ __global__ void __launch_bounds__(1024) prep_kernel(
   __syncthreads();
   for (int e = threadIdx.x; e < E; e += blockDim.x) {
     const int c = cnt[e];
-    for (int k = 0; k * BT < c; ++k) tiles[toff[e] + k] = make_int4(e, off[e] + k * BT, min(BT, c - k * BT), 0);
+    for (int k = 0; k * BT < c; ++k)
+      tiles[toff[e] + k] = make_int4(e, off[e] + k * BT, min(BT, c - k * BT), 0);
     cnt[e] = off[e];  // becomes the fill cursor
   }
   __syncthreads();
@@ -89,7 +96,9 @@ __global__ void __launch_bounds__(1024) prep_kernel(
 // (16-byte, L1-cached) loads, decode16 turns them into fp32 values, so the next
 // step's loads can be in flight while this step computes.
 // small int -> float without I2F (quarter rate on sm_60): 2^23 + x as a float, minus 2^23 (exact)
-__device__ __forceinline__ float i2f(int x) { return __int_as_float(0x4B000000 | x) - 8388608.f; }
+__device__ __forceinline__ float i2f(int x) {
+  return __int_as_float(0x4B000000 | x) - 8388608.f;
+}
 
 struct Raw {
   uint4 hdr, q, h;
@@ -114,7 +123,7 @@ __device__ __forceinline__ void load_raw(const uint8_t* __restrict__ row, int ks
   } else {  // 114: Q6R row of NSB super-blocks (K = 256 NSB: 2 whole experts, 1 split across 2 ranks)
     const int sb = k32 >> 3, j = k32 & 7, n = j >> 2, q = j & 3;
     const uint8_t* base = row + 192 * sb;
-    r.hdr = __ldg((const uint4*)(row + 192 * NSB + 16 * sb));  // int8 scales of the super-block
+    r.hdr = __ldg((const uint4*)(row + 192 * NSB + 16 * sb));        // int8 scales of the super-block
     r.s = __ldg((const unsigned short*)(row + 208 * NSB + 2 * sb));  // d
     r.q = __ldg((const uint4*)(base + 64 * n + 32 * (q & 1) + l0));
     r.h = __ldg((const uint4*)(base + 128 + 32 * n + l0));
@@ -170,9 +179,13 @@ __device__ __forceinline__ float4 load4(const __half* p) {
   const float2 a = __half22float2(*(const __half2*)&u.x), b = __half22float2(*(const __half2*)&u.y);
   return make_float4(a.x, a.y, b.x, b.y);
 }
-__device__ __forceinline__ float4 load4(const float* p) { return *(const float4*)p; }
+__device__ __forceinline__ float4 load4(const float* p) {
+  return *(const float4*)p;
+}
 
-__device__ __forceinline__ void store4(float* p, float a, float b, float c, float d) { *(float4*)p = make_float4(a, b, c, d); }
+__device__ __forceinline__ void store4(float* p, float a, float b, float c, float d) {
+  *(float4*)p = make_float4(a, b, c, d);
+}
 __device__ __forceinline__ void store4(__half* p, float a, float b, float c, float d) {
   const __half2 u = __floats2half2_rn(a, b), v = __floats2half2_rn(c, d);
   *(uint2*)p = make_uint2(*(const uint32_t*)&u, *(const uint32_t*)&v);
@@ -188,9 +201,22 @@ __device__ __forceinline__ void store4(__half* p, float a, float b, float c, flo
 // Thread (ty, tx): tokens ty * TM .. + TM, columns tx * 4 .. + 4 and 128 + tx * 4 .. + 4.
 template <int TY, int MODE, int BT, typename AT, bool H16, typename OT = float>
 __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
-    const AT* __restrict__ A, int lda, const uint8_t* __restrict__ W, long eb, int rb, const int32_t* __restrict__ list,
-    const int4* __restrict__ tiles, const int32_t* __restrict__ ntiles, const float* __restrict__ wts, OT* __restrict__ out,
-    int ldo, int K, int I, int topk, float out_scale = 1.f, float clamp = 0.f) {
+    const AT* __restrict__ A,
+    int lda,
+    const uint8_t* __restrict__ W,
+    long eb,
+    int rb,
+    const int32_t* __restrict__ list,
+    const int4* __restrict__ tiles,
+    const int32_t* __restrict__ ntiles,
+    const float* __restrict__ wts,
+    OT* __restrict__ out,
+    int ldo,
+    int K,
+    int I,
+    int topk,
+    float out_scale = 1.f,
+    float clamp = 0.f) {
   constexpr int TM = BT / 8;
   // H16: tiles in fp16 and HFMA2 (twice the fp32 rate on sm_60) with fp16 sums over a
   // k-step of 16 columns, folded into the fp32 accumulators after every step
@@ -224,7 +250,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
 #pragma unroll
   for (int i = 0; i < TM; ++i)
 #pragma unroll
-    for (int c = 0; c < 8; ++c) acc[i][c] = 0.f;
+    for (int c = 0; c < 8; ++c)
+      acc[i][c] = 0.f;
 
   const int nks = K / KS;
   Raw raw;
@@ -240,17 +267,21 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
         av[0] = f.x, av[1] = f.y, av[2] = f.z, av[3] = f.w;
       } else {
 #pragma unroll
-        for (int i = 0; i < AV; ++i) av[i] = (float)arow[ks * KS + ak + i];
+        for (int i = 0; i < AV; ++i)
+          av[i] = (float)arow[ks * KS + ak + i];
       }
     } else {
 #pragma unroll
-      for (int i = 0; i < AV; ++i) av[i] = 0.f;
+      for (int i = 0; i < AV; ++i)
+        av[i] = 0.f;
     }
     __syncthreads();  // previous step's reads are done
 #pragma unroll
-    for (int i = 0; i < 16; ++i) Ws[i][tid] = (ST)v[i];
+    for (int i = 0; i < 16; ++i)
+      Ws[i][tid] = (ST)v[i];
 #pragma unroll
-    for (int i = 0; i < AV; ++i) As[ak + i][am] = (ST)av[i];
+    for (int i = 0; i < AV; ++i)
+      As[ak + i][am] = (ST)av[i];
     __syncthreads();
     if (ty * TM >= cnt) continue;  // a warp is one token group: skip the FMAs of empty rows
     if constexpr (H16) {
@@ -258,7 +289,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
 #pragma unroll
       for (int i = 0; i < TM; ++i)
 #pragma unroll
-        for (int c = 0; c < 4; ++c) hacc[i][c] = __float2half2_rn(0.f);
+        for (int c = 0; c < 4; ++c)
+          hacc[i][c] = __float2half2_rn(0.f);
 #pragma unroll
       for (int k = 0; k < KS; ++k) {
         half2 ap[TM / 2];
@@ -275,7 +307,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
         for (int i = 0; i < TM; ++i) {
           const half2 a2 = (i & 1) ? __high2half2(ap[i / 2]) : __low2half2(ap[i / 2]);
 #pragma unroll
-          for (int c = 0; c < 4; ++c) hacc[i][c] = __hfma2(a2, w[c], hacc[i][c]);
+          for (int c = 0; c < 4; ++c)
+            hacc[i][c] = __hfma2(a2, w[c], hacc[i][c]);
         }
       }
 #pragma unroll
@@ -302,7 +335,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
 #pragma unroll
       for (int i = 0; i < TM; ++i)
 #pragma unroll
-        for (int c = 0; c < 8; ++c) acc[i][c] = fmaf(a[i], w[c], acc[i][c]);
+        for (int c = 0; c < 8; ++c)
+          acc[i][c] = fmaf(a[i], w[c], acc[i][c]);
     }
   }
 
@@ -338,7 +372,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
 
 // out[t, n] = sum over the token's local slots of y[pos, n]
 template <typename YT>
-__global__ void sum_kernel(const YT* __restrict__ y, const int32_t* __restrict__ pos, __half* __restrict__ out, int N, int topk) {
+__global__ void
+sum_kernel(const YT* __restrict__ y, const int32_t* __restrict__ pos, __half* __restrict__ out, int N, int topk) {
   const int t = blockIdx.x;
   for (int n = threadIdx.x * 4; n < N; n += blockDim.x * 4) {
     float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
