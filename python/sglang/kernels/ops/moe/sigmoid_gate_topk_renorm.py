@@ -46,6 +46,8 @@ def _sigmoid_gate_topk_renorm_kernel(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     RETURN_PACKED_TOPK: tl.constexpr = False,
+    HAS_SUM_FLOOR: tl.constexpr = False,
+    sum_floor=0.0,
     ENABLE_PDL: tl.constexpr = False,
 ):
     tl.static_assert(
@@ -116,7 +118,10 @@ def _sigmoid_gate_topk_renorm_kernel(
     probs = tl.sigmoid(active)
     mask_a = offs_a < A
     probs = tl.where(mask_a[None, :], probs, 0.0)
-    weights = probs / tl.sum(probs, axis=1, keep_dims=True)
+    prob_sum = tl.sum(probs, axis=1, keep_dims=True)
+    if HAS_SUM_FLOOR:
+        prob_sum = tl.maximum(prob_sum, sum_floor)
+    weights = probs / prob_sum
     weights *= (route_scale * tl.load(global_scale_ptr)).to(weights.dtype)
 
     mask_rk = mask_m[:, None] & mask_k[None, :]
@@ -153,6 +158,7 @@ def sigmoid_gate_topk_renorm(
     bias: torch.Tensor,
     *,
     return_packed_topk: bool = False,
+    prob_sum_floor: float = 0.0,
 ):
     """Fused top-k + logsigmoid renorm (production sigmoid+bias gate path).
 
@@ -161,7 +167,8 @@ def sigmoid_gate_topk_renorm(
     plus `bias` (per routed expert, fp32). Returns
     (routed_weights[t,k], topk_indices[t,k] int32, shared_weights[t,s],
     packed_topk[t,k] int32); `return_packed_topk` fills the last and leaves the
-    first two None, otherwise the last is None.
+    first two None, otherwise the last is None. `prob_sum_floor` bounds the
+    renormalizing sum from below (0: no bound).
     """
     # Only column-stride-1 is required (the kernel reads rows via stride_lm). In
     # InklingGate the gate logits are a [t,258] slice of a padded [t,264] tensor, so
@@ -189,6 +196,7 @@ def sigmoid_gate_topk_renorm(
         and logits.stride(0) % 8 == 0
         and logits.data_ptr() % 32 == 0
         and torch.version.hip is None
+        and prob_sum_floor == 0.0
         and envs.SGLANG_OPT_USE_GATE_TOPK_JIT.get()
     ):
         return inkling_gate_topk_renorm_v2(
@@ -249,6 +257,8 @@ def sigmoid_gate_topk_renorm(
         BLOCK_SIZE_M=BLOCK_SIZE_M,
         BLOCK_SIZE_N=BLOCK_SIZE_N,
         RETURN_PACKED_TOPK=return_packed_topk,
+        HAS_SUM_FLOOR=prob_sum_floor > 0.0,
+        sum_floor=prob_sum_floor,
         **kwargs,
     )
     return routed_w, indices, shared_w, packed_indices

@@ -56,6 +56,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import clamped_relu2, shard_gdp_rows
+from sglang.srt.pascal import merged_steps
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -121,12 +122,63 @@ class StreamResidual(StreamRead):
         self.write_weight = _fp32(config.wide_residual_num_streams)
         self.retention = _fp32(config.wide_residual_num_streams)
 
-    def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+    def write(
+        self, streams: torch.Tensor, updates: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        # In FP32, like the streams: the sum can leave FP16's range.
+        update = updates[0].float()
+        for other in updates[1:]:
+            update = update + other
         return torch.addcmul(
             streams * self.retention.view(1, -1, 1),
-            update.float().unsqueeze(1),
+            update.unsqueeze(1),
             self.write_weight.view(1, -1, 1),
         )
+
+
+# A branch and its outputs, whose sum is still to be written to the streams.
+PendingWrite = tuple[StreamResidual, tuple[torch.Tensor, ...]]
+
+
+def write_and_read(
+    streams: torch.Tensor, pending: Optional[PendingWrite], *reads: StreamRead
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """The streams after ``pending``, and what each branch in ``reads`` reads from
+    them. May update ``streams`` in place."""
+    outs = _merged_write_and_read(streams, pending, reads)
+    if outs is not None:
+        return streams, outs
+    if pending is not None:
+        residual, updates = pending
+        streams = residual.write(streams, updates)
+    return streams, [read(streams) for read in reads]
+
+
+def _merged_write_and_read(
+    streams: torch.Tensor,
+    pending: Optional[PendingWrite],
+    reads: tuple[StreamRead, ...],
+) -> Optional[list[torch.Tensor]]:
+    if not merged_steps.enabled(streams):
+        return None
+    from sglang.kernels.ops.layernorm import stream_residual as kernel
+
+    residual, updates = pending if pending is not None else (None, ())
+    fp16 = all(u.dtype == torch.float16 and u.is_contiguous() for u in updates)
+    if (
+        not fp16
+        or not kernel.supports(streams.shape[-1])
+        or any(read.out_dtype != torch.float16 for read in reads)
+    ):
+        return None
+    return kernel.stream_residual(
+        streams,
+        [(read.read_weight, read.weight) for read in reads],
+        reads[0].eps,
+        updates,
+        retention=residual.retention if residual is not None else None,
+        write=residual.write_weight if residual is not None else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -223,13 +275,33 @@ class NemoChonkGDPMixer(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        self.projections = merged_steps.LinearGroup(
+            self.v_proj,
+            self.k_proj,
+            self.q_proj,
+            self.gate_proj,
+            self.a_proj,
+            self.b_proj,
+        )
+        self.projection_sizes = [
+            conv_dim,
+            self.value_dim,
+            self.num_heads,
+            n * self.num_heads,
+        ]
 
     def forward(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
-        mixed = torch.cat([p(x)[0] for p in (self.v_proj, self.k_proj, self.q_proj)], 1)
-        out = self.attn(
-            forward_batch, mixed_qkv=mixed, a=self.a_proj(x)[0], b=self.b_proj(x)[0]
-        )
-        out = self.norm(out.reshape(-1, self.value_dim), self.gate_proj(x)[0])
+        merged = self.projections(x)
+        if merged is not None:
+            mixed, gate, a, b = (
+                part.contiguous() for part in merged.split(self.projection_sizes, dim=1)
+            )
+        else:
+            vkq = (self.v_proj, self.k_proj, self.q_proj)
+            mixed = torch.cat([p(x)[0] for p in vkq], 1)
+            gate, a, b = (p(x)[0] for p in (self.gate_proj, self.a_proj, self.b_proj))
+        out = self.attn(forward_batch, mixed_qkv=mixed, a=a, b=b)
+        out = self.norm(out.reshape(-1, self.value_dim), gate)
         return self.o_proj(out)[0]
 
 
@@ -359,9 +431,19 @@ class NemoChonkMLP(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("down_proj", prefix),
         )
+        self.activated_up = merged_steps.LinearGroup(
+            self.up_proj, relu2_clamp=self.clamp_value
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(clamped_relu2(self.up_proj(x)[0], self.clamp_value))[0]
+        up = self.activated_up(x)
+        if up is None:
+            up = clamped_relu2(self.up_proj(x)[0], self.clamp_value)
+        return self.down_proj(up)[0]
+
+
+# llama.cpp's floor on the sum of the selected scores
+_ROUTE_SUM_FLOOR = 2.0**-14
 
 
 def route_score_space(
@@ -371,15 +453,31 @@ def route_score_space(
     topk: int,
     renormalize: bool,
     bias: torch.Tensor,
-    scale: float,
+    scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(sigmoid(logits) + bias), weight by the unbiased scores."""
+    if renormalize and merged_steps.enabled(gating_output):
+        from sglang.kernels.ops.moe.sigmoid_gate_topk_renorm import (
+            sigmoid_gate_topk_renorm,
+        )
+
+        weights, topk_ids, _, _ = sigmoid_gate_topk_renorm(
+            gating_output,
+            topk,
+            0,
+            1.0,
+            scale,
+            bias,
+            prob_sum_floor=_ROUTE_SUM_FLOOR,
+        )
+        return weights, topk_ids
     scores = gating_output.float().sigmoid()
     topk_ids = torch.topk(scores + bias, k=topk, dim=-1, sorted=False).indices
     weights = scores.gather(1, topk_ids)
     if renormalize:
-        # llama.cpp's floor on the sum
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(2.0**-14)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(
+            _ROUTE_SUM_FLOOR
+        )
     return weights * scale, topk_ids.to(torch.int32)
 
 
@@ -402,6 +500,10 @@ class NemoChonkMoE(nn.Module):
             )
         self.gate = _fp32(config.n_routed_experts, config.hidden_size)
         self.score_bias = _fp32(config.n_routed_experts)
+        self.route_scale = torch.tensor(
+            [config.routed_scaling_factor], dtype=torch.float32
+        )
+        self.one = torch.ones(1, dtype=torch.float32)
         self.experts = FusedMoE(
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
@@ -423,7 +525,7 @@ class NemoChonkMoE(nn.Module):
             custom_routing_function=functools.partial(
                 route_score_space,
                 bias=self.score_bias,
-                scale=config.routed_scaling_factor,
+                scale=self.route_scale,
             ),
         )
         self.topk.bind_runner_backend(self.experts.runner_backend)
@@ -451,8 +553,13 @@ class NemoChonkMoE(nn.Module):
         )
         self.tp_size = get_parallel().tp_size
 
-    def forward(self, x: torch.Tensor, routed_input: torch.Tensor) -> torch.Tensor:
-        router_logits = torch.matmul(routed_input.float(), self.gate.t())
+    def forward(
+        self, x: torch.Tensor, routed_input: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The shared and the routed output; their sum is the block's."""
+        router_logits = merged_steps.router_logits(routed_input, self.gate)
+        if router_logits is None:
+            router_logits = torch.matmul(routed_input.float(), self.gate.t())
         topk_output = self.topk(routed_input, router_logits)
         routed = self.experts(self.latent_down(routed_input)[0], topk_output)
         shared = self.shared_expert(x)
@@ -461,8 +568,18 @@ class NemoChonkMoE(nn.Module):
             both = torch.cat([routed, shared], dim=-1)
             both = tensor_model_parallel_all_reduce(both)
             routed, shared = both.split([routed.shape[-1], shared.shape[-1]], dim=-1)
-        # In FP32, like the streams it is written to: the sum can leave FP16's range.
-        return shared.float() + self.latent_up(self.routed_norm(routed))[0].float()
+        return shared.contiguous(), self.latent_up(self._norm_routed(routed))[0]
+
+    def _norm_routed(self, routed: torch.Tensor) -> torch.Tensor:
+        norm = self.routed_norm
+        if merged_steps.enabled(routed) and norm.out_dtype == torch.float16:
+            from sglang.kernels.ops.layernorm import stream_residual as kernel
+
+            if routed.dtype == torch.float16 and kernel.supports(routed.shape[-1]):
+                return kernel.rms_norm_fp16(
+                    routed.contiguous(), norm.weight, self.one, norm.eps
+                )
+        return norm(routed)
 
 
 # ---------------------------------------------------------------------------
@@ -498,16 +615,23 @@ class NemoChonkLayer(nn.Module):
             )
 
     def forward(
-        self, streams: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
+        self,
+        streams: torch.Tensor,
+        pending: Optional[PendingWrite],
+        forward_batch: ForwardBatch,
+    ) -> tuple[torch.Tensor, PendingWrite]:
+        """Takes and returns the streams with the last branch still to be written."""
         # The experts read the streams as they were before the mixer.
-        routed = [self.routed_read(streams)] if self.ffn_type == "moe" else []
-        update = self.mixer(self.mixer_residual(streams), forward_batch)
-        streams = self.mixer_residual.write(streams, update)
+        routed_read = [self.routed_read] if self.ffn_type == "moe" else []
+        streams, (x, *routed) = write_and_read(
+            streams, pending, self.mixer_residual, *routed_read
+        )
+        pending = self.mixer_residual, (self.mixer(x, forward_batch),)
         if self.ffn_type != "none":
-            update = self.mlp(self.ffn_residual(streams), *routed)
-            streams = self.ffn_residual.write(streams, update)
-        return streams
+            streams, (x,) = write_and_read(streams, pending, self.ffn_residual)
+            out = self.mlp(x, *routed)
+            pending = self.ffn_residual, out if isinstance(out, tuple) else (out,)
+        return streams, pending
 
 
 class NemoChonkModel(nn.Module):
@@ -543,9 +667,11 @@ class NemoChonkModel(nn.Module):
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         streams = input_embeds.float().unsqueeze(1).repeat(1, self.num_streams, 1)
+        pending = None
         for layer in self.layers:
-            streams = layer(streams, forward_batch)
-        return self.norm(streams)
+            streams, pending = layer(streams, pending, forward_batch)
+        _, (hidden_states,) = write_and_read(streams, pending, self.norm)
+        return hidden_states
 
 
 def _check_parallel_layout() -> None:

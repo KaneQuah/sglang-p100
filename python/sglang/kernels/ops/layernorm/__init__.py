@@ -152,3 +152,4 @@ for _fn in (
         )
     )
 del _fn
+_register_op("layernorm.stream_residual", KernelBackend.JIT, capabilities=CUDA_ONLY)
