@@ -372,7 +372,12 @@ class TestAgainstReference(_TinyFile):
             patch.object(RadixAttention, "forward", _dense_attention),
             torch.no_grad(),
         ):
-            hidden = model.model(input_ids, forward_batch=None)
+            # The prefill graph runner's positional order
+            hidden = model.model(input_ids, None, None, input_embeds=None)
+            for layer in model.model.layers:
+                if layer.ffn_type == "moe":
+                    # The CUDA path refuses to route without it
+                    self.assertIsNotNone(layer.mlp.topk.topk_config.output_format)
         logits = hidden.float() @ model.lm_head.qweight.float().T
         expected = _Reference(self.path)(input_ids)
         torch.testing.assert_close(logits, expected, rtol=0.02, atol=0.02)

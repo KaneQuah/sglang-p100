@@ -426,6 +426,7 @@ class NemoChonkMoE(nn.Module):
                 scale=config.routed_scaling_factor,
             ),
         )
+        self.topk.bind_runner_backend(self.experts.runner_backend)
         self.latent_down = ReplicatedLinear(
             config.hidden_size,
             config.moe_latent_size,
@@ -535,6 +536,7 @@ class NemoChonkModel(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
+        positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -603,7 +605,7 @@ class NemoChonkForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        hidden_states = self.model(input_ids, forward_batch, input_embeds)
+        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
