@@ -962,6 +962,9 @@ class Envs:
     # Two cards: read a prompt chunk in two halves, so that one half computes while
     # the other half's outputs are summed over the cards (pascal/prefill_overlap.py).
     SGLANG_PASCAL_PREFILL_OVERLAP = EnvBool(False)
+    # Pascal: VRAM slots per SGLANG_PASCAL_HOST_EXPERTS layer for the experts it used
+    # last; 0 reads every routed expert from system RAM (pascal/host_experts.py).
+    SGLANG_PASCAL_EXPERT_SLOTS = EnvInt(0)
     # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
     # torch ones (kernels/ops/attention/qsa_select_blocks.py).
     SGLANG_PASCAL_QSA_SELECT = EnvBool(True)

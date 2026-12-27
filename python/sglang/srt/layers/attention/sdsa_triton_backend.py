@@ -36,8 +36,9 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-# Query rows attended at once: each gathers its own index_topk keys and values.
-_EXTEND_ROWS = 64
+# Query rows attended at once. Each gathers its own index_topk keys and values: at
+# 2,048 of width 256, about 6 MB a row.
+_EXTEND_ROWS = 16
 # Bound on the index keys one decode step gathers at once.
 _DECODE_KEY_BYTES = 128 << 20
 

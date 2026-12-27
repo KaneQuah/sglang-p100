@@ -972,6 +972,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             staged = staged_experts(layer, x.shape[0])
             if staged is not None:
                 w1, w2 = staged[1]["w13_qweight"], staged[1]["w2_qweight"]
+            slots = layer._pascal_expert_slots
+            if staged is None and slots is not None and slots.holds(topk_ids):
+                # ids become slots of the layer's VRAM copies
+                w1, w2, topk_weights, topk_ids = slots.resident(topk_weights, topk_ids)
         output = fused_moe_gguf(
             x=x,
             w1=w1,
