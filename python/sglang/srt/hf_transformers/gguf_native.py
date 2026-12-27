@@ -228,7 +228,7 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     checkpoint loader rejects, and its converters key on ``tokenizer.ggml.model``
     (here "gpt2") which loses both the special-token block and the pre-tokenizer
     regex. So the tokenizers spec is assembled directly instead: a byte-level BPE
-    over the NORMAL tokens, the CONTROL tokens registered as added specials, and
+    over the file's tokens, the CONTROL ones registered as added specials, and
     the split regex named by ``tokenizer.ggml.pre``.
     """
     import json
@@ -254,8 +254,9 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     control_ids = [
         i for i, t in enumerate(token_types) if t == _GGML_TOKEN_TYPE_CONTROL
     ]
-    control = set(control_ids)
-    vocab = {tok: i for i, tok in enumerate(tokens) if i not in control}
+    # An added token keeps its id only if the model's vocabulary holds it too;
+    # otherwise tokenizers numbers it after the vocabulary.
+    vocab = {tok: i for i, tok in enumerate(tokens)}
 
     def token_of(key):
         idx = meta.get(f"tokenizer.ggml.{key}")

@@ -28,6 +28,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.configs.nemochonk import NemoChonkConfig  # noqa: E402
 from sglang.srt.hf_transformers.gguf_native import (  # noqa: E402
     _PRE_TOKENIZER_REGEX,
+    build_gguf_tokenizer,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa: E402
 from sglang.srt.layers.quantization.gguf import GGUFConfig  # noqa: E402
@@ -427,6 +428,31 @@ class TestTensorParallelShards(_TinyFile):
             with self.assertRaisesRegex(ValueError, "score_bias"):
                 with self._loaded():
                     pass
+
+
+class TestTokenizerIds(CustomTestCase):
+    def test_leading_control_tokens_keep_the_file_ids(self):
+        tokens = ["<unk>", "<s>", "</s>", "[INST]", "a", "b", "ab"]
+        control = gguf.TokenType.CONTROL
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tokenizer.gguf"
+            writer = gguf.GGUFWriter(str(path), "nemochonk")
+            writer.add_tokenizer_model("gpt2")
+            writer.add_tokenizer_pre("tekken-num3")
+            writer.add_token_list(tokens)
+            writer.add_token_types([control] * 4 + [gguf.TokenType.NORMAL] * 3)
+            writer.add_token_merges(["a b"])
+            writer.add_bos_token_id(1)
+            writer.add_eos_token_id(2)
+            writer.add_add_bos_token(True)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            tokenizer = build_gguf_tokenizer(str(path))
+        self.assertEqual(tokenizer("[INST]aba</s>")["input_ids"], [1, 3, 6, 4, 2])
+        self.assertEqual(tokenizer.convert_tokens_to_ids(tokens), list(range(7)))
+        self.assertEqual(tokenizer.decode([3, 6], skip_special_tokens=True), "ab")
 
 
 class TestTokenizerSplit(CustomTestCase):

@@ -120,17 +120,29 @@ take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 ### NemoChonk (Mistral 5 Nano, 95B-A7B)
 
 Text only, from a llama.cpp GGUF whose tensors use the legacy, K-quant or IQ types. MXFP4 tensors (the Q3_K_XL file)
-are not supported. **Not yet run on a P100:** loading and the model's maths are checked on a CPU against a
-transcription of llama.cpp's graph (`test/registered/unit/models/test_nemochonk.py`); speed and memory are not measured.
+are not supported. The model's maths are checked on a CPU against a transcription of llama.cpp's graph
+(`test/registered/unit/models/test_nemochonk.py`), and the real file has run on two P100s (below).
 
 ```bash
 # IQ3_XXS (37 GB) on 2 cards: the weights without the token table are 33.0 GiB, so
-# some MoE layers have to live in system RAM. The layer list is an estimate.
-SGLANG_PASCAL_HOST_EXPERTS="3-5,7-9" NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
+# some MoE layers have to live in system RAM. Six of them were not enough.
+SGLANG_PASCAL_HOST_EXPERTS="3-5,7-10,12-14" NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
   --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 \
-  --mem-fraction-static 0.90 --chunked-prefill-size 4096 --max-mamba-cache-size 10
+  --mem-fraction-static 0.90 --chunked-prefill-size 1024 --max-mamba-cache-size 10 \
+  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384
 ```
+
+Measured with these settings, one chat, 256 tokens written, nothing cached, two runs each:
+
+| Prompt tokens | First token (s) | Reading (tok/s) | Writing (tok/s) |
+|---|---|---|---|
+| 100 | 2.96, 2.98 | 33.8, 33.6 | 12.45, 12.45 |
+| 4,000 | 16.4, 16.8 | 244, 238 | 12.48, 12.46 |
+| 7,500 | 32.5, 35.9 | 231, 209 | 12.47, 12.46 |
+
+Peak VRAM was 14.4 GiB a card, and start-up took about 7 minutes. Several chats at once, contexts above 8k and
+accuracy beyond a few hand-checked answers are not measured.
 
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.
