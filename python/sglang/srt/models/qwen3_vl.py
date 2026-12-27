@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.vision import (
     FLASHINFER_WORKSPACE_SIZE_BYTES,
     VisionAttention,
     VisionAttentionMetadata,
+    VisionSdpaAttention,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -975,7 +976,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
 
         # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
         actual_seq_lengths_cpu = None
-        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+        if isinstance(self.blocks[0].attn.qkv_backend, VisionSdpaAttention):
             actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,

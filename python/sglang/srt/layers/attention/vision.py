@@ -106,7 +106,10 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
-from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
+from sglang.srt.layers.rotary_embedding.utils import (
+    apply_rotary_pos_emb_native_chunked,
+    apply_rotary_pos_emb_native_eager,
+)
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.pascal import is_pascal
 
@@ -1839,11 +1842,13 @@ class VisionAttention(nn.Module):
             # CPU-to-CUDA copy. The eager version is captured as part of the
             # graph, so its pointwise work is still replayed without launch
             # overhead.
-            rotary_fn = (
-                apply_rotary_pos_emb_native_eager
-                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                else apply_rotary_pos_emb
-            )
+            if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
+                rotary_fn = apply_rotary_pos_emb_native_eager
+            elif is_pascal():
+                # q and k are this call's own contiguous copies.
+                rotary_fn = apply_rotary_pos_emb_native_chunked
+            else:
+                rotary_fn = apply_rotary_pos_emb
             q, k = rotary_fn(q, k, cos, sin)
             q = q.view(original_q_shape)
             k = k.view(original_k_shape)

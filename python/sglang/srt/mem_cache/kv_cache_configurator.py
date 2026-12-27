@@ -3738,8 +3738,11 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        mamba_gb = 0.0
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
+            mamba_gb = rest_memory
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+            mamba_gb -= rest_memory
             # The KV pool is backed after capture; keep the slack in its bound.
             rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
@@ -3747,10 +3750,10 @@ class KVCacheConfigurator:
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation and the draft KV ring come out of the
-            # budget at any fraction, so the fraction has to leave room for them
-            # as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb
+            # The multimodal reservation, the draft KV ring and the Mamba states
+            # come out of the budget at any fraction, so the fraction has to leave
+            # room for them as well as for the weights.
+            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + mamba_gb
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
@@ -3764,7 +3767,8 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations and the draft KV ring). "
+                f"reserved for multimodal allocations, the draft KV ring and the "
+                f"Mamba states). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 
