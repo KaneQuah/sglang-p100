@@ -39,6 +39,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.srt.environ import envs
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,12 @@ def _module():
     )
 
 
+def _text_only(tokens: torch.Tensor) -> torch.Tensor:
+    """``tokens`` as int32 with 0 for images and videos. Their placeholders are 62-bit
+    hashes outside the vocabulary: they neither fit the history nor can be drafted."""
+    return tokens.masked_fill(tokens >= MM_PAD_SHIFT_VALUE, 0).to(torch.int32)
+
+
 class LookupDrafter:
     def __init__(self, slots: int, context_len: int, width: int, device, tp_group=None):
         self.tp_group = tp_group if tp_group is not None and tp_group.world_size > 1 else None
@@ -113,8 +120,8 @@ class LookupDrafter:
             slot, start, n = slots[i], int(batch.prefix_lens[i]), int(batch.extend_lens[i])
             if start and self.have.get(slot) != (req.rid, start):
                 ids = (list(req.origin_input_ids) + list(req.output_ids))[:start]
-                self.hist[slot, : len(ids)] = torch.tensor(ids, dtype=torch.int32).to(self.hist.device)
-            self.hist[slot, start : start + n] = batch.input_ids[offset : offset + n]
+                self.hist[slot, : len(ids)] = _text_only(torch.tensor(ids)).to(self.hist.device)
+            self.hist[slot, start : start + n] = _text_only(batch.input_ids[offset : offset + n])
             self.have[slot] = (req.rid, start + n)
             offset += n
         if next_token_ids is not None and next_token_ids.numel() == len(batch.reqs):
