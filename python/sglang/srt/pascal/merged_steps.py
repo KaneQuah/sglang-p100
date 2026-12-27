@@ -59,6 +59,14 @@ class LinearGroup:
         return mv.gguf_l8_multi_mv(x, self._table, rows, self.relu2_clamp)
 
 
+# The routing kernel's launch settings change above this, which would compile it again while serving.
+_ROUTE_MAX_TOKENS = 128
+
+
+def merges_routing(logits: torch.Tensor) -> bool:
+    return enabled(logits) and logits.shape[0] <= _ROUTE_MAX_TOKENS
+
+
 def router_logits(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor | None:
     """x [T, K] fp16 @ gate [N, K].T fp32 for a few tokens, or None."""
     from sglang.kernels.ops.gemm import fp32_mv as mv
@@ -73,15 +81,28 @@ def router_logits(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor | None:
     return mv.fp32_mv(x, gate)
 
 
-# Above this the experts run one by one, each as a matmul over its tokens.
-_RELU2_MAX_TOKENS = 256
+# Above these the experts run one by one, each as a matmul over its tokens. The merged kernel reads an
+# expert once a route, the other path once a batch, which decides over PCIe: a 100-token prompt took
+# 440 ms per layer of experts in RAM, against 10 ms in VRAM.
+_RELU2_MAX_TOKENS = 512
+_RELU2_MAX_TOKENS_HOST = 64
 
 
 def relu2_experts(
-    x, w1, w2, topk_weights, topk_ids, up_type: int, down_type: int, clamp: float, out
+    x,
+    w1,
+    w2,
+    topk_weights,
+    topk_ids,
+    up_type: int,
+    down_type: int,
+    clamp: float,
+    out,
+    in_host_memory: bool = False,
 ) -> torch.Tensor | None:
     """Ungated squared-ReLU experts, routed and summed into ``out`` [T, H], or None."""
-    if not enabled(x) or not 0 < x.shape[0] <= _RELU2_MAX_TOKENS:
+    limit = _RELU2_MAX_TOKENS_HOST if in_host_memory else _RELU2_MAX_TOKENS
+    if not enabled(x) or not 0 < x.shape[0] <= limit:
         return None
     from sglang.kernels.ops.moe import gguf_l8_relu2_moe as moe
 

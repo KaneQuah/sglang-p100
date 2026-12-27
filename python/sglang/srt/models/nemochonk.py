@@ -456,7 +456,7 @@ def route_score_space(
     scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(sigmoid(logits) + bias), weight by the unbiased scores."""
-    if renormalize and merged_steps.enabled(gating_output):
+    if renormalize and merged_steps.merges_routing(gating_output):
         from sglang.kernels.ops.moe.sigmoid_gate_topk_renorm import (
             sigmoid_gate_topk_renorm,
         )
