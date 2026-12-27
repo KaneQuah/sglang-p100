@@ -150,21 +150,32 @@ Measured on two P100s, one chat, 256 tokens written, nothing cached, two runs ea
 
 | MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
 |---|---|---|---|---|
-| 22, 24, 29, 30, 32, 33 (above) | 128 | 28.1-28.7 | 44-45 / 241-243 / 231-235 | 16,153 MiB |
+| 22, 24, 29, 30, 32, 33 (above) | 128 | 41.7-43.3 | 75-77 / 240-243 / 237-239 | 16,089 MiB |
+
+The first word of a 100-token prompt takes 1.3 s, of a 4,000-token one 16.6 s. The same with
+`SGLANG_PASCAL_MERGED_STEPS=0`, which turns the merged kernels below off:
+
+| MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
+|---|---|---|---|---|
+| 22, 24, 29, 30, 32, 33 (above) | 128 | 27.8-28.7 | 43-45 / 235-243 / 225-235 | 16,153 MiB |
 | 14, 15, 17, 19, 22, 24, 29, 30 | 128 | 27.8-28.6 | 40-41 / 224 / 212-216 | 15,261 MiB |
 | 3-5, 7-9 | none | 16.7 | 38 / 187-188 / 178 | 15,901 MiB |
 
 - The late layers reuse few experts within a chat: about 95% of their routes found the expert in a slot. The early
   ones (3 to 9) reuse far fewer.
 - The first setup peaks close to 16 GB. For more chats or a larger `--max-total-tokens`, start from the second.
-- Not measured: several chats at once, contexts above 8k, and accuracy beyond a few hand-checked answers.
+- Accuracy: 97 of the first 100 GSM8K questions with the merged kernels, 98 without (sgl-eval 0.1.3, temperature 1.0,
+  top-p 1.0, min-p 0.005, reasoning effort high, up to 7,000 tokens; none was cut off).
+- Not measured: several chats at once, contexts above 8k, and tool calls.
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
 - The model always thinks first: its template takes `reasoning_effort` low, high (the default) or max, not none.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.
 - The token table (1.6 GB as fp16) always stays in pinned RAM.
 - MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
-- Experts run on the generic GGUF kernels; the fused Pascal ones cover gated SiLU experts only. Prompts of more than
-  64 tokens take one product per routed expert, which is slow with 512 experts.
+- Merged kernels (`python/sglang/srt/pascal/merged_steps.py`): one launch for the projections of a GDP layer, for each
+  read and write of the residual streams, for the router, and for the routed experts of up to 512 tokens. They fetch each
+  row of weights ahead, because on a P100 weights outside the 4 MB L2 otherwise stream at only about 76 GB/s.
+  Larger chunks, and experts read straight from RAM for more than 64 tokens, take one product per expert.
 - No MTP drafting, HiCache or PD disaggregation.
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is

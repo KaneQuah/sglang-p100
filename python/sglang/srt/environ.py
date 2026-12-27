@@ -965,6 +965,9 @@ class Envs:
     # Pascal: VRAM slots per SGLANG_PASCAL_HOST_EXPERTS layer for the experts it used
     # last; 0 reads every routed expert from system RAM (pascal/host_experts.py).
     SGLANG_PASCAL_EXPERT_SLOTS = EnvInt(0)
+    # Pascal: run a decode step's small operations as merged kernels, and GGUF mat-vecs with
+    # the next row fetched ahead (pascal/merged_steps.py). False restores the separate ones.
+    SGLANG_PASCAL_MERGED_STEPS = EnvBool(True)
     # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
     # torch ones (kernels/ops/attention/qsa_select_blocks.py).
     SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
