@@ -325,11 +325,14 @@ def check_experts_prefill() -> None:
     from sglang.kernels.ops.moe.gguf_l8_relu2_moe import gguf_l8_relu2_moe
     from sglang.kernels.ops.moe.gguf_relu2_moe_prefill import gguf_relu2_moe_prefill
 
-    for up_type, down_type in ((21, 18), (18, 22), (22, 17), (17, 16)):
+    timed = ((21, 18), (18, 22), (22, 17), (17, 16))
+    others = ((18, 18), (22, 18), (18, 17), (21, 22), (21, 21))
+    for up_type, down_type in timed + others:
         w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
         w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
         liked = torch.randn(512, device="cuda")  # experts are not equally popular
-        for tokens in (3, 65, 128, 256, 512, 1024, 2500):
+        lengths = (3, 65, 128, 256, 512, 1024, 2500)
+        for tokens in lengths if (up_type, down_type) in timed else (3, 1024):
             x = torch.randn(tokens, 768, device="cuda").half() * 0.02
             ids = (
                 (torch.randn(tokens, 512, device="cuda") + liked).topk(10).indices.int()
