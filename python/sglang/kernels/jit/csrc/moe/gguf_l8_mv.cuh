@@ -5,14 +5,13 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/utils.cuh>
 
-#include <cuda_fp16.h>
-
 #include "gguf_iq_lane.cuh"
-
 #include <algorithm>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 namespace sglang {
 namespace gguf_l8_mv {
@@ -30,12 +29,15 @@ __device__ __forceinline__ float dot4s(uint32_t w, uint32_t s, const float* x, f
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  for (int o = 16; o > 0; o >>= 1)
+    v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
 
 // x staged fp32 with 4 floats of pad every 4 groups of 8 (distinct banks per warp phase)
-__device__ __host__ __forceinline__ constexpr int l8x_pos(int G) { return 8 * G + 4 * (G >> 2); }
+__device__ __host__ __forceinline__ constexpr int l8x_pos(int G) {
+  return 8 * G + 4 * (G >> 2);
+}
 
 // The block writes its MT rows of x (rows >= M are zero) to xs, l8x_pos(K / 8) floats a row.
 template <int MT>
@@ -58,10 +60,11 @@ constexpr int kF16 = 1;  // ggml's F16: plain fp16 rows
 
 // This lane's part of a row's dot with each staged x; lane l takes columns 8 l .. + 7 of a super-block.
 template <int TY, int MT, typename P>
-__device__ __forceinline__ void l8_row(P row, const float* __restrict__ xs, int KP, int nsb,
-                                       int lane, float (&acc)[MT]) {
+__device__ __forceinline__ void
+l8_row(P row, const float* __restrict__ xs, int KP, int nsb, int lane, float (&acc)[MT]) {
 #pragma unroll
-  for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+  for (int m = 0; m < MT; ++m)
+    acc[m] = 0.f;
 #pragma unroll 4
   for (int sb = 0; sb < nsb; ++sb) {
     const int xo = l8x_pos(32 * sb + lane);
@@ -70,7 +73,8 @@ __device__ __forceinline__ void l8_row(P row, const float* __restrict__ xs, int 
       const __half2* h = reinterpret_cast<const __half2*>(&raw);
       float2 w[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) w[i] = __half22float2(h[i]);
+      for (int i = 0; i < 4; ++i)
+        w[i] = __half22float2(h[i]);
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
         const float4 a0 = *reinterpret_cast<const float4*>(xs + m * KP + xo);
@@ -145,15 +149,23 @@ __device__ __forceinline__ __half relu2_clamped(__half h, float clamp) {
 
 // y[m, seg.start + r] = x[m] . W_seg[r], over the rows of every matrix; with clamp > 0 its squared ReLU.
 template <int MT>
-__global__ void __launch_bounds__(kWarps * 32) l8_multi_mv_kernel(const Segs segs, const __half* __restrict__ x,
-                                                                  __half* __restrict__ y, int M, int K, long ldx,
-                                                                  long ldy, int row_smem, float clamp) {
+__global__ void __launch_bounds__(kWarps * 32) l8_multi_mv_kernel(
+    const Segs segs,
+    const __half* __restrict__ x,
+    __half* __restrict__ y,
+    int M,
+    int K,
+    long ldx,
+    long ldy,
+    int row_smem,
+    float clamp) {
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, stride = gridDim.x * kWarps;
   int si = 0, r = blockIdx.x * kWarps + warp;
   RowFetch next;
   const auto fetch = [&]() {
-    while (si + 1 < segs.n && r >= segs.s[si + 1].start) ++si;
+    while (si + 1 < segs.n && r >= segs.s[si + 1].start)
+      ++si;
     const Seg& s = segs.s[si];
     next.load(s.w + (r - s.start) * s.rb, staged_bytes(s.type, K), lane);
   };
@@ -170,11 +182,14 @@ __global__ void __launch_bounds__(kWarps * 32) l8_multi_mv_kernel(const Segs seg
     if (r < segs.rows) fetch();
     float acc[MT];
     switch (type) {
-#define L8_CASE(T) case T: l8_row<T, MT>(row, xs, KP, nsb, lane, acc); break;
-      L8_CASE(12) L8_CASE(16) L8_CASE(17) L8_CASE(18) L8_CASE(19) L8_CASE(20) L8_CASE(21) L8_CASE(22) L8_CASE(23)
-      L8_CASE(29)
+#define L8_CASE(T)                              \
+  case T:                                       \
+    l8_row<T, MT>(row, xs, KP, nsb, lane, acc); \
+    break;
+      L8_CASE(12)
+      L8_CASE(16) L8_CASE(17) L8_CASE(18) L8_CASE(19) L8_CASE(20) L8_CASE(21) L8_CASE(22) L8_CASE(23) L8_CASE(29)
 #undef L8_CASE
-      default: l8_row<kF16, MT>(direct, xs, KP, nsb, lane, acc);
+          default : l8_row<kF16, MT>(direct, xs, KP, nsb, lane, acc);
     }
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
@@ -187,19 +202,29 @@ __global__ void __launch_bounds__(kWarps * 32) l8_multi_mv_kernel(const Segs seg
   }
 }
 
-__device__ __forceinline__ void put(__half* y, float v, float clamp) { *y = relu2_clamped(__float2half(v), clamp); }
-__device__ __forceinline__ void put(float* y, float v, float weight) { *y = v * weight; }
+__device__ __forceinline__ void put(__half* y, float v, float clamp) {
+  *y = relu2_clamped(__float2half(v), clamp);
+}
+__device__ __forceinline__ void put(float* y, float v, float weight) {
+  *y = v * weight;
+}
 
 // Route p sends x[p / per_x] through expert ids[p]: y[p, r] = put(x . W[ids[p], r]); a negative id gives zeros.
 // fp16 y: the squared ReLU of the up projection. fp32 y: the down projection times the route's weight.
 // grid (blocks a route, routes).
 template <int TY, typename Y>
-__global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(const __half* __restrict__ x,
-                                                                   const uint8_t* __restrict__ w,
-                                                                   const int32_t* __restrict__ ids,
-                                                                   const float* __restrict__ weights, Y* __restrict__ y,
-                                                                   int per_x, int N, int K, int64_t rb, int row_smem,
-                                                                   float clamp) {
+__global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ weights,
+    Y* __restrict__ y,
+    int per_x,
+    int N,
+    int K,
+    int64_t rb,
+    int row_smem,
+    float clamp) {
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, stride = gridDim.x * kWarps;
   const int p = blockIdx.y, e = ids[p], nsb = K / 256, bytes = nsb * gguf_iq::sb_bytes<TY>();
@@ -230,12 +255,13 @@ __global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(const __half*
 }
 
 // out[t, n] = fp16(sum_k y[t * top_k + k, n]); grid (N / 128, tokens)
-__global__ void __launch_bounds__(128) route_sum_kernel(const float* __restrict__ y, __half* __restrict__ out,
-                                                        int top_k, int N) {
+__global__ void __launch_bounds__(128)
+    route_sum_kernel(const float* __restrict__ y, __half* __restrict__ out, int top_k, int N) {
   const int n = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
   if (n >= N) return;
   float sum = 0.f;
-  for (int k = 0; k < top_k; ++k) sum += y[((int64_t)t * top_k + k) * N + n];
+  for (int k = 0; k < top_k; ++k)
+    sum += y[((int64_t)t * top_k + k) * N + n];
   out[(int64_t)t * N + n] = __float2half(sum);
 }
 
@@ -244,16 +270,25 @@ __global__ void __launch_bounds__(128) route_sum_kernel(const float* __restrict_
 /// Ungated experts of top_k routes a token: x [T, H] fp16, w1 [E, I, bytes] of type TY1, w2 [E, H, bytes] of type
 /// TY2, ids and weights [T, top_k], out [T, H] fp16. up [T * top_k, I] fp16 and down [T * top_k, H] fp32 are scratch.
 template <int TY1, int TY2>
-void gguf_l8_relu2_moe_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w1, tvm::ffi::TensorView w2,
-                           tvm::ffi::TensorView ids, tvm::ffi::TensorView weights, tvm::ffi::TensorView up,
-                           tvm::ffi::TensorView down, tvm::ffi::TensorView out, double clamp, int64_t blocks) {
+void gguf_l8_relu2_moe_run(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView w1,
+    tvm::ffi::TensorView w2,
+    tvm::ffi::TensorView ids,
+    tvm::ffi::TensorView weights,
+    tvm::ffi::TensorView up,
+    tvm::ffi::TensorView down,
+    tvm::ffi::TensorView out,
+    double clamp,
+    int64_t blocks) {
   using namespace host;
   using namespace gguf_l8_mv;
   auto device = SymbolicDevice{};
   auto T = SymbolicSize{"tokens"}, H = SymbolicSize{"hidden"}, I = SymbolicSize{"intermediate"};
   auto E = SymbolicSize{"experts"}, R = SymbolicSize{"top_k"}, P = SymbolicSize{"routes"};
   auto B1 = SymbolicSize{"up row bytes"}, B2 = SymbolicSize{"down row bytes"};
-  TensorMatcher({T, H}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).ensure_alignment(8).verify(x).verify(out);
+  TensorMatcher({T, H}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).ensure_alignment(8).verify(x).verify(
+      out);
   TensorMatcher({E, I, B1}).with_dtype<uint8_t>().verify(w1);  // may be host memory mapped for the GPU
   TensorMatcher({E, H, B2}).with_dtype<uint8_t>().verify(w2);
   TensorMatcher({T, R}).with_dtype<int32_t>().with_device(device).verify(ids);
@@ -269,20 +304,44 @@ void gguf_l8_relu2_moe_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w1, tvm:
   const auto* idp = static_cast<const int32_t*>(ids.data_ptr());
   auto* upp = static_cast<__half*>(up.data_ptr());
   auto* dnp = static_cast<float*>(down.data_ptr());
-  const auto launch = [&](auto kernel, const __half* in, const tvm::ffi::TensorView& w, const float* wts, auto* y,
-                          int per_x, int n, int k, int64_t rb) {
+  const auto launch = [&](auto kernel,
+                          const __half* in,
+                          const tvm::ffi::TensorView& w,
+                          const float* wts,
+                          auto* y,
+                          int per_x,
+                          int n,
+                          int k,
+                          int64_t rb) {
     const int row_smem = (int)(rb + 15) / 16 * 16 + 16;
     const size_t smem = (size_t)kWarps * row_smem + (size_t)l8x_pos(k / 8) * sizeof(float);
     CHECK_HOST(row_smem <= 512 * kRowLoads && smem <= 48 * 1024) << "gguf_l8_relu2_moe: rows too long";
-    const int g = (int)std::max<int64_t>(1, std::min<int64_t>((blocks + routes - 1) / routes, (n + kWarps - 1) / kWarps));
-    kernel<<<dim3(g, routes), kWarps * 32, smem, st>>>(in, static_cast<const uint8_t*>(w.data_ptr()), idp, wts, y, per_x,
-                                                       n, k, rb, row_smem, (float)clamp);
+    const int g =
+        (int)std::max<int64_t>(1, std::min<int64_t>((blocks + routes - 1) / routes, (n + kWarps - 1) / kWarps));
+    kernel<<<dim3(g, routes), kWarps * 32, smem, st>>>(
+        in, static_cast<const uint8_t*>(w.data_ptr()), idp, wts, y, per_x, n, k, rb, row_smem, (float)clamp);
     CHECK_CUDA(cudaGetLastError());
   };
-  launch(l8_routed_mv_kernel<TY1, __half>, static_cast<const __half*>(x.data_ptr()), w1, (const float*)nullptr, upp,
-         top_k, i, h, (int64_t)B1.unwrap());
-  launch(l8_routed_mv_kernel<TY2, float>, (const __half*)upp, w2, static_cast<const float*>(weights.data_ptr()), dnp, 1,
-         h, i, (int64_t)B2.unwrap());
+  launch(
+      l8_routed_mv_kernel<TY1, __half>,
+      static_cast<const __half*>(x.data_ptr()),
+      w1,
+      (const float*)nullptr,
+      upp,
+      top_k,
+      i,
+      h,
+      (int64_t)B1.unwrap());
+  launch(
+      l8_routed_mv_kernel<TY2, float>,
+      (const __half*)upp,
+      w2,
+      static_cast<const float*>(weights.data_ptr()),
+      dnp,
+      1,
+      h,
+      i,
+      (int64_t)B2.unwrap());
   route_sum_kernel<<<dim3((h + 127) / 128, (int)T.unwrap()), 128, 0, st>>>(
       dnp, static_cast<__half*>(out.data_ptr()), top_k, h);
   CHECK_CUDA(cudaGetLastError());
@@ -291,8 +350,8 @@ void gguf_l8_relu2_moe_run(tvm::ffi::TensorView x, tvm::ffi::TensorView w1, tvm:
 /// y [M, rows of all matrices] = x [M, K] @ [W_0; W_1; ..]^T, M <= 2, K % 256 == 0.
 /// table: int64 on the CPU, a row {address, row bytes, first output column, type} per matrix; the
 /// caller checked the matrices and keeps them alive. clamp > 0 applies the squared ReLU.
-inline void gguf_l8_multi_mv_run(tvm::ffi::TensorView x, tvm::ffi::TensorView table, tvm::ffi::TensorView y,
-                                 double clamp, int64_t blocks) {
+inline void gguf_l8_multi_mv_run(
+    tvm::ffi::TensorView x, tvm::ffi::TensorView table, tvm::ffi::TensorView y, double clamp, int64_t blocks) {
   using namespace host;
   using namespace gguf_l8_mv;
   auto device = SymbolicDevice{};

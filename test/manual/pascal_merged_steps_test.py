@@ -209,7 +209,9 @@ def check_streams() -> None:
     )
     t0 = queued_us([lambda: F.rms_norm(x.float(), (768,), norm, 1e-5).half()])
     print(
-        f"routed norm: {t0:.1f} -> {queued_us([lambda: rms_norm_fp16(x, norm, one, 1e-5)]):.1f} us"
+        f"routed norm: {t0:.1f} -> {queued_us([lambda: rms_norm_fp16(
+                    x, norm, one, 1e-5
+                )]):.1f} us"
     )
 
 
@@ -244,11 +246,15 @@ def check_router() -> None:
         torch.testing.assert_close(dense[0], dense[1], rtol=1e-5, atol=1e-6)
         if tokens == 1:
             print(
-                f"router top-k: {separate(lambda: queued_us([route])):.1f} -> {queued_us([route]):.1f} us"
+                f"router top-k: {separate(lambda: queued_us(
+                        [route]
+                    )):.1f} -> {queued_us([route]):.1f} us"
             )
             t0 = queued_us([lambda g=g: x.float() @ g.T for g in gates])
             print(
-                f"router logits: {t0:.1f} -> {queued_us([lambda g=g: fp32_mv(x, g) for g in gates]):.1f} us"
+                f"router logits: {t0:.1f} -> {queued_us([lambda g=g: fp32_mv(
+                            x, g
+                        ) for g in gates]):.1f} us"
             )
 
 

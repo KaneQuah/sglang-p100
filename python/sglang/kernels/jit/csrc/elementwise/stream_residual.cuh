@@ -4,16 +4,18 @@
 //   out_r[t] = fp16(x * rsqrt(mean(x^2) + eps) * norm_r),  x = sum_s read_r[s] * streams[t, s]
 // One block a token: 256 threads (fewer below 1024 channels) of 4 channels each, D / 1024 times.
 #include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/utils.cuh>
 
-#include <cuda_fp16.h>
-
 #include <cstdint>
+#include <cuda_fp16.h>
 
 namespace sglang {
 namespace stream_residual {
 
-__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 load4(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
 __device__ __forceinline__ float4 load4(const __half* p) {
   const uint2 raw = *reinterpret_cast<const uint2*>(p);
   const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
@@ -35,11 +37,15 @@ constexpr int kThreads = D < 1024 ? D / 4 : 256;
 
 // T_IN: fp32 streams, or fp16 when they are only read. U: branch outputs to write, 0 to 2. R: reads.
 template <typename T_IN, int S, int D, int U, int R>
-__global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, const float* __restrict__ retention,
-                                                             const float* __restrict__ write,
-                                                             const __half* __restrict__ update0,
-                                                             const __half* __restrict__ update1, Read read0, Read read1,
-                                                             float eps) {
+__global__ void __launch_bounds__(kThreads<D>) stream_kernel(
+    T_IN* streams,
+    const float* __restrict__ retention,
+    const float* __restrict__ write,
+    const __half* __restrict__ update0,
+    const __half* __restrict__ update1,
+    Read read0,
+    Read read1,
+    float eps) {
   constexpr int NT = kThreads<D>, N = D / (4 * NT), W = NT / 32;
   static_assert(N * 4 * NT == D && NT % 32 == 0, "D: a multiple of 128 below 1024, else of 1024");
   const int t = blockIdx.x, tid = threadIdx.x;
@@ -47,7 +53,8 @@ __global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, cons
   float4 x[R][N];
   float sq[R];
 #pragma unroll
-  for (int r = 0; r < R; ++r) sq[r] = 0.f;
+  for (int r = 0; r < R; ++r)
+    sq[r] = 0.f;
 #pragma unroll
   for (int i = 0; i < N; ++i) {
     const int c = 4 * (tid + i * NT);
@@ -55,7 +62,8 @@ __global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, cons
     if constexpr (U > 0) u = load4(update0 + (long)t * D + c);
     if constexpr (U > 1) u = fma4(1.f, u, load4(update1 + (long)t * D + c));
 #pragma unroll
-    for (int r = 0; r < R; ++r) x[r][i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int r = 0; r < R; ++r)
+      x[r][i] = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int s = 0; s < S; ++s) {
       T_IN* p = streams + ((long)t * S + s) * D + c;
@@ -66,7 +74,8 @@ __global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, cons
         *reinterpret_cast<float4*>(p) = v;
       }
 #pragma unroll
-      for (int r = 0; r < R; ++r) x[r][i] = fma4(reads[r].weight[s], v, x[r][i]);
+      for (int r = 0; r < R; ++r)
+        x[r][i] = fma4(reads[r].weight[s], v, x[r][i]);
     }
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -78,7 +87,8 @@ __global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, cons
 #pragma unroll
   for (int r = 0; r < R; ++r) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sq[r] += __shfl_xor_sync(0xffffffffu, sq[r], o);
+    for (int o = 16; o > 0; o >>= 1)
+      sq[r] += __shfl_xor_sync(0xffffffffu, sq[r], o);
     if ((tid & 31) == 0) part[r][tid >> 5] = sq[r];
   }
   __syncthreads();
@@ -86,14 +96,16 @@ __global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, cons
   for (int r = 0; r < R; ++r) {
     float sum = 0.f;
 #pragma unroll
-    for (int w = 0; w < W; ++w) sum += part[r][w];
+    for (int w = 0; w < W; ++w)
+      sum += part[r][w];
     const float scale = rsqrtf(sum / D + eps);
 #pragma unroll
     for (int i = 0; i < N; ++i) {
       const int c = 4 * (tid + i * NT);
       const float4 v = x[r][i], n = load4(reads[r].norm + c);
-      const __half2 h[2] = {__floats2half2_rn(v.x * scale * n.x, v.y * scale * n.y),
-                            __floats2half2_rn(v.z * scale * n.z, v.w * scale * n.w)};
+      const __half2 h[2] = {
+          __floats2half2_rn(v.x * scale * n.x, v.y * scale * n.y),
+          __floats2half2_rn(v.z * scale * n.z, v.w * scale * n.w)};
       *reinterpret_cast<uint2*>(reads[r].out + (long)t * D + c) = *reinterpret_cast<const uint2*>(h);
     }
   }
@@ -104,10 +116,19 @@ __global__ void __launch_bounds__(kThreads<D>) stream_kernel(T_IN* streams, cons
 /// Writes update0 + update1 (U = 0: no write, 1: update0 alone) to streams [T, S, D] in place, then
 /// reads them R (1 or 2) times. Unused tensors may be any valid one: they are neither checked nor read.
 template <typename T_IN, int S, int D, int U, int R>
-void stream_residual_run(tvm::ffi::TensorView streams, tvm::ffi::TensorView retention, tvm::ffi::TensorView write,
-                         tvm::ffi::TensorView update0, tvm::ffi::TensorView update1, tvm::ffi::TensorView read0,
-                         tvm::ffi::TensorView norm0, tvm::ffi::TensorView out0, tvm::ffi::TensorView read1,
-                         tvm::ffi::TensorView norm1, tvm::ffi::TensorView out1, double eps) {
+void stream_residual_run(
+    tvm::ffi::TensorView streams,
+    tvm::ffi::TensorView retention,
+    tvm::ffi::TensorView write,
+    tvm::ffi::TensorView update0,
+    tvm::ffi::TensorView update1,
+    tvm::ffi::TensorView read0,
+    tvm::ffi::TensorView norm0,
+    tvm::ffi::TensorView out0,
+    tvm::ffi::TensorView read1,
+    tvm::ffi::TensorView norm1,
+    tvm::ffi::TensorView out1,
+    double eps) {
   using namespace host;
   static_assert(U >= 0 && U <= 2 && (R == 1 || R == 2), "U, R");
   static_assert(U == 0 || std::is_same_v<T_IN, fp32_t>, "only FP32 streams are written");
@@ -135,7 +156,14 @@ void stream_residual_run(tvm::ffi::TensorView streams, tvm::ffi::TensorView rete
   const uint32_t tokens_n = static_cast<uint32_t>(T.unwrap());
   if (tokens_n == 0) return;
   LaunchKernel(tokens_n, stream_residual::kThreads<D>, device.unwrap())(
-      stream_residual::stream_kernel<T_IN, S, D, U, R>, static_cast<T_IN*>(streams.data_ptr()), ret, wr, u0, u1, r0, r1,
+      stream_residual::stream_kernel<T_IN, S, D, U, R>,
+      static_cast<T_IN*>(streams.data_ptr()),
+      ret,
+      wr,
+      u0,
+      u1,
+      r0,
+      r1,
       static_cast<float>(eps));
 }
 
