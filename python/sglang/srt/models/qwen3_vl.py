@@ -89,6 +89,8 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
+from sglang.srt.pascal import is_pascal
+from sglang.srt.pascal.vision import encode_in_groups, stream_from_host
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
 
@@ -1330,6 +1332,8 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 prefix=add_prefix("model.visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
+            if is_pascal():
+                stream_from_host(self.visual.blocks)
 
         # TODO: make it more elegant
         if language_model_cls is Qwen3LLMModel:
@@ -1472,7 +1476,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             items, range(len(items)), preserve_for_reprefill=True
         )
         assert pixel_values.dim() == 2, pixel_values.dim()
-        visual_features = self.visual(pixel_values, grid_thw=grid_thw)
+        if is_pascal():
+            visual_features = encode_in_groups(self.visual, pixel_values, grid_thw)
+        else:
+            visual_features = self.visual(pixel_values, grid_thw=grid_thw)
         if borrowed_items:
             self._offload_packed_visual_inputs(
                 pixel_values, borrowed_items, packed_ready

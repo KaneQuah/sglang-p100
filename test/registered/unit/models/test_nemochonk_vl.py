@@ -176,6 +176,33 @@ class TestNemoChonkVision(CustomTestCase):
                     result, self.reference(image), rtol=1e-4, atol=1e-4
                 )
 
+    def test_fp16_tower_takes_a_last_mlp_beyond_the_fp16_range(self):
+        last = self.reference.tower.transformer.layers[-1].feed_forward
+        last.w2.weight.data *= 1e6
+        _write_mmproj(self.mmproj, self.reference)
+        config = self._config()
+        image = torch.randn(3, 32, 32)
+        with (
+            published_topology(tp_size=1),
+            get_parallel().override(tp_group=None),
+            torch.no_grad(),
+        ):
+            self.assertGreater(self.reference.tower([image[None]]).abs().max(), 65504)
+            torch.set_default_dtype(torch.float16)
+            try:
+                vision = NemoChonkVision(config.vision_config, TEXT)
+            finally:
+                torch.set_default_dtype(torch.float32)
+            vision.load_weights(
+                (name.removeprefix("vision."), value)
+                for name, value in mmproj_weights(str(self.model), config)
+            )
+            result = vision(image[None])
+        self.assertEqual(result.dtype, torch.float16)
+        torch.testing.assert_close(
+            result.float(), self.reference(image), rtol=0.05, atol=0.02
+        )
+
     def test_processor_comes_from_the_gguf(self):
         _write_mmproj(self.mmproj, self.reference)
         config = self._config()

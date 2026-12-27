@@ -33,6 +33,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemochonk import NemoChonkForCausalLM
 from sglang.srt.models.pixtral import PatchMerger, PixtralVisionModel
+from sglang.srt.pascal import is_pascal
+from sglang.srt.pascal.vision import stream_from_host
 from sglang.srt.layers.utils.common import add_prefix
 
 
@@ -46,26 +48,6 @@ class _Adapter(nn.Module):
         return self.w_out(nn.functional.gelu(self.w_in(x)))
 
 
-def _stream_from_host(block: nn.Module) -> None:
-    """Keep ``block``'s weights in pinned RAM, and in VRAM only while it runs."""
-    from sglang.srt.pascal.host_experts import to_host_mapped
-
-    params = list(block.parameters())
-    hosted = [to_host_mapped(param.data) for param in params]
-
-    def restore(*_):
-        for param, host in zip(params, hosted):
-            param.data = host
-
-    def fetch(*_):
-        for param, host in zip(params, hosted):
-            param.data = host.clone()
-
-    restore()
-    block.register_forward_pre_hook(fetch)
-    block.register_forward_hook(restore, always_call=True)
-
-
 class NemoChonkVision(nn.Module):
     """Pixels of one image -> text embeddings, a row per ``[IMG]`` token."""
 
@@ -76,12 +58,20 @@ class NemoChonkVision(nn.Module):
         self.input_norm = RMSNorm(config.hidden_size, eps=1e-5)
         self.patch_merger = PatchMerger(config.hidden_size, config.spatial_merge_size)
         self.adapter = _Adapter(config.hidden_size, text_size)
+        if self.tower.dtype == torch.float16:
+            # The last MLP reaches about 300,000, above the fp16 range.
+            last = self.tower.transformer.layers[-1].float()
+            last.register_forward_pre_hook(
+                lambda _, args: (args[0].float(), *args[1:])
+            )
 
     def forward(self, pixels: torch.Tensor) -> torch.Tensor:
         height, width = pixels.shape[-2:]
         hidden = self.tower(pixels, [(height, width)]).squeeze(0)
         grid = (height // self.patch_size, width // self.patch_size)
-        return self.adapter(self.patch_merger(self.input_norm(hidden), [grid]))
+        # The norm brings the values back into the range of fp16.
+        hidden = self.input_norm(hidden).to(self.input_norm.weight.dtype)
+        return self.adapter(self.patch_merger(hidden, [grid]))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
@@ -90,17 +80,6 @@ class NemoChonkVision(nn.Module):
                 self.tower.load_weights([(name.removeprefix("tower."), weight)])
             else:
                 default_weight_loader(params[name], weight)
-
-    def maybe_stream_from_host(self) -> None:
-        """On Pascal, leave the VRAM to the text model's experts: they gain more
-        from it than the 3.3 GB tower, which only runs for an image."""
-        from sglang.srt.pascal import is_pascal
-
-        if self.tower.device.type != "cuda" or not is_pascal():
-            return
-        for block in self.tower.transformer.layers:
-            _stream_from_host(block)
-        torch.cuda.empty_cache()
 
 
 class NemoChonkForConditionalGeneration(nn.Module):
@@ -119,8 +98,9 @@ class NemoChonkForConditionalGeneration(nn.Module):
                 config.hidden_size,
                 prefix=add_prefix("vision", prefix),
             )
-            # Before the text model is built: it needs the VRAM.
-            self.vision.maybe_stream_from_host()
+            if is_pascal():
+                # Before the text model is built: its experts need the VRAM.
+                stream_from_host(self.vision.tower.transformer.layers)
         self.language_model = NemoChonkForCausalLM(config, quant_config, prefix)
 
     @property

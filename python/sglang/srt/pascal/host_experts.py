@@ -77,7 +77,8 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     tensor aliasing it. The pinned buffer is kept alive on the returned tensor."""
     global _hosted_bytes
     t = t.contiguous()
-    host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    # The model may be built under torch.device("cuda").
+    host = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
     host.copy_(t)
     dev = torch.device("cuda", torch.cuda.current_device())
     view = torch.as_tensor(_CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev)

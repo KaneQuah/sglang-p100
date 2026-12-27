@@ -64,6 +64,8 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
+from sglang.srt.pascal import is_pascal
+from sglang.srt.pascal.vision import media_defaults
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
@@ -300,6 +302,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self._tokens_per_second = getattr(
             self.hf_config.vision_config, "tokens_per_second", None
         )
+        if is_pascal():
+            self._limit_media_size()
 
         # Also match the legacy sglang <image> sentinel used by /generate,
         # so the artifact fast path can normalize it before build_input_ids.
@@ -312,6 +316,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+
+    def _limit_media_size(self):
+        """Lower default pixel limits; ``--mm-process-config`` takes precedence."""
+        patch, _, own_limit = self._preprocess_cost_params(self._processor, {})
+        limits = media_defaults(patch * patch)
+        if not {"max_pixels", "size"} & self.image_config.keys():
+            max_pixels = min(limits["image"]["max_pixels"], own_limit)
+            self.image_config = {**self.image_config, "max_pixels": max_pixels}
+        self.video_config = {**limits["video"], **self.video_config}
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
