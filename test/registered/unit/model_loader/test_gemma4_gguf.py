@@ -262,6 +262,28 @@ class TestGemma4Gguf(CustomTestCase):
                     names["blk.1.ffn_gate_inp.scale"], "model.layers.1.router.scale"
                 )
 
+    def test_unpacked_linears_take_the_model_dtype(self):
+        """The real files keep the router and per-layer gates in F32 and the
+        per-layer model projection in BF16, whatever --dtype says."""
+        weight = torch.randn(4, 8)
+        for stored, model_dtype in (
+            (torch.float32, torch.float16),
+            (torch.bfloat16, torch.float32),
+            (torch.bfloat16, torch.float16),
+        ):
+            with self.subTest(stored=stored, model_dtype=model_dtype):
+                method = gguf_quant.GGUFLinearMethod(gguf_quant.GGUFConfig())
+                layer = torch.nn.Module()
+                method.create_weights(layer, 8, [4], 8, 4, model_dtype)
+                layer.qweight.materialize((4, 8), dtype=stored)
+                layer.qweight.data.copy_(weight)
+                qtype = {torch.float32: "F32", torch.bfloat16: "BF16"}[stored]
+                layer.qweight_type.weight_type = int(GGMLQuantizationType[qtype])
+                method.process_weights_after_loading(layer)
+                x = torch.randn(3, 8, dtype=model_dtype)
+                expected = x @ weight.to(stored).to(model_dtype).T
+                torch.testing.assert_close(method.apply(layer, x), expected)
+
     @staticmethod
     def _gelu_tanh_and_mul(x):
         gate, up = x.chunk(2, dim=-1)

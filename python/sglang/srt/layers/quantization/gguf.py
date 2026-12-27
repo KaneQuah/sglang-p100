@@ -642,6 +642,14 @@ class GGUFLinearMethod(LinearMethodBase):
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        qweight = layer.qweight
+        if (
+            type(self) is GGUFLinearMethod  # an embedding may be a view of the file
+            and qweight.is_floating_point()
+            and qweight.dtype != self.params_dtype
+        ):
+            # A matmul needs the dtype of its input, not the one of the file.
+            qweight.data = qweight.data.to(self.params_dtype)
         if _is_cuda:
             from sglang.srt.pascal import is_pascal
 
