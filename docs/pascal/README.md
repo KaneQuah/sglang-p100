@@ -162,8 +162,8 @@ The first word of a 100-token prompt takes 1.3 s, of a 4,000-token one 16.6 s. T
 - MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
 - Merged kernels (`python/sglang/srt/pascal/merged_steps.py`): one launch for the projections of a GDP layer, for each
   read and write of the residual streams, for the router, and for the routed experts of up to 512 tokens. They fetch each
-  row of weights ahead, because on a P100 weights outside the 4 MB L2 otherwise stream at about a tenth of the card's
-  bandwidth. Larger chunks, and experts read straight from RAM for more than 64 tokens, take one product per expert.
+  row of weights ahead, because on a P100 weights outside the 4 MB L2 otherwise stream at only about 76 GB/s.
+  Larger chunks, and experts read straight from RAM for more than 64 tokens, take one product per expert.
 - No MTP drafting, HiCache or PD disaggregation.
 
 ## Neo kernels (optional, faster)
