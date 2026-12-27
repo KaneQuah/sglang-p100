@@ -1,5 +1,5 @@
 // GGUF routed experts of a prompt chunk in fp16 pairs (HFMA2) on Pascal, Q4_K / Q5_K gate and up,
-// Q4_K / Q5_K / Q6R (gguf_moe_pf_pascal.cuh) down. Its launches:
+// Q4_K / Q5_K / Q6R (gguf_moe_pf_tiles.cuh) down. Its launches:
 //
 //   prep    the (token, choice) slots grouped by expert, tiles of up to BT slots (gguf_moe_pf's)
 //   scale   a power of two per token (then per slot) that brings its activations below 1
@@ -34,7 +34,7 @@
 // SOFTWARE.
 #pragma once
 
-#include "gguf_moe_pf_pascal.cuh"
+#include "gguf_moe_pf_tiles.cuh"
 
 namespace sglang {
 namespace gguf_moe_pf_half {

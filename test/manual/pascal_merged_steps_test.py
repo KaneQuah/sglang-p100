@@ -320,6 +320,52 @@ def check_experts() -> None:
             )
 
 
+def check_experts_prefill() -> None:
+    """The grouped kernel against exact products, the per-route kernel and one matmul per expert."""
+    from sglang.kernels.ops.moe.gguf_l8_relu2_moe import gguf_l8_relu2_moe
+    from sglang.kernels.ops.moe.gguf_relu2_moe_prefill import gguf_relu2_moe_prefill
+
+    for up_type, down_type in ((21, 18), (18, 22), (22, 17), (17, 16)):
+        w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
+        w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
+        liked = torch.randn(512, device="cuda")  # experts are not equally popular
+        for tokens in (3, 65, 128, 256, 512, 1024, 2500):
+            x = torch.randn(tokens, 768, device="cuda").half() * 0.02
+            ids = (
+                (torch.randn(tokens, 512, device="cuda") + liked).topk(10).indices.int()
+            )
+            ids[0, 3] = ids[2] = -1
+            weights = torch.rand(tokens, 10, device="cuda")
+
+            def run(fn):
+                args = (up_type, down_type, 100.0, torch.empty_like(x))
+                return fn(x, w1, w2, weights, ids, *args)
+
+            def by_expert():
+                return fused_moe_gguf(
+                    x, w1, w2, weights, ids, up_type, down_type, "relu2", False, 100.0
+                )
+
+            new = run(gguf_relu2_moe_prefill)
+            want = run(gguf_l8_relu2_moe).float()  # its products are FP32
+            if tokens == 3:
+                want = exact_experts(x, w1, w2, weights, ids, up_type, down_type, 100.0)
+            assert new.isfinite().all() and not new[2].any()
+            error = float((new - want).norm() / want.norm())
+            assert error < 5e-3, (up_type, down_type, tokens, error)
+            times = [
+                queued_us([lambda: run(gguf_relu2_moe_prefill)], 5),
+                queued_us([lambda: run(gguf_l8_relu2_moe)], 5),
+            ]
+            if tokens > 64:
+                times.append(separate(lambda: queued_us([by_expert], 2)))
+            print(
+                f"experts {up_type}/{down_type}, {tokens} tokens: grouped, per route, per expert "
+                f"{' '.join(f'{t:.0f}' for t in times)} us, off {error:.1e}",
+                flush=True,
+            )
+
+
 def check_layer_norm() -> None:
     for dim in (128, 3072):
         x = torch.randn(3, dim, device="cuda").half() * 3 + 0.5
@@ -403,6 +449,7 @@ def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
 if __name__ == "__main__":
     torch.manual_seed(0)
     check_experts()
+    check_experts_prefill()
     check_group()
     check_streams()
     check_router()

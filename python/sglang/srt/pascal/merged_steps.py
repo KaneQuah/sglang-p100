@@ -135,10 +135,10 @@ def sparse_mqa(
     )
 
 
-# Above these the experts run one by one, each as a matmul over its tokens. The merged kernel reads an
-# expert once a route, the other path once a batch, which decides over PCIe: a 100-token prompt took
-# 440 ms per layer of experts in RAM, against 10 ms in VRAM.
-_RELU2_MAX_TOKENS = 512
+# The per-route kernel reads an expert once a route; above the first limit, experts in VRAM are grouped
+# and read once per tile of routes. Experts in RAM then run one by one, each as a matmul over its
+# tokens: over PCIe the reads decide (a 100-token prompt took 440 ms per layer, against 10 ms in VRAM).
+_RELU2_MAX_TOKENS = 128
 _RELU2_MAX_TOKENS_HOST = 64
 
 
@@ -155,13 +155,18 @@ def relu2_experts(
     in_host_memory: bool = False,
 ) -> torch.Tensor | None:
     """Ungated squared-ReLU experts, routed and summed into ``out`` [T, H], or None."""
-    limit = _RELU2_MAX_TOKENS_HOST if in_host_memory else _RELU2_MAX_TOKENS
-    if not enabled(x) or not 0 < x.shape[0] <= limit:
+    if not enabled(x) or not x.shape[0]:
         return None
     from sglang.kernels.ops.moe import gguf_l8_relu2_moe as moe
 
     if not moe.supports(x, w1, w2, up_type, down_type):
         return None
-    return moe.gguf_l8_relu2_moe(
-        x, w1, w2, topk_weights, topk_ids, up_type, down_type, clamp, out
-    )
+    args = (x, w1, w2, topk_weights, topk_ids, up_type, down_type, clamp, out)
+    limit = _RELU2_MAX_TOKENS_HOST if in_host_memory else _RELU2_MAX_TOKENS
+    if x.shape[0] <= limit:
+        return moe.gguf_l8_relu2_moe(*args)
+    if in_host_memory:
+        return None
+    from sglang.kernels.ops.moe import gguf_relu2_moe_prefill as prefill
+
+    return prefill.gguf_relu2_moe_prefill(*args)
