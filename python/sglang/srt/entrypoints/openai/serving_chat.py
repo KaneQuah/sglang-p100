@@ -4297,8 +4297,11 @@ class OpenAIServingChat(OpenAIServingBase):
             config is None and self._reasoning_default_mode() == "mistral"
         )
         if is_mistral:
-            # mistral-common accepts only none/high; other Mistral templates keep medium.
+            # mistral-common accepts only none/high; other Mistral templates keep
+            # medium, unless they think by default at an effort of their own.
             on_effort = "high" if self._uses_mistral_common_tokenizer else "medium"
+            if config is not None and config.default_effort not in (None, "none"):
+                on_effort = config.default_effort
             request.reasoning_effort = on_effort if enabled else "none"
             return
 

@@ -537,6 +537,32 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
         self.assertTrue(config.default_enabled)
 
 
+class TestMistralDefaultEffort(CustomTestCase):
+    def test_default_filter_names_the_effort_of_an_unset_field(self):
+        read = "{{%- set effort = reasoning_effort{} -%}}[THINK]"
+        for tail, expected in (
+            # NemoChonk's template: null and empty efforts fall back too
+            (" | default('high', true)", ("high", True)),
+            (" | default('high')", ("high", False)),
+            (" | default(other)", (None, False)),
+            ("", (None, False)),
+        ):
+            with self.subTest(tail=tail):
+                _, config = detect_reasoning_pattern(read.format(tail))
+                self.assertEqual(config.special_case, "mistral")
+                self.assertEqual(
+                    (config.default_effort, config.default_effort_covers_null), expected
+                )
+
+    def test_a_read_past_the_filter_leaves_the_default_unknown(self):
+        # That read sees the unset field, so passing the default changes the prompt.
+        _, config = detect_reasoning_pattern(
+            "{%- set effort = reasoning_effort | default('high') -%}"
+            "{%- if reasoning_effort %}[THINK]{% endif -%}"
+        )
+        self.assertIsNone(config.default_effort)
+
+
 class TestToolCallParserDetection(unittest.TestCase):
     """Tests for detect_tool_call_parser() using real model tokenizers."""
 

@@ -130,7 +130,7 @@ SGLANG_PASCAL_HOST_EXPERTS="3-5,7-10,12-14" NCCL_P2P_LEVEL=PHB python -m sglang.
   --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 \
   --mem-fraction-static 0.90 --chunked-prefill-size 1024 --max-mamba-cache-size 10 \
-  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384
+  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral
 ```
 
 Measured with these settings, one chat, 256 tokens written, nothing cached, two runs each:
@@ -145,6 +145,7 @@ Peak VRAM was 14.4 GiB a card, and start-up took about 7 minutes. Several chats 
 accuracy beyond a few hand-checked answers are not measured.
 
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
+- The model always thinks first: its template takes `reasoning_effort` low, high (the default) or max, not none.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.
 - The token table (1.6 GB as fp16) always stays in pinned RAM.
 - MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
