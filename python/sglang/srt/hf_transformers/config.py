@@ -39,7 +39,7 @@ from sglang.srt.configs.speculators import (
     normalize_speculators_qwen3_dense_dspark_config,
 )
 from sglang.srt.connector import create_remote_connector
-from sglang.srt.utils import is_remote_url, lru_cache_frozenset
+from sglang.srt.utils import is_remote_url, logger, lru_cache_frozenset
 from sglang.srt.utils.hf_transformers_patches import _ensure_gguf_version
 
 from .common import (
@@ -67,6 +67,30 @@ POINTER_ADAPTER_BASES: Dict[Tuple[str, Optional[str]], Tuple[str, str]] = {}
 
 def _set_architectures(config, arch_name):
     config.update({"architectures": [arch_name]})
+
+
+def _set_gguf_vision_config(config, gguf_path):
+    """Describe the vision tower of a Qwen4 GGUF, which is in an mmproj file next
+    to it. Without that file the model is text-only: a ``vision_config`` in the
+    config.json would build a tower with no weights to fill."""
+    from sglang.srt.model_loader.qwen3vl_mmproj import (
+        find_mmproj,
+        mmproj_vision_config,
+    )
+
+    mmproj = find_mmproj(gguf_path)
+    if mmproj is None:
+        logger.info("No mmproj file next to %s: serving text only.", gguf_path)
+        config.language_model_only = True
+        return
+    vision_config = mmproj_vision_config(mmproj)
+    text_size = config.text_config.hidden_size
+    if vision_config["out_hidden_size"] != text_size:
+        raise ValueError(
+            f"{mmproj} projects images to {vision_config['out_hidden_size']} "
+            f"features, but the model takes {text_size}."
+        )
+    config.vision_config = type(config.vision_config)(**vision_config)
 
 
 def _apply_deepseek_ocr_overrides(config, model):
@@ -431,6 +455,7 @@ def get_config(
         if not gguf_has_sidecar_config:
             check_gguf_config_readable(model)
             kwargs["gguf_file"] = model
+        gguf_path = model
         model = Path(model).parent
         # Skip auto-resolution for GGUF: the name-based Mistral heuristic
         # would misfire on the rewritten parent dir.
@@ -482,6 +507,9 @@ def get_config(
         # model file of a multimodal Gemma 3 is its language model.
         config = config.text_config
         _set_architectures(config, "Gemma3ForCausalLM")
+
+    if gguf_has_sidecar_config and config.model_type == "qwen4_exp":
+        _set_gguf_vision_config(config, gguf_path)
 
     if gguf_has_sidecar_config and getattr(config, "quantization_config", None):
         # It describes the safetensors the config.json came with (mxfp4 for

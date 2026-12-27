@@ -13,6 +13,7 @@ import fnmatch
 import gc
 import glob
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -3429,6 +3430,21 @@ class GGUFModelLoader(BaseModelLoader):
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         return gguf_quant_weights_iterator(model_name_or_path, gguf_to_hf_name_map)
 
+    @staticmethod
+    def _mmproj_file(
+        local_model_path: str, model_config: ModelConfig
+    ) -> Optional[str]:
+        """The vision tower's file, for a model that is built with its tower."""
+        config = model_config.hf_config
+        if (
+            config.architectures != ["Qwen4ExpForConditionalGeneration"]
+            or config.language_model_only
+        ):
+            return None
+        from sglang.srt.model_loader.qwen3vl_mmproj import find_mmproj
+
+        return find_mmproj(local_model_path)
+
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path)
 
@@ -3462,6 +3478,12 @@ class GGUFModelLoader(BaseModelLoader):
             transform = GGUF_WEIGHT_TRANSFORMS.get(model_config.hf_config.model_type)
             if transform is not None:
                 weights = transform(model_config.hf_config, weights)
+            mmproj = self._mmproj_file(local_model_path, model_config)
+            if mmproj is not None:
+                from sglang.srt.model_loader.qwen3vl_mmproj import mmproj_weights
+
+                logger.info("Loading the vision tower from %s", mmproj)
+                weights = itertools.chain(weights, mmproj_weights(mmproj))
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
             quant_config = None

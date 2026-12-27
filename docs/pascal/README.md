@@ -68,6 +68,18 @@ cards on CPU root ports. `SGLANG_QWEN4_GGUF_HOST_EMBED=1` keeps the IQ4_NL
 token table in pinned host RAM too (UVA gather): KV grows from 48.5k to 96.6k
 tokens at the same speed.
 
+#### Images and video
+
+llama.cpp keeps Qwen4's vision tower in a separate file (`mmproj-*.gguf`, about 0.9 GB). Put one next to the model's
+`.gguf` and leave out `--language-model-only`. The model's `config.json`, `preprocessor_config.json` and
+`video_preprocessor_config.json` must be there too. F16, BF16 and quantized files all load, as fp16.
+
+- Without an mmproj file the server is text-only. With several it stops and asks for one.
+- `--language-model-only` still turns vision off when the file is there.
+- The tower is split over the cards. `--mm-enable-dp-encoder` puts all of it on every card instead, which takes more
+  memory and avoids the transfers between cards inside the tower.
+- Not yet run on a P100.
+
 ### Older model families
 
 These GGUF families load with the weights of the original checkpoint: checked on CPU with tiny random
