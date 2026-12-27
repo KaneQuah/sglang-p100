@@ -42,7 +42,7 @@ def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     as their model, so that sync happens only at exit or in tests.
     """
     nbytes = math.prod(shape) * dtype.itemsize
-    fd = os.memfd_create("sglang-paged-experts", os.MFD_CLOEXEC)
+    fd = _memfd("sglang-paged-experts")
     try:
         os.ftruncate(fd, nbytes)
         storage = torch.UntypedStorage.from_file(
@@ -58,6 +58,18 @@ def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     weakref.finalize(storage, _unregister, storage.data_ptr())
     # On the CPU, as its storage, also under a default CUDA device (model construction).
     return torch.empty(0, dtype=dtype, device="cpu").set_(storage, 0, tuple(shape))
+
+
+def _memfd(name: str) -> int:
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, os.MFD_CLOEXEC)
+    # Python builds made against an old glibc, such as uv's, lack it.
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.memfd_create(name.encode(), 1)  # MFD_CLOEXEC
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
 
 
 def _unregister(data_ptr: int) -> None:

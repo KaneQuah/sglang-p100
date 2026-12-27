@@ -1,5 +1,6 @@
 """Vision towers on Pascal: groups of frames, weights in RAM, media size limits."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -102,6 +103,19 @@ class TestPascalVision(CustomTestCase):
 
         own = {"max_pixels": 100000}, {"total_pixels": 200000, "fps": 1}
         self.assertEqual(limits(*own), own)
+
+
+class TestMemfd(CustomTestCase):
+    def test_works_in_a_python_without_memfd_create(self):
+        from sglang.srt.layers.moe.paged_experts import store
+
+        with patch.object(store.os, "memfd_create", create=True):
+            del store.os.memfd_create
+            fd = store._memfd("test")
+        os.ftruncate(fd, 4096)
+        self.assertEqual(os.fstat(fd).st_size, 4096)
+        self.assertFalse(os.get_inheritable(fd))
+        os.close(fd)
 
 
 if __name__ == "__main__":
