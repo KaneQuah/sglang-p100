@@ -12,6 +12,7 @@ through the GPU as a whole, so a model larger than the card loads.
 
 SGLANG_PASCAL_HOST_EXPERTS: MoE layer ids, e.g. "0-9" or "0-4,20,30-39".
 A bare number N means layers 0..N-1. Empty or unset turns this off.
+SGLANG_PASCAL_EXPERT_SLOTS: experts each of those layers keeps in VRAM (ExpertSlots).
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ import os
 from functools import lru_cache
 
 import torch
+
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +92,89 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     return view
 
 
+class ExpertSlots:
+    """The experts a host layer used last, kept in VRAM (SGLANG_PASCAL_EXPERT_SLOTS).
+
+    Consecutive tokens of a chat reuse many experts, and one read from RAM costs far
+    more than one in VRAM. Each step the paged-experts kernels look up the routed
+    experts, copy the missing ones over the least recently used slots and return
+    slot ids, all on the GPU, so decode graphs capture it. The slots are allocated
+    while loading, before the KV cache is sized.
+    """
+
+    def __init__(self, hosts: list[torch.Tensor], num_slots: int):
+        num_experts = hosts[0].shape[0]
+        device = hosts[0].device
+        self.num_slots = min(num_slots, num_experts)
+        self.tables = [
+            torch.empty((self.num_slots, *h.shape[1:]), dtype=h.dtype, device=device)
+            for h in hosts
+        ]
+
+        def address(tensors):
+            return torch.tensor(
+                [t.data_ptr() for t in tensors], dtype=torch.int64, device=device
+            )
+
+        self._hosts = hosts
+        self._host_ptrs = address(hosts)
+        self._table_ptrs = address(self.tables)
+        self._expert_bytes = torch.tensor(
+            [h[0].numel() * h.element_size() for h in hosts],
+            dtype=torch.int64,
+            device=device,
+        )
+
+        def state(size, fill):
+            return torch.full((size,), fill, dtype=torch.int32, device=device)
+
+        self._step = state(1, 0)
+        self._slot_expert = state(self.num_slots, -1)
+        self._expert_slot = state(num_experts, -1)
+        self._slot_last_use = state(self.num_slots, 0)
+        self._src = state(self.num_slots, 0)
+        self._dst = state(self.num_slots, 0)
+        self._count = state(1, 0)
+
+    def holds(self, topk_ids: torch.Tensor) -> bool:
+        """Whether every routed expert of the batch is sure to get a slot."""
+        return 0 < topk_ids.numel() <= self.num_slots
+
+    def resident(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor):
+        """(w1, w2, weights, slot ids) of the batch; ids < 0 get weight 0."""
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_decide,
+            paged_experts_gather,
+        )
+
+        ids = topk_ids.to(torch.int32).contiguous().view(-1)
+        weights = topk_weights.float().contiguous().view(-1)
+        slot_ids, slot_weights = torch.empty_like(ids), torch.empty_like(weights)
+        paged_experts_decide(
+            ids,
+            weights,
+            self._step,
+            self._slot_expert,
+            self._expert_slot,
+            self._slot_last_use,
+            self._src,
+            self._dst,
+            self._count,
+            slot_ids,
+            slot_weights,
+        )
+        paged_experts_gather(
+            self._host_ptrs,
+            self._table_ptrs,
+            self._expert_bytes,
+            self._src,
+            self._dst,
+            self._count,
+        )
+        shape = topk_ids.shape
+        return *self.tables, slot_weights.view(shape), slot_ids.view(shape)
+
+
 def finalize_host_module(module) -> None:
     """Move a SGLANG_PASCAL_HOST_EXPERTS layer's packed GGUF expert tensors to pinned RAM.
 
@@ -107,6 +193,12 @@ def finalize_host_module(module) -> None:
         if len(hosts) == 2:
             _register_staging(module, hosts)
             module._pascal_host_experts = True
+            module._pascal_expert_slots = None
+            num_slots = envs.SGLANG_PASCAL_EXPERT_SLOTS.get()
+            if num_slots > 0:
+                module._pascal_expert_slots = ExpertSlots(
+                    [module.w13_qweight.data, module.w2_qweight.data], num_slots
+                )
         torch.cuda.empty_cache()
 
 

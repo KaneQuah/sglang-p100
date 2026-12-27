@@ -124,26 +124,28 @@ are not supported. The model's maths are checked on a CPU against a transcriptio
 (`test/registered/unit/models/test_nemochonk.py`), and the real file has run on two P100s (below).
 
 ```bash
-# IQ3_XXS (37 GB) on 2 cards: the weights without the token table are 33.0 GiB, so
-# some MoE layers have to live in system RAM. Six of them were not enough.
-SGLANG_PASCAL_HOST_EXPERTS="3-5,7-10,12-14" NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
+# IQ3_XXS (37 GB) on 2 cards: six late MoE layers live in system RAM (about 7 GB) and keep
+# their 128 most recently used experts in VRAM.
+SGLANG_PASCAL_HOST_EXPERTS="22,24,29,30,32,33" SGLANG_PASCAL_EXPERT_SLOTS=128 \
+SGLANG_PASCAL_HX_STAGE=0 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
   --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 \
-  --mem-fraction-static 0.90 --chunked-prefill-size 1024 --max-mamba-cache-size 10 \
+  --mem-fraction-static 0.97 --chunked-prefill-size 1024 --max-mamba-cache-size 10 \
   --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral
 ```
 
-Measured with these settings, one chat, 256 tokens written, nothing cached, two runs each:
+Measured on two P100s, one chat, 256 tokens written, nothing cached, two runs each:
 
-| Prompt tokens | First token (s) | Reading (tok/s) | Writing (tok/s) |
-|---|---|---|---|
-| 100 | 2.96, 2.98 | 33.8, 33.6 | 12.45, 12.45 |
-| 4,000 | 16.4, 16.8 | 244, 238 | 12.48, 12.46 |
-| 7,500 | 32.5, 35.9 | 231, 209 | 12.47, 12.46 |
+| MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
+|---|---|---|---|---|
+| 22, 24, 29, 30, 32, 33 (above) | 128 | 28.1-28.7 | 44-45 / 241-243 / 231-235 | 16,153 MiB |
+| 14, 15, 17, 19, 22, 24, 29, 30 | 128 | 27.8-28.6 | 40-41 / 224 / 212-216 | 15,261 MiB |
+| 3-5, 7-9 | none | 16.7 | 38 / 187-188 / 178 | 15,901 MiB |
 
-Peak VRAM was 14.4 GiB a card, and start-up took about 7 minutes. Several chats at once, contexts above 8k and
-accuracy beyond a few hand-checked answers are not measured.
-
+- The late layers reuse few experts within a chat: about 95% of their routes found the expert in a slot. The early
+  ones (3 to 9) reuse far fewer.
+- The first setup peaks close to 16 GB. For more chats or a larger `--max-total-tokens`, start from the second.
+- Not measured: several chats at once, contexts above 8k, and accuracy beyond a few hand-checked answers.
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
 - The model always thinks first: its template takes `reasoning_effort` low, high (the default) or max, not none.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.

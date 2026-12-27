@@ -476,7 +476,9 @@ __global__ void paged_experts_await_rows_kernel(
           break;
         }
         if (static_cast<long long>(global_timer_ns() - start) > timeout_ns) break;
+#if __CUDA_ARCH__ >= 700  // Pascal has no nanosleep: it polls
         __nanosleep(1000);
+#endif
       }
     }
     __threadfence_system();  // the reply's payload after its ticket
