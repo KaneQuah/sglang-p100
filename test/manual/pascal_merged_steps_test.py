@@ -9,11 +9,16 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm import gguf_l8_multi_mv as mv
 from sglang.kernels.ops.gemm.fp32_mv import fp32_mv
+from sglang.kernels.ops.layernorm.layer_norm_fp16 import layer_norm_fp16
 from sglang.kernels.ops.layernorm.stream_residual import (
     rms_norm_fp16,
     stream_residual,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.sdsa_triton_backend import (
+    TokenSparseMQA,
+    indexer_scores,
+)
 from sglang.srt.layers.quantization.gguf import fused_moe_gguf
 from sglang.srt.models.nemochonk import route_score_space
 from sglang.srt.models.nemotron_shortcut import clamped_relu2
@@ -209,9 +214,8 @@ def check_streams() -> None:
     )
     t0 = queued_us([lambda: F.rms_norm(x.float(), (768,), norm, 1e-5).half()])
     print(
-        f"routed norm: {t0:.1f} -> {queued_us([lambda: rms_norm_fp16(
-                    x, norm, one, 1e-5
-                )]):.1f} us"
+        f"routed norm: {t0:.1f} -> {
+            queued_us([lambda: rms_norm_fp16(x, norm, one, 1e-5)]):.1f} us"
     )
 
 
@@ -246,15 +250,13 @@ def check_router() -> None:
         torch.testing.assert_close(dense[0], dense[1], rtol=1e-5, atol=1e-6)
         if tokens == 1:
             print(
-                f"router top-k: {separate(lambda: queued_us(
-                        [route]
-                    )):.1f} -> {queued_us([route]):.1f} us"
+                f"router top-k: {separate(lambda: queued_us([route])):.1f} -> {
+                    queued_us([route]):.1f} us"
             )
             t0 = queued_us([lambda g=g: x.float() @ g.T for g in gates])
             print(
-                f"router logits: {t0:.1f} -> {queued_us([lambda g=g: fp32_mv(
-                            x, g
-                        ) for g in gates]):.1f} us"
+                f"router logits: {t0:.1f} -> {
+                    queued_us([lambda g=g: fp32_mv(x, g) for g in gates]):.1f} us"
             )
 
 
@@ -318,11 +320,93 @@ def check_experts() -> None:
             )
 
 
+def check_layer_norm() -> None:
+    for dim in (128, 3072):
+        x = torch.randn(3, dim, device="cuda").half() * 3 + 0.5
+        w, b = (torch.randn(dim, device="cuda") for _ in "wb")
+        want = F.layer_norm(x.float(), (dim,), w, b, 1e-5)
+        got = layer_norm_fp16(x, w, b, 1e-5)
+        error = float((got.float() - want).norm() / want.norm())
+        assert error < 1e-3, (dim, error)
+        one = x[:1]
+        t0 = queued_us([lambda: F.layer_norm(one.float(), (dim,), w, b, 1e-5).half()])
+        t1 = queued_us([lambda: layer_norm_fp16(one, w, b, 1e-5)])
+        print(f"layer norm {dim}: {t0:.1f} -> {t1:.1f} us, off {error:.1e}", flush=True)
+
+
+def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
+    """Contexts below, at and above topk, full ones, and scores with many ties."""
+    keys, values = (
+        torch.randn(slots, 1, 256, device="cuda", dtype=torch.float16) for _ in "kv"
+    )
+    index_keys = torch.randn(slots, 128, device="cuda", dtype=torch.float16)
+    width = 8192
+    r2t = torch.stack(
+        [torch.randperm(slots, device="cuda")[:width].int() for _ in range(4)]
+    )
+    mqa = TokenSparseMQA(r2t, topk, width)
+    scale = 256**-0.5
+    for name, lens in (
+        ("one row", [1]),
+        ("one row", [126]),
+        ("one row", [2048]),
+        ("one row", [2049]),
+        ("one row", [4100]),
+        ("one row", [8192]),
+        ("four rows", [8192, 5, 3000, 2048]),
+        ("ties", [8192]),
+        ("ties", [6001]),
+    ):
+        rows = len(lens)
+        q = torch.randn(rows, 8, 256, device="cuda", dtype=torch.float16)
+        index_q = torch.randn(rows, 4, 128, device="cuda", dtype=torch.float16)
+        index_w = torch.randn(rows, 4, device="cuda")
+        cache = index_keys
+        if (
+            name == "ties"
+        ):  # 1 in 8 keys scores, the rest are zero: the boundary is a tie
+            cache = index_keys * (torch.rand(slots, 1, device="cuda") < 0.125)
+            index_w = index_w.abs()
+        requests = torch.arange(rows, device="cuda").flip(0)
+        seq_lens = torch.tensor(lens, device="cuda")
+        caches = (keys, values, cache)
+
+        def run():
+            return mqa.decode(
+                q, scale, index_q, index_w, caches, requests, seq_lens, width
+            )
+
+        new = run()
+        assert int(mqa.tickets.abs().sum()) == 0
+        # FP64 over the keys that a stable sort picks: ties go to the earlier positions.
+        want = torch.empty(rows, 8, 256, device="cuda", dtype=torch.float64)
+        for r, n in enumerate(lens):
+            slot = r2t[requests[r], :n].long()
+            score = indexer_scores(index_q[r : r + 1], index_w[r : r + 1], cache[slot])
+            best = score[0].sort(descending=True, stable=True).indices[:topk]
+            k, v = (c[slot[best], 0].double() for c in (keys, values))
+            want[r] = (q[r].double() @ k.T * scale).softmax(-1) @ v
+        error = float((new.double() - want).norm() / want.norm())
+        assert error < 2e-3, (name, lens, error)
+        off = "-"
+        if name != "ties":  # the separate path may take other ones of equal keys
+            old = separate(run)
+            off = f"{float((old.double() - want).norm() / want.norm()):.1e}"
+        assert torch.equal(new, run()), "not repeatable"
+        t0, t1 = separate(lambda: queued_us([run])), queued_us([run])
+        print(
+            f"sparse mqa, {name} {lens}: {t0:.0f} -> {t1:.0f} us, off {off} -> {error:.1e}",
+            flush=True,
+        )
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     check_experts()
     check_group()
     check_streams()
     check_router()
+    check_layer_norm()
+    check_sparse_mqa()
     check_mat_vecs()
     print("merged steps ok")

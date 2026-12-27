@@ -83,8 +83,14 @@ del _mod, _fn
 
 _register_op("attention.qk_norm_rope", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op("attention.dcp_push_combine", KernelBackend.JIT, capabilities=CUDA_ONLY)
-_register_op(
-    "attention.qsa_select_blocks", KernelBackend.JIT, capabilities=CUDA_ONLY
+_register_op("attention.qsa_select_blocks", KernelBackend.JIT, capabilities=CUDA_ONLY)
+register_kernel(
+    KernelSpec(
+        op="attention.sdsa_decode",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.sdsa_decode_pascal:sdsa_decode",
+        capabilities=CUDA_ONLY,
+    )
 )
 for _fn in ("qsa_mtp_capture", "qsa_mtp_lookup"):
     _register_op(

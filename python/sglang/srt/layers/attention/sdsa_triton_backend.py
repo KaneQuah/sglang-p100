@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.sdsa_kv_pool import TokenSdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.pascal import merged_steps
 from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
 if TYPE_CHECKING:
@@ -80,6 +81,10 @@ class TokenSparseMQA:
         self.index_topk = index_topk
         # The longest context a captured decode graph has to cover.
         self.max_context = max_context
+        # Counters of the merged decode kernels, zero between steps.
+        self.tickets = torch.zeros(
+            req_to_token.shape[0], dtype=torch.int32, device=req_to_token.device
+        )
 
     def decode(
         self,
@@ -95,6 +100,21 @@ class TokenSparseMQA:
         """One token ``q [R, H, D]`` per request over ``caches`` (keys, values, index
         keys), looking at the first ``width`` positions (default: ``max_context``)."""
         width = self.max_context if width is None else min(width, self.max_context)
+        merged = merged_steps.sparse_mqa(
+            q,
+            scale,
+            index_q,
+            index_w,
+            caches,
+            self.req_to_token,
+            requests,
+            seq_lens,
+            self.index_topk,
+            width,
+            self.tickets,
+        )
+        if merged is not None:
+            return merged
         index_keys = caches[2]
         key_bytes = width * index_keys.shape[-1] * index_keys.element_size()
         step = max(1, _DECODE_KEY_BYTES // key_bytes)
