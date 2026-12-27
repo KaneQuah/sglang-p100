@@ -252,13 +252,34 @@ def check_router() -> None:
             )
 
 
+def exact_experts(x, w1, w2, weights, ids, up_type, down_type, clamp):
+    """FP64 products of the decoded weights, for a few tokens."""
+    out = torch.zeros(x.shape, dtype=torch.float64, device="cuda")
+    for token, route in (ids >= 0).nonzero().tolist():
+        expert = ids[token, route]
+        up, down = (
+            _gguf_kernels.dequantize(w[expert], t, rows, cols, torch.float32).double()
+            for w, t, rows, cols in (
+                (w1, up_type, w1.shape[1], x.shape[1]),
+                (w2, down_type, x.shape[1], w1.shape[1]),
+            )
+        )
+        hidden = clamp * torch.tanh(up @ x[token].double() / clamp)
+        out[token] += weights[token, route] * (down @ hidden.relu().square())
+    return out
+
+
 def check_experts() -> None:
-    """512 experts of NemoChonk's per-card size, 10 routes a token."""
+    """512 experts of NemoChonk's per-card size, 10 routes a token.
+
+    The separate kernel is the less exact one (1-3% here), so FP64 decides for few tokens.
+    """
     for up_type, down_type in ((21, 18), (18, 22), (22, 17), (17, 16)):
         w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
         w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
         for tokens in (1, 2, 30, 100, 256):
-            x = torch.randn(tokens, 768, device="cuda").half()
+            # small enough that no output leaves FP16's range
+            x = torch.randn(tokens, 768, device="cuda").half() * 0.02
             ids = [
                 torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
                 for _ in range(8)
@@ -273,12 +294,20 @@ def check_experts() -> None:
 
             old, new = separate(lambda: run(ids[0])).float(), run(ids[0]).float()
             error = float((old - new).norm() / old.norm())
-            assert new.isfinite().all() and error < 1e-2, (up_type, down_type, error)
+            assert new.isfinite().all() and error < 4e-2, (up_type, down_type, error)
+            exact = "-"
+            if tokens <= 2:
+                want = exact_experts(
+                    x, w1, w2, weights, ids[0], up_type, down_type, 100.0
+                )
+                off = [float((y - want).norm() / want.norm()) for y in (old, new)]
+                assert off[1] < 2e-3, (up_type, down_type, off)
+                exact = f"{off[0]:.1e} -> {off[1]:.1e}"
             t0 = separate(lambda: queued_us([lambda i=i: run(i) for i in ids], 5))
             t1 = queued_us([lambda i=i: run(i) for i in ids], 5)
             print(
                 f"experts {up_type}/{down_type}, {tokens} tokens: {t0:.0f} -> {t1:.0f} us, "
-                f"difference {error:.1e}",
+                f"difference {error:.1e}, off from exact {exact}",
                 flush=True,
             )
 
