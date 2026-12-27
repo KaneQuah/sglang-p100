@@ -24,7 +24,9 @@ from sglang.kernels.ops.moe.inkling_gate_topk_renorm import (
 from sglang.srt.environ import envs
 
 
-@triton.jit
+# M only bounds the rows: specializing on it would build the kernel again for the first
+# batch of a multiple of 16 tokens, while serving.
+@triton.jit(do_not_specialize=["M"])
 def _sigmoid_gate_topk_renorm_kernel(
     logits_ptr,
     bias_ptr,
