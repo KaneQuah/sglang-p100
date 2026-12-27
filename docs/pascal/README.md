@@ -76,9 +76,23 @@ llama.cpp keeps Qwen4's vision tower in a separate file (`mmproj-*.gguf`, about 
 
 - Without an mmproj file the server is text-only. With several it stops and asks for one.
 - `--language-model-only` still turns vision off when the file is there.
-- The tower is split over the cards. `--mm-enable-dp-encoder` puts all of it on every card instead, which takes more
-  memory and avoids the transfers between cards inside the tower.
-- Not yet run on a P100.
+- On a P100 the blocks of the tower stay in pinned RAM and are copied to the cards one at a time while an image is
+  read, so that the text model keeps the VRAM. `--mm-enable-dp-encoder` runs out of memory on two 16 GB cards.
+- Pass `--mm-preprocessing-device cpu`: the cards have no room for it.
+- Larger media are scaled down to 2,048 tokens an image and 8,192 a video (one token covers 32x32 pixels). Set
+  other limits with `--mm-process-config`; the tower's time grows with the square of an image's size.
+- Video needs `decord2` (in `requirements-pascal.txt`).
+
+Measured on two P100s with UD-Q4_K_XL:
+
+| Input | First token |
+|---|---|
+| One picture, about 400 tokens | 1.0-1.5 s |
+| Two pictures | 1.5 s |
+| 3000x2000 picture, scaled to the limit | 3.7 s |
+| Short mp4 | 2.6-2.8 s |
+
+Text is as fast as without a tower (123-143 tok/s writing). VRAM peaks at about 16,265 MiB a card.
 
 ### Older model families
 
@@ -181,8 +195,12 @@ The first word of a 100-token prompt takes 1.3 s, of a 4,000-token one 16.6 s. T
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
 needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
 tower stay in pinned RAM and are copied to the cards one at a time while an image is read, so that the experts keep the
-VRAM. The tower is checked on a CPU against Mistral's reference encoder with small random weights
-(`test/registered/unit/models/test_nemochonk_vl.py`); it has not run on a P100 yet.
+VRAM. Pass `--mm-preprocessing-device cpu`. The tower is checked on a CPU against Mistral's reference encoder with small
+random weights (`test/registered/unit/models/test_nemochonk_vl.py`).
+
+On two P100s, with layers `14,15,17,19,22,24,29,30` in RAM and 128 slots, four of four questions about pictures were
+answered correctly. The first token took 8.6-12.9 s for normal pictures and 22.5 s for one of 3000x2000; writing ran at
+40.7 tok/s. VRAM peaked at 16,255 MiB a card, and 14 GB of RAM was pinned.
 
 ## Neo kernels (optional, faster)
 
