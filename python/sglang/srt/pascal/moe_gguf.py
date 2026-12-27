@@ -223,8 +223,21 @@ def kq_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch
     return y
 
 
+def _l8_mv_ahead(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor | None:
+    """The same product with each row fetched ahead, or None where that kernel does not apply."""
+    from sglang.kernels.ops.gemm import gguf_l8_multi_mv as ahead
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_PASCAL_MERGED_STEPS.get() or not ahead.supports(x.shape[0], x.shape[1], (quant_type,)):
+        return None
+    return ahead.gguf_l8_multi_mv(x, ahead.matrix_table([(w, quant_type, rows)], x.shape[1]), rows)
+
+
 def l8_mv(x: torch.Tensor, w: torch.Tensor, quant_type: int, rows: int) -> torch.Tensor:
     """x [M, K] fp16 @ dequant(w[:rows]).T for IQ / Q8_0 / IQ4_NL rows; 4 columns per pass."""
+    y = _l8_mv_ahead(x, w, quant_type, rows)
+    if y is not None:
+        return y
     dev = x.device
     blocks = _SM_BLOCKS.get(dev)
     if blocks is None:
