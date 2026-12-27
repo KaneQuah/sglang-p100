@@ -10,12 +10,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen3-VL vision tower from a llama.cpp ``mmproj`` GGUF.
+"""Vision towers from llama.cpp ``mmproj`` GGUF files.
 
 llama.cpp keeps the vision tower of a multimodal model out of the model's own
-``.gguf``, in an ``mmproj`` file. Qwen4 uses the Qwen3-VL tower unchanged. The
-converter renames its tensors and stores the 3D patch convolution as one 2D
-kernel per frame of the temporal patch; the values stay as they are.
+``.gguf``, in an ``mmproj`` file.
+
+* ``qwen3vl_merger``: Qwen4 uses the Qwen3-VL tower unchanged. The converter
+  renames its tensors and stores the 3D patch convolution as one 2D kernel per
+  frame of the temporal patch; the values stay as they are.
+* ``pixtral``: NemoChonk (Mistral 5 Nano). ggml rotates neighbouring rows of the
+  queries and keys, ``PixtralVisionModel`` the two halves of each head.
 """
 
 from __future__ import annotations
@@ -26,8 +30,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple, Union
 
 import torch
+from transformers import PretrainedConfig
 
-PROJECTOR_TYPE = "qwen3vl_merger"
+QWEN3VL = "qwen3vl_merger"
+PIXTRAL = "pixtral"
 
 _PATCH_KERNEL = re.compile(r"v\.patch_embd\.weight(?:\.(\d+))?")
 
@@ -48,6 +54,28 @@ _BLOCK = {
 }
 _DEEPSTACK = {"norm": "norm", "fc1": "linear_fc1", "fc2": "linear_fc2"}
 
+_PIXTRAL_GLOBAL = {
+    "v.patch_embd.weight": "tower.patch_conv.weight",
+    "v.pre_ln.weight": "tower.ln_pre.weight",
+    "mm.input_norm.weight": "input_norm.weight",
+    "mm.patch_merger.weight": "patch_merger.merging_layer.weight",
+    "mm.1.weight": "adapter.w_in.weight",
+    "mm.2.weight": "adapter.w_out.weight",
+    # A copy of the text model's embedding of [IMG_BREAK]
+    "v.token_embd.img_break": None,
+}
+_PIXTRAL_BLOCK = {
+    "ln1": "attention_norm",
+    "ln2": "ffn_norm",
+    "attn_q": "attention.q_proj",
+    "attn_k": "attention.k_proj",
+    "attn_v": "attention.v_proj",
+    "attn_out": "attention.o_proj",
+    "ffn_gate": "feed_forward.gate_proj",
+    "ffn_up": "feed_forward.up_proj",
+    "ffn_down": "feed_forward.down_proj",
+}
+
 
 def find_mmproj(gguf_path: Union[str, os.PathLike]) -> Optional[str]:
     """The mmproj file next to a model's ``.gguf``, or None."""
@@ -64,7 +92,7 @@ def find_mmproj(gguf_path: Union[str, os.PathLike]) -> Optional[str]:
     return str(found[0]) if found else None
 
 
-def mmproj_vision_config(mmproj_path: str) -> Dict[str, Any]:
+def mmproj_vision_config(mmproj_path: str, projector_type: str) -> Dict[str, Any]:
     """The ``vision_config`` of an mmproj file, from its metadata."""
     import gguf
 
@@ -75,11 +103,26 @@ def mmproj_vision_config(mmproj_path: str) -> Dict[str, Any]:
         return default if field is None else field.contents()
 
     projector = key("projector_type") or key("vision.projector_type")
-    if projector != PROJECTOR_TYPE:
+    if projector != projector_type:
         raise ValueError(
             f"{mmproj_path} holds a {projector!r} projector; this model takes "
-            f"{PROJECTOR_TYPE!r}."
+            f"{projector_type!r}."
         )
+    if projector == PIXTRAL:
+        return {
+            "num_hidden_layers": key("vision.block_count"),
+            "hidden_size": key("vision.embedding_length"),
+            "intermediate_size": key("vision.feed_forward_length"),
+            "num_attention_heads": key("vision.attention.head_count"),
+            "patch_size": key("vision.patch_size"),
+            "image_size": key("vision.image_size"),
+            "spatial_merge_size": key("vision.spatial_merge_size", 1),
+            "projection_dim": key("vision.projection_dim"),
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": key("rope.freq_base", 10000.0),
+            },
+        }
     tensors = {tensor.name: tensor for tensor in reader.tensors}
     deepstack = key("vision.is_deepstack_layers") or []
     return {
@@ -111,7 +154,37 @@ def _hf_name(name: str) -> str:
     raise ValueError(f"Unexpected tensor {name!r} in the mmproj file.")
 
 
-def mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
+def _dense(tensor: Any) -> torch.Tensor:
+    import gguf
+
+    return torch.from_numpy(
+        gguf.quants.dequantize(tensor.data, tensor.tensor_type).copy()
+    )
+
+
+def pixtral_mmproj_weights(
+    mmproj_path: str, num_heads: int
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """``(vision.*, tensor)`` pairs for ``NemoChonkVision``, as float32."""
+    import gguf
+
+    from sglang.srt.model_loader.legacy_gguf import _unpermute
+
+    for tensor in gguf.GGUFReader(mmproj_path).tensors:
+        block = re.fullmatch(r"v\.blk\.(\d+)\.(\w+)\.weight", tensor.name)
+        if block and block[2] in _PIXTRAL_BLOCK:
+            value = _dense(tensor)
+            if block[2] in ("attn_q", "attn_k"):
+                value = _unpermute(value, num_heads)
+            part = _PIXTRAL_BLOCK[block[2]]
+            yield f"vision.tower.transformer.layers.{block[1]}.{part}.weight", value
+        elif tensor.name not in _PIXTRAL_GLOBAL:
+            raise ValueError(f"Unexpected tensor {tensor.name!r} in the mmproj file.")
+        elif name := _PIXTRAL_GLOBAL[tensor.name]:
+            yield f"vision.{name}", _dense(tensor)
+
+
+def qwen3vl_mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
     """``(model.visual.*, tensor)`` pairs under the checkpoint's own names, as float32."""
     import gguf
 
@@ -126,9 +199,7 @@ def mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
     )
     kernels: Dict[int, torch.Tensor] = {}
     for tensor in tensors:
-        value = torch.from_numpy(
-            gguf.quants.dequantize(tensor.data, tensor.tensor_type).copy()
-        )
+        value = _dense(tensor)
         if kernel := _PATCH_KERNEL.fullmatch(tensor.name):
             kernels[int(kernel[1] or 0)] = value
             continue
@@ -142,3 +213,21 @@ def mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
         "model.visual.patch_embed.proj.weight",
         torch.stack([kernels[i] for i in range(len(kernels))], dim=2),
     )
+
+
+def mmproj_weights(
+    local_model_path: str, config: PretrainedConfig
+) -> Optional[Iterator[Tuple[str, torch.Tensor]]]:
+    """The vision weights of a model that is built with its tower, else None."""
+    architecture = (config.architectures or [None])[0]
+    if architecture not in (
+        "Qwen4ExpForConditionalGeneration",
+        "NemoChonkForConditionalGeneration",
+    ):
+        return None
+    if config.language_model_only:
+        return None
+    mmproj = find_mmproj(local_model_path)
+    if architecture == "Qwen4ExpForConditionalGeneration":
+        return qwen3vl_mmproj_weights(mmproj)
+    return pixtral_mmproj_weights(mmproj, config.vision_config.num_attention_heads)

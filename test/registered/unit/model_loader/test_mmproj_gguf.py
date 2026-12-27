@@ -19,11 +19,12 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
 
 from sglang.srt.hf_transformers.config import get_config
 from sglang.srt.hf_transformers.processor import get_processor
-from sglang.srt.model_loader.loader import GGUFModelLoader
-from sglang.srt.model_loader.qwen3vl_mmproj import (
+from sglang.srt.model_loader.mmproj_gguf import (
+    QWEN3VL,
     find_mmproj,
     mmproj_vision_config,
     mmproj_weights,
+    qwen3vl_mmproj_weights,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -136,8 +137,10 @@ class TestQwen3VLMmproj(CustomTestCase):
             with self.subTest(deepstack=deepstack):
                 vision, tower = self._tower(deepstack_visual_indexes=deepstack)
                 write_mmproj(self.mmproj, vision, tower)
-                self.assertEqual(mmproj_vision_config(str(self.mmproj)), vision)
-                loaded = dict(mmproj_weights(str(self.mmproj)))
+                self.assertEqual(
+                    mmproj_vision_config(str(self.mmproj), QWEN3VL), vision
+                )
+                loaded = dict(qwen3vl_mmproj_weights(str(self.mmproj)))
                 expected = {
                     f"model.visual.{name}": value
                     for name, value in tower.state_dict().items()
@@ -149,7 +152,7 @@ class TestQwen3VLMmproj(CustomTestCase):
     def test_quantized_tensors_become_dense(self):
         vision, tower = self._tower()
         write_mmproj(self.mmproj, vision, tower, dtype=np.float16)
-        loaded = dict(mmproj_weights(str(self.mmproj)))
+        loaded = dict(qwen3vl_mmproj_weights(str(self.mmproj)))
         name = "blocks.1.attn.qkv.weight"
         value = loaded[f"model.visual.{name}"]
         self.assertEqual(value.dtype, torch.float32)
@@ -170,21 +173,18 @@ class TestQwen3VLMmproj(CustomTestCase):
         self.assertTrue(config.language_model_only)
 
     def test_only_a_model_with_its_tower_reads_the_mmproj(self):
-        self.mmproj.write_bytes(b"GGUF")
-        for arch, text_only, expected in (
-            ("Qwen4ExpForConditionalGeneration", False, str(self.mmproj)),
-            ("Qwen4ExpForConditionalGeneration", True, None),
-            ("Qwen4ExpForCausalLMMTP", False, None),
+        vision, tower = self._tower()
+        write_mmproj(self.mmproj, vision, tower)
+        for arch, text_only, reads in (
+            ("Qwen4ExpForConditionalGeneration", False, True),
+            ("Qwen4ExpForConditionalGeneration", True, False),
+            ("Qwen4ExpForCausalLMMTP", False, False),
         ):
             config = SimpleNamespace(
                 architectures=[arch], language_model_only=text_only
             )
-            self.assertEqual(
-                GGUFModelLoader._mmproj_file(
-                    str(self.model), SimpleNamespace(hf_config=config)
-                ),
-                expected,
-            )
+            weights = mmproj_weights(str(self.model), config)
+            self.assertEqual(weights is not None, reads, (arch, text_only))
 
     def test_processor_loads_without_the_repositorys_code(self):
         """Neither the .gguf paths nor the auto_map of Qwen's files stops it."""
@@ -235,7 +235,7 @@ class TestQwen3VLMmproj(CustomTestCase):
 
         write_mmproj(self.mmproj, vision, tower, projector="pixtral")
         with self.assertRaisesRegex(ValueError, "'pixtral' projector"):
-            mmproj_vision_config(str(self.mmproj))
+            mmproj_vision_config(str(self.mmproj), QWEN3VL)
 
         (self.dir / "mmproj-model-BF16.gguf").write_bytes(b"GGUF")
         with self.assertRaisesRegex(ValueError, "Several mmproj files"):

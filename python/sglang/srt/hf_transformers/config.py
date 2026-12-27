@@ -73,7 +73,8 @@ def _set_gguf_vision_config(config, gguf_path):
     """Describe the vision tower of a Qwen4 GGUF, which is in an mmproj file next
     to it. Without that file the model is text-only: a ``vision_config`` in the
     config.json would build a tower with no weights to fill."""
-    from sglang.srt.model_loader.qwen3vl_mmproj import (
+    from sglang.srt.model_loader.mmproj_gguf import (
+        QWEN3VL,
         find_mmproj,
         mmproj_vision_config,
     )
@@ -83,7 +84,7 @@ def _set_gguf_vision_config(config, gguf_path):
         logger.info("No mmproj file next to %s: serving text only.", gguf_path)
         config.language_model_only = True
         return
-    vision_config = mmproj_vision_config(mmproj)
+    vision_config = mmproj_vision_config(mmproj, QWEN3VL)
     text_size = config.text_config.hidden_size
     if vision_config["out_hidden_size"] != text_size:
         raise ValueError(

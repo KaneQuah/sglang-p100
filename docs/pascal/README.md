@@ -131,7 +131,7 @@ take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 
 ### NemoChonk (Mistral 5 Nano, 95B-A7B)
 
-Text only, from a llama.cpp GGUF whose tensors use the legacy, K-quant or IQ types. MXFP4 tensors (the Q3_K_XL file)
+Text, and images with an mmproj file (below), from a llama.cpp GGUF whose tensors use the legacy, K-quant or IQ types. MXFP4 tensors (the Q3_K_XL file)
 are not supported. The model's maths are checked on a CPU against a transcription of llama.cpp's graph
 (`test/registered/unit/models/test_nemochonk.py`), and the real file has run on two P100s (below).
 
@@ -166,6 +166,12 @@ Measured on two P100s, one chat, 256 tokens written, nothing cached, two runs ea
 - Experts run on the generic GGUF kernels; the fused Pascal ones cover gated SiLU experts only. Prompts of more than
   64 tokens take one product per routed expert, which is slow with 512 experts.
 - No MTP drafting, HiCache or PD disaggregation.
+
+For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
+needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
+tower stay in pinned RAM and are copied to the cards one at a time while an image is read, so that the experts keep the
+VRAM. The tower is checked on a CPU against Mistral's reference encoder with small random weights
+(`test/registered/unit/models/test_nemochonk_vl.py`); it has not run on a P100 yet.
 
 ## Neo kernels (optional, faster)
 
