@@ -274,7 +274,7 @@ def try_forward(mod, qkvz, ba, forward_batch) -> Optional[torch.Tensor]:
     round_beta = True
     if is_verify:
         T = forward_batch.spec_info.draft_token_num
-        if T > 8 or rows % T:
+        if (T > 8 and T != 16) or rows % T:
             return _why(f"verify rows {rows} T {T}")
         if md.retrieve_parent_token is not None:
             return _why("tree verify (retrieve_parent_token)")

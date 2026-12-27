@@ -327,6 +327,8 @@ class GatedResidual(nn.Module):
         return True
 
     def _pascal_q8_mix(self, normed: torch.Tensor, q8) -> torch.Tensor:
+        from sglang.kernels.ops.gemm import q8_gemm_half
+        from sglang.srt.pascal.sgl_kernel_shim._gguf_kernels import HALF_GEMM_MIN_M
         from sglang.srt.pascal.hc_mix import (
             MAX_ROWS_Q8,
             dequantize_q8,
@@ -350,11 +352,20 @@ class GatedResidual(nn.Module):
             return out.to(self.params_dtype)
         dq, dd, uq, ud = q8
         hc, hs = self.hc_count, self.hidden_size
-        # Prefill: multiply by the down weight stored K x N. cuBLAS picks 32x32 tiles for
-        # x @ W.T with N = 256 on Pascal (4.5 TFLOPS); a contiguous W.T runs 7.2.
-        down_t = dequantize_q8(dq, dd, normed.dtype).t().contiguous()
-        mix = F.silu(torch.mm(normed, down_t) / hc)
-        z = F.linear(mix, dequantize_q8(uq, ud, normed.dtype))
+        if (
+            m >= HALF_GEMM_MIN_M
+            and q8_gemm_half.supports(normed, dq.shape[0])
+            and uq.shape[0] % 64 == 0
+        ):
+            down = q8_gemm_half.q8_gemm_half(normed, dq, dd, dq.shape[0])
+            mix = F.silu(down / hc)
+            z = q8_gemm_half.q8_gemm_half(mix, uq, ud, uq.shape[0])
+        else:
+            # Prefill: multiply by the down weight stored K x N. cuBLAS picks 32x32 tiles for
+            # x @ W.T with N = 256 on Pascal (4.5 TFLOPS); a contiguous W.T runs 7.2.
+            down_t = dequantize_q8(dq, dd, normed.dtype).t().contiguous()
+            mix = F.silu(torch.mm(normed, down_t) / hc)
+            z = F.linear(mix, dequantize_q8(uq, ud, normed.dtype))
         if normed.stride(-1) == 1 and z.stride(-1) == 1 and os.environ.get("SGLANG_PASCAL_HC_GATE_MEAN", "1") != "0":
             from sglang.srt.pascal.hc_mix import hc_gate_mean
 

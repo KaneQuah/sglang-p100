@@ -423,6 +423,31 @@ class TestPromptSegments(_EncodeCase):
         ):
             self._assert_segments_match_encode(tokenizer, segments)
 
+    def test_a_rendered_prompt_encodes_only_its_new_messages(self):
+        turns = ["<|user|>", "hello world " * 30, "<|assistant|>", "the lazy dog"]
+        first = "".join(turns)
+        second = first + "<|user|>jumps over 123<|assistant|><think>"
+        with envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.override(100):
+            ppe.encode_rendered_prompt(self.tokenizer, first)
+            encoder = ppe._segment_encoder_for(self.tokenizer)
+            with unittest.mock.patch.object(
+                encoder, "_encode", wraps=encoder._encode
+            ) as encode:
+                ids = ppe.encode_rendered_prompt(self.tokenizer, second)
+        self.assertEqual(ids, self.tokenizer.encode(second))
+        encode.assert_called_once_with(["jumps over 123"])
+
+    def test_rendered_prompts_equal_one_encode(self):
+        with envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.override(1):
+            for segments in _fuzz_segments():
+                text = "".join(segments)
+                for encode_kwargs in _ALL_KWARGS:
+                    self.assertEqual(
+                        ppe.encode_rendered_prompt(self.tokenizer, text, encode_kwargs),
+                        self.tokenizer.encode(text, **encode_kwargs),
+                        f"{encode_kwargs} on {segments[:8]!r}",
+                    )
+
     def _assert_falls_back(self, tokenizer, segments, encode_kwargs):
         with (
             unittest.mock.patch.object(

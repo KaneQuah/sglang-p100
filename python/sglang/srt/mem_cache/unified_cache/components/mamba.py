@@ -216,6 +216,16 @@ class MambaComponent(TreeComponent):
         branching_seqlen = branching_checkpoint_depth(
             result.full_kv_hit_length, mamba_boundary_len, self.mamba_checkpoint_grid
         )
+        # A key that ends inside the tree (a resent prompt) branches nowhere at its
+        # own end; checkpoint the deepest fork, which the prompts below it share.
+        key_ends_inside_tree = (
+            result.full_kv_hit_length
+            == len(params.key) // self.tree_core.page_size * self.tree_core.page_size
+        )
+        if branching_seqlen is not None and key_ends_inside_tree:
+            branching_seqlen = self._deepest_fork_checkpoint_depth(
+                result, mamba_boundary_len
+            )
 
         # HiCache: if mamba was evicted from device but has host backup,
         # ensure mamba_host_hit_length >= 1 so load_back is triggered.
@@ -225,6 +235,28 @@ class MambaComponent(TreeComponent):
             )
 
         return result._replace(mamba_branching_seqlen=branching_seqlen)
+
+    def _deepest_fork_checkpoint_depth(
+        self, result: MatchResult, mamba_boundary_len: int
+    ) -> Optional[int]:
+        """The checkpoint depth of the deepest fork on the matched path that
+        lies past the Mamba boundary, else the hit end's (the default)."""
+        root = self.tree_core.root_node
+        node = self.tree_core.node_by_id(result.last_visited_node_id)
+        depth = result.full_kv_hit_length
+        while node is not root and depth > mamba_boundary_len:
+            if len(node.children) > 1:
+                fork_checkpoint = branching_checkpoint_depth(
+                    depth, mamba_boundary_len, self.mamba_checkpoint_grid
+                )
+                if fork_checkpoint is not None:
+                    return fork_checkpoint
+                break
+            depth -= len(node.key)
+            node = node.parent
+        return branching_checkpoint_depth(
+            result.full_kv_hit_length, mamba_boundary_len, self.mamba_checkpoint_grid
+        )
 
     def finalize_match_result_in_cache(
         self, params: MatchPrefixParams, result: MatchResult

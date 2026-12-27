@@ -17,6 +17,7 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.quantization import fp4_kv_round_trip
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
@@ -133,6 +134,8 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
+if _is_cuda:
+    from sglang.srt.pascal import prefill_overlap
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
@@ -1402,6 +1405,8 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
         if weight_scale is not None:
             self.register_buffer("weight_scale", weight_scale, persistent=True)
         self.host_table: Optional[torch.Tensor] = None
+        # First global row of host_table when it is a view of the file on SSD, else None.
+        self.ssd_vstart: Optional[int] = None
         self.table_type: Optional[int] = None
         qweight = nn.Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
         qweight.weight_loader = self._load_qweight
@@ -1440,7 +1445,7 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
             # The n-gram table stays in its memory-mapped file on SSD: this rank's rows are a view
             # of the mapping, gathered on the host per lookup (pascal/ple_ssd.py).
             self.host_table = loaded_weight[start : max(start, min(end, rows_total))]
-            self._ssd_vstart = start
+            self.ssd_vstart = start
             logger.info(
                 "PLE GGUF table on SSD (memory-mapped, not pinned): rows %d-%d, %.2f GiB",
                 start, end, self.host_table.numel() / 2**30,
@@ -1484,11 +1489,11 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
             (*input_ids.shape, self.embedding_dim), input_ids.device
         )
         flat_ids = input_ids.reshape(-1)
-        if flat_ids.numel() and getattr(self, "_ssd_vstart", None) is not None:
+        if flat_ids.numel() and self.ssd_vstart is not None:
             if getattr(self, "_ssd", None) is None:
                 from sglang.srt.pascal.ple_ssd import SsdRowGather
 
-                self._ssd = SsdRowGather(self.host_table, self._ssd_vstart, input_ids.device)
+                self._ssd = SsdRowGather(self.host_table, self.ssd_vstart, input_ids.device)
             rows, local = self._ssd(flat_ids)
             _gather_gguf_rows_from_host_any_kernel[(flat_ids.numel(),)](
                 rows.data_ptr(),
@@ -1712,6 +1717,8 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+        # A prompt chunk's tensors here are the largest of the model: drop each once used.
+        del state, padded_seq
         # Decode/verify use the graph-capturable NPU kernel. Its output is
         # already [B, W, C]; ordinary prefill retains native convolution.
         if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
@@ -1795,7 +1802,10 @@ class Qwen4ExpPLELayer(nn.Module):
                     dtype=conv_state.dtype
                 )
 
-        return F.silu(conv_output[batch.req_indices, batch.token_offsets])
+        del conv_input
+        output = conv_output[batch.req_indices, batch.token_offsets]
+        del conv_output
+        return F.silu(output, inplace=True)
 
     def pascal_step(self, hidden_states, forward_batch, batch) -> Optional[torch.Tensor]:
         """hidden_states + this layer's output for a verify step, or None before anything ran."""
@@ -1971,6 +1981,7 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
+        del embeddings, key, value, query, key_normed, query_normed
         if (
             not _is_npu
             and self.ple_embedding.enable_ple_fusion
@@ -2092,6 +2103,18 @@ def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
         0,
         compressed_kv=True,
     ).view(x.shape)
+
+
+def _kv_fp4_round_trip_pair(
+    k: torch.Tensor, v: torch.Tensor, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        _is_cuda
+        and fp4_kv_round_trip.supports(k, v)
+        and not _fused_kv_fp4_supported(k, head_dim)
+    ):
+        return fp4_kv_round_trip.fake_quant_compressed_kv_pair(k, v)
+    return _kv_fp4_round_trip(k, head_dim), _kv_fp4_round_trip(v, head_dim)
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -2344,6 +2367,19 @@ class Qwen4ExpLayerExtensionMixin:
                 return out
         return residual + self.ple(residual, forward_batch, ple_batch)
 
+    def add_ple(
+        self,
+        streams: torch.Tensor,
+        *,
+        forward_batch: ForwardBatch,
+        ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+    ) -> torch.Tensor:
+        self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
+        try:
+            return self._add_ple_embedding(streams)
+        finally:
+            self._ple_forward_batch = self._ple_batch = None
+
     def _prepare_attn_stage(
         self,
         hidden_states: torch.Tensor,
@@ -2417,6 +2453,7 @@ class Qwen4ExpLayerExtensionMixin:
 class Qwen4ExpLinearDecoderLayer(
     Qwen4ExpLayerExtensionMixin, Qwen3_5LinearDecoderLayer
 ):
+    is_linear_attention = True
     stage_facts = staticmethod(partial(_qwen4_exp_stage_facts, linear_attention=True))
 
     def __init__(
@@ -2472,6 +2509,8 @@ class Qwen4ExpLinearDecoderLayer(
 class Qwen4ExpAttentionDecoderLayer(
     Qwen4ExpLayerExtensionMixin, Qwen3_5AttentionDecoderLayer
 ):
+    is_linear_attention = False
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -2615,8 +2654,7 @@ class Qwen4ExpAttentionDecoderLayer(
             forward_batch=forward_batch,
         )
         if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+            k, v = _kv_fp4_round_trip_pair(k, v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2690,6 +2728,37 @@ class Qwen4ExpAttentionDecoderLayer(
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
+
+    def forward_kv_only(
+        self,
+        *,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Write this layer's K/V and index keys for a prefill chunk; no attention or MoE."""
+        from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
+
+        hidden_states = self._prepare_attn_stage(
+            hidden_states, forward_batch, ple_batch=None
+        )
+        _, k, v, _ = self._prepare_qkv_gate(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+        )
+        if self.kv_fp4_quant:
+            k, v = _kv_fp4_round_trip_pair(k, v, self.head_dim)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        self.indexer.forward_k_only(
+            hidden_states,
+            positions,
+            forward_batch=forward_batch,
+            indexer_metadata=get_qsa_indexer_metadata(
+                backend, self.layer_id, forward_batch
+            ),
+        )
+        backend.store_kv(k, v, layer=self.attn, forward_batch=forward_batch)
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -2843,8 +2912,20 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                         mod.register_forward_hook(hook)
         aux_hidden_states = AuxHiddenStateList()
         prepared_norm = None
+        layer_ids = range(self.start_layer, self.end_layer)
         try:
-            for i in range(self.start_layer, self.end_layer):
+            if _is_cuda and prefill_overlap.takes(
+                model=self, rows=hidden_states.shape[0], forward_batch=forward_batch
+            ):
+                hidden_states = prefill_overlap.run_layers(
+                    model=self,
+                    hidden_states=hidden_states,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    ple_batch=ple_batch,
+                )
+                layer_ids = ()
+            for i in layer_ids:
                 layer = self.layers[i]
                 if i + 1 < self.end_layer:
                     next_ple = self.layers[i + 1].ple

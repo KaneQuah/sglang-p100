@@ -1,6 +1,6 @@
 #pragma once
 
-// Qwen4's n-gram embedding layer after its two projections, for a verify step of up to 8 tokens a request, in
+// Qwen4's n-gram embedding layer after its two projections, for a verify step of 1-8 or 16 tokens a request, in
 // one launch instead of ~25 (grouped norms of key and query, gate, gated value and its norm, the dilated
 // depthwise conv with the saved state, silu, the state window of every token, the add to the residual):
 //   g = key_n . query_n / sqrt(H);  a = sigmoid(sign(g) sqrt(max(|g|, 1e-6)));  v = a value;  x = norm(v)
@@ -135,7 +135,7 @@ inline void ple_step_pascal_run(
   using namespace ple_step_pascal;
   const int R = (int)slots.numel();
   CHECK_HOST(
-      R >= 1 && W >= 1 && W <= 8 && key.numel() == R * W * HC * H && hidden.numel() == key.numel() &&
+      R >= 1 && W >= 1 && (W <= 8 || W == 16) && key.numel() == R * W * HC * H && hidden.numel() == key.numel() &&
       out.numel() == key.numel() && value.numel() == R * W * H && w.numel() == (3 + KW) * HC * H &&
       valid.numel() == R * W && state.size(1) == HC * H && state.size(2) == S);
   const auto stream = LaunchKernel::resolve_device(key.device());
@@ -161,6 +161,7 @@ inline void ple_step_pascal_run(
     PLE_CASE(6);
     PLE_CASE(7);
     PLE_CASE(8);
+    PLE_CASE(16);
   }
 #undef PLE_CASE
 #undef PLE_RUN

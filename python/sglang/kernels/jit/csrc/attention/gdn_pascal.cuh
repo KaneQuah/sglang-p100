@@ -39,7 +39,7 @@ namespace gdn_pascal {
 
 constexpr int kK = 128;  // head_k_dim
 constexpr int kV = 128;  // head_v_dim
-constexpr int kMaxT = 8;
+constexpr int kMaxT = 16;
 
 struct Params {
   const __half* qkvz;
@@ -143,7 +143,8 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
   constexpr int RW = R / NW;      // rows per warp
   constexpr bool kVerify = VER;
   static_assert(VER || T == 1, "decode is one token");
-  static_assert(RW >= 1 && R % NW == 0 && NW >= T, "rows");
+  static_assert(RW >= 1 && R % NW == 0, "rows");
+  constexpr int TW = (T + NW - 1) / NW;  // tokens a warp normalizes: warp, warp + NW ..
   const int hv = blockIdx.x / VS, split = blockIdx.x % VS, n = blockIdx.y;
   const int ratio = p.HV / p.H, kh = hv / ratio;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -180,16 +181,17 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
 #pragma unroll
   for (int j = 0; j < RW; ++j) h[j] = *reinterpret_cast<const float4*>(hp + j * kK);
 
-  // z (output gate) and the norm weight for the token this warp normalizes in phase 3
-  float zf[4] = {0.f, 0.f, 0.f, 0.f}, nwf[4];
-  if (warp < T) {
-    const int64_t z = (int64_t)(n * T + warp) * p.qkvz_row + 2 * p.H * kK + HVV + hv * kV + lane * 4;
+  // z (output gate) of the tokens this warp normalizes in phase 3, and the norm weight
+  float zf[TW][4], nwf[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      zf[i] = rd_qkvz<F32>(p, z + i);
-      nwf[i] = p.normw[lane * 4 + i];
-    }
+  for (int j = 0; j < TW; ++j) {
+    const int t = warp + j * NW;
+    const int64_t z = (int64_t)(n * T + t) * p.qkvz_row + 2 * p.H * kK + HVV + hv * kV + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) zf[j][i] = t < T ? rd_qkvz<F32>(p, z + i) : 0.f;
   }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) nwf[i] = p.normw[lane * 4 + i];
 
   // Phase 1: conv for the q, k channels of the k-head and the v rows of this CTA.
   for (int c = tid; c < 2 * kK + R; c += NW * 32) {
@@ -362,8 +364,10 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
     osrc = &os[0][0];
     ostride = kV;
   }
-  if (warp < T) {
-    const int t = warp;
+#pragma unroll
+  for (int j = 0; j < TW; ++j) {
+    const int t = warp + j * NW;
+    if (t >= T) break;
     const float* x = osrc + t * ostride;
     float s = 0.f;
 #pragma unroll
@@ -374,7 +378,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_step_kernel(const Params p) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int c = lane * 4 + i;
-      const float zz = zf[i];
+      const float zz = zf[j][i];
       const float gz = p.gate_silu ? zz / (1.f + expf(-zz)) : 1.f / (1.f + expf(-zz));
       const float o = x[c] * rstd * nwf[i] * gz;
       if (F32) p.out32[y + c] = o;
@@ -476,11 +480,11 @@ inline void gdn_pascal_step(
   const auto stream = LaunchKernel::resolve_device(qkvz.device());
   const dim3 grid((unsigned)(HV * vs), (unsigned)N);
 #define GDN_L(NW_, VS_, T_, V_, CT)                                     \
-  if constexpr (NW_ >= T_) {                                            \
+  if constexpr (T_ <= 8 ? NW_ >= T_ : NW_ * VS_ == 32 && NW_ >= 8) {      \
     if (p.qkvz32) gdn_step_kernel<NW_, VS_, T_, V_, CT, true><<<grid, NW_ * 32, 0, stream>>>(p); \
     else gdn_step_kernel<NW_, VS_, T_, V_, CT, false><<<grid, NW_ * 32, 0, stream>>>(p); \
   } else {                                                              \
-    CHECK_HOST(false) << "gdn step: " << NW_ << " warps < " << T_ << " rows"; \
+    CHECK_HOST(false) << "gdn step: no kernel of " << NW_ << " warps for " << T_ << " rows"; \
   }                                                                     \
   break;
 #define GDN_T(NW_, VS_, CT)                    \
@@ -493,7 +497,9 @@ inline void gdn_pascal_step(
     case 5: GDN_L(NW_, VS_, 5, true, CT)        \
     case 6: GDN_L(NW_, VS_, 6, true, CT)        \
     case 7: GDN_L(NW_, VS_, 7, true, CT)        \
-    default: GDN_L(NW_, VS_, 8, true, CT)       \
+    case 8: GDN_L(NW_, VS_, 8, true, CT)        \
+    case 16: GDN_L(NW_, VS_, 16, true, CT)      \
+    default: CHECK_HOST(false) << "gdn step: no kernel for " << T << " rows"; \
   }
 #define GDN_CFG(CT)                                                   \
   if (nw == 4 && vs == 1) { GDN_T(4, 1, CT) }                         \

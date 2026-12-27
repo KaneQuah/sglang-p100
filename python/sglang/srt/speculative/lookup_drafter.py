@@ -6,7 +6,7 @@ drafted token is verified by the target, so a wrong copy costs time, never
 correctness.
 
 Token history, matching and proposals live on the GPU, one row a request slot.
-The host only picks the step width (2, 4 or ``SGLANG_SPEC_LOOKUP_WIDTH``), from the
+The host only picks the step width (2, 4, 8 or ``SGLANG_SPEC_LOOKUP_WIDTH``), from the
 newest match result that has already arrived: nothing waits for the GPU. Which result
 has arrived differs between the cards of a TP group, so rank 0's choice goes to all.
 
@@ -16,6 +16,15 @@ sizes every pool for the wide step, and ``SGLANG_SPEC_LOOKUP_WIDTH=W``.
 With ``SGLANG_SPEC_MAX_RUNNING=T`` a batch of more than T requests takes width 1: a
 one-token verify, no drafts. History and matching go on, so drafting resumes as
 soon as the batch shrinks.
+
+``SGLANG_SPEC_LOOKUP_ROWS=R`` caps the tokens of one verify step, all requests together:
+a width W is only captured, and only taken, for batches of up to R // W requests. With
+R=16 and W=8 one or two chats draft 8 wide, four chats 4 wide and eight chats 2 wide, on
+the graph memory that 8 requests of 2 tokens need. Without it a server for 8 requests
+keeps room for 64 tokens a step, which the KV hot cache then lacks.
+
+``SGLANG_SPEC_LOOKUP_MTP_STEPS=M`` lets the MTP layer draft M tokens, one after the other,
+when there is nothing to copy and at most ``SGLANG_SPEC_LOOKUP_MTP_CHATS`` (1) requests run.
 """
 
 from __future__ import annotations
@@ -29,13 +38,14 @@ from typing import Optional
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# tokens that must agree, d1 included, for a step of MID_WIDTH / of the full width
+# tokens that must agree, d1 included, for a step of MID_WIDTH / of WIDE_WIDTH or a narrower full width
 MIN_MATCH, MIN_MATCH_WIDE = (int(x) for x in os.environ.get("SGLANG_SPEC_LOOKUP_MIN_MATCH", "5,9").split(","))
-MAX_MATCH = 12  # longer agreement does not rank higher
-MID_WIDTH = 4
+MAX_MATCH = 12  # longer agreement does not rank higher; a step wider than WIDE_WIDTH asks for it
+MID_WIDTH, WIDE_WIDTH = 4, 8
 
 
 def lookup_width() -> int:
@@ -43,9 +53,33 @@ def lookup_width() -> int:
     return int(os.environ.get("SGLANG_SPEC_LOOKUP_WIDTH", "0"))
 
 
+def lookup_rows() -> int:
+    """Most tokens a verify step may check, all requests together; 0: no cap."""
+    return envs.SGLANG_SPEC_LOOKUP_ROWS.get() if lookup_width() else 0
+
+
+def cap_capture_bs(capture_bs: list[int], width: Optional[int]) -> list[int]:
+    """The batch sizes a graph of ``width`` tokens a request is captured for."""
+    rows = lookup_rows()
+    if not rows or not width or width <= 2:
+        return capture_bs
+    return [bs for bs in capture_bs if bs * width <= rows] or capture_bs[:1]
+
+
+def mtp_steps() -> int:
+    """Tokens the MTP layer drafts when nothing can be copied; 1 is the d1 every step has."""
+    m = envs.SGLANG_SPEC_LOOKUP_MTP_STEPS.get() if lookup_width() else 1
+    return max(1, min(m, lookup_width() - 1)) if m > 1 else 1
+
+
+def mtp_chats() -> int:
+    return envs.SGLANG_SPEC_LOOKUP_MTP_CHATS.get()
+
+
 def widths() -> list[int]:
     w = lookup_width()
-    return [2, MID_WIDTH, w] if w > MID_WIDTH + 1 else [2, w]
+    tiers = {2, w} | {tier for tier in (MID_WIDTH, WIDE_WIDTH) if w > tier + 1}
+    return sorted(tiers | ({mtp_steps() + 1} if mtp_steps() > 1 else set()))
 
 
 @cache_once
@@ -68,6 +102,8 @@ class LookupDrafter:
         self.pending: deque = deque()
         self.match: dict[str, int] = {}
         self.count = dict.fromkeys([1, *widths()], 0)
+        self.chain = False  # this step's drafts come from the MTP layer, not from the text
+        self.chains = 0
 
     # -- history ---------------------------------------------------------------
     def on_prefill(self, batch, next_token_ids: torch.Tensor) -> None:
@@ -100,33 +136,46 @@ class LookupDrafter:
         event.record()
         self.pending.append((event, host, [r.rid for r in batch.reqs]))
 
-    def choose(self, batch, gated: bool = False) -> int:
-        """Width of this step: the one at least half of the requests want; 1 if ``gated``."""
+    def choose(self, batch, gated: bool = False, widest: Optional[int] = None) -> int:
+        """Width of this step: the one at least half of the requests want, up to ``widest``; 1 if ``gated``.
+        Sets ``chain`` when the MTP layer is to draft all of it."""
         while self.pending and self.pending[0][0].query():
             _, host, rids = self.pending.popleft()
             self.match = dict(zip(rids, host.tolist()))
         want = sorted(self._want(self.match.get(r.rid, 0)) for r in batch.reqs)
         width = want[len(want) // 2] if len(want) % 2 else want[len(want) // 2 - 1]
-        width = 1 if gated else self._agree(width)
+        if widest is not None and width > widest:
+            width = widest
+        steps = mtp_steps()
+        chain = width == 2 and 1 < steps and len(batch.reqs) <= mtp_chats() and (widest is None or steps < widest)
+        if chain:
+            width = steps + 1
+        width, self.chain = (1, False) if gated else self._agree(width, chain)
         self.count[width] += 1
+        self.chains += self.chain
         if sum(self.count.values()) % 1000 == 0:
-            logger.info("Lookup drafting, steps by width: %s, overruled by rank 0: %d", self.count, self.disagreed)
+            logger.info("Lookup drafting, steps by width: %s, of these %d by the MTP layer alone, overruled by rank 0: %d",
+                        self.count, self.chains, self.disagreed)
         return width
 
-    def _agree(self, width: int) -> int:
-        """Rank 0's width. Ranks running different widths would hang in the next collective."""
+    def _agree(self, width: int, chain: bool) -> tuple[int, bool]:
+        """Rank 0's choice. Ranks running different widths, or of which only one runs the
+        MTP layer, would hang in the next collective."""
         if self.tp_group is None:
-            return width
-        box = torch.tensor([width], dtype=torch.int32)
+            return width, chain
+        box = torch.tensor([width, int(chain)], dtype=torch.int32)
         torch.distributed.broadcast(box, src=self.tp_group.ranks[0], group=self.tp_group.cpu_group)
-        self.disagreed += int(box) != width
-        return int(box)
+        got = int(box[0]), bool(box[1])
+        self.disagreed += got != (width, chain)
+        return got
 
     def _want(self, match: int) -> int:
-        tiers = widths()
-        if match >= MIN_MATCH_WIDE or (match >= MIN_MATCH and len(tiers) == 2):
-            return tiers[-1]
-        return tiers[1] if match >= MIN_MATCH else 2
+        if match < MIN_MATCH:
+            return 2
+        w = lookup_width()
+        if match < MIN_MATCH_WIDE and w > MID_WIDTH + 1:
+            return MID_WIDTH
+        return WIDE_WIDTH if match < MAX_MATCH and w > WIDE_WIDTH + 1 else w
 
     def tokens(self, batch, d1: torch.Tensor, width: int) -> torch.Tensor:
         """[B, width - 1] drafts."""
@@ -153,6 +202,17 @@ class LookupPolicy:
             return False
         i = bisect.bisect_left(self._bs or [], batch_size)
         return (self._bs[i] if self._bs and i < len(self._bs) else batch_size) > self.max_running
+
+    def widest(self, batch_size: int) -> int:
+        """The widest step that has a graph for this batch under SGLANG_SPEC_LOOKUP_ROWS."""
+        tiers = widths()
+        if not lookup_rows():
+            return tiers[-1]
+        for width in reversed(tiers[1:]):
+            graphs = cap_capture_bs(self._bs or [batch_size], width)
+            if any(batch_size <= bs and bs * width <= lookup_rows() for bs in graphs):
+                return width
+        return tiers[0]
 
     def cuda_graph_bs_for_step(self, step: int):
         if self._bs is None or self.max_running <= 0:

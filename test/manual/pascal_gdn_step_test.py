@@ -1,8 +1,8 @@
 """Fused Pascal GDN step vs the Triton chain and an fp64 reference (Qwen4 TP2 shapes).
 
-Usage: python pascal_gdn_step_test.py [N ...]   (needs the GPU)
+Usage: python pascal_gdn_step_test.py [N ...] [--tokens T ...]   (needs the GPU)
 """
-import sys
+import argparse
 
 import torch
 
@@ -168,6 +168,8 @@ def run(N, T, conv_dtype, verify=False):
     o64, s64, w64 = ref64(base, N, T)
     nsl = 12
     cfgs = [(8, 1), (16, 1), (16, 2), (8, 2), (8, 4), (4, 4), (4, 8)]
+    # (warps, splits) with a kernel for T tokens
+    cfgs = [c for c in cfgs if (c in ((16, 2), (8, 4)) if T == 16 else c[0] >= T)]
     if T == 1 and not verify:
         dt = clone(base)
         L = layers(base, T)
@@ -220,7 +222,12 @@ def run(N, T, conv_dtype, verify=False):
 
 
 if __name__ == "__main__":
-    for N in [int(x) for x in sys.argv[1:]] or [1, 2, 8]:
-        for T, ver in ((1, False), (1, True), (2, True)):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("requests", type=int, nargs="*", default=[1, 2, 8])
+    parser.add_argument("--tokens", type=int, nargs="+", help="verify only, tokens a request")
+    args = parser.parse_args()
+    shapes = [(T, True) for T in args.tokens or ()] or ((1, False), (1, True), (2, True))
+    for N in args.requests:
+        for T, ver in shapes:
             for cd in (torch.bfloat16, torch.float16):
                 run(N, T, cd, ver)

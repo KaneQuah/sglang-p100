@@ -8,7 +8,7 @@
 //   admit   a miss takes the least recently stamped line of its set (CAS on the stamp: one writer a line, never a
 //           line this step reads) and copies the row from the host; a set with no free line leaves ~slot.
 //   pack    prompts: every token of the batch's requests as q8_0 rows of one KV head, from its line, else the host.
-//   attend  8 query heads a KV head, kChunk keys a CTA, K / V through cells; the last CTA of a row and KV head merges.
+//   attend  8 query heads a KV head, 40 or 80 keys a CTA, K / V through cells; the last CTA of a row and KV head merges.
 #pragma once
 #include <cuda_fp16.h>
 #include <sgl_kernel/tensor.h>
@@ -16,10 +16,13 @@
 #include <sgl_kernel/utils.cuh>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 namespace hot_attn_pascal {
-constexpr int WAYS = 8, D = 256, H = 8, kMaxSplits = 64, C = 64 /* keys a CTA */;
+constexpr int WAYS = 8, D = 256, H = 8, kMaxSplits = 64;
+constexpr int kFewKeys = 40, kManyKeys = 80;  // keys an attend CTA; part and ml are sized for kFewKeys
+constexpr int kSlots = 112;                    // attend CTAs a P100 runs at once
 
 // the rows as stored: k8 / v8 [rows, G, 256] int8, ks / vs [rows, G, 8] fp16
 struct Lines {
@@ -215,88 +218,102 @@ __global__ void admit_kernel(const uint4* __restrict__ k, const uint4* __restric
   }
 }
 
-__global__ void __launch_bounds__(256) attend_kernel(
+// an int8 times its scale without a conversion, exact: (32768 + u) d - (32768 + 128) d with u = value + 128
+__device__ __forceinline__ float i8_scaled(unsigned u, float d, float e, int i) {
+  return fmaf(__uint_as_float(__byte_perm(u, 0x47000000u, 0x7404 | i << 4)), d, e);
+}
+
+// adds the 8 heads' partial dots over a warp by recursive halving; lanes 4 h .. 4 h + 3 end with head h
+__device__ __forceinline__ float sum_heads(float (&a)[H], int lane) {
+#pragma unroll
+  for (int n = H / 2, o = 16; n; n >>= 1, o >>= 1)
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+      const bool up = lane & o;
+      a[i] = (up ? a[i + n] : a[i]) + __shfl_xor_sync(0xffffffffu, up ? a[i] : a[i + n], o);
+    }
+  a[0] += __shfl_xor_sync(0xffffffffu, a[0], 2);
+  return a[0] + __shfl_xor_sync(0xffffffffu, a[0], 1);
+}
+
+// KC keys a CTA. At most 128 registers, so that two CTAs share an SM: KC is chosen to fill the card in one wave.
+template <int KC>
+__global__ void __launch_bounds__(256, 2) attend_kernel(
     const __half* __restrict__ q, const Lines ln, const __half* __restrict__ hk,
     const __half* __restrict__ hv, const int* __restrict__ cells, const int* __restrict__ nk, float* __restrict__ part,
     float* __restrict__ ml, unsigned* __restrict__ tickets, __half* __restrict__ out, int topk, int G, float scale_log2) {
   const int s = blockIdx.x, g = blockIdx.y, r = blockIdx.z, S = gridDim.x, rg = r * G + g;
-  const int n = nk[r], splits = (n + C - 1) / C;
+  const int n = nk[r], splits = (n + KC - 1) / KC;
   if (s >= splits) return;
-  const int t0 = s * C, cnt = min(C, n - t0), tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int t0 = s * KC, cnt = min(KC, n - t0), tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   __shared__ __align__(16) float qsm[H * D];
   __shared__ uint4 vsm[H * 32];
-  __shared__ float sc[H][C];
-  __shared__ int cs[C];
+  __shared__ __align__(16) float sc[H][KC];
+  __shared__ int cs[KC];
   __shared__ bool last;
-  for (int i = tid; i < C; i += 256) cs[i] = i < cnt ? cells[(long)r * topk + t0 + i] : 0;
+  for (int i = tid; i < KC; i += 256) cs[i] = i < cnt ? cells[(long)r * topk + t0 + i] : 0;
   for (int i = tid; i < H * D; i += 256) qsm[i] = __half2float(q[(long)rg * H * D + i]) * scale_log2;
   __syncthreads();
-  constexpr int KPW = C / 8;
-  // 8 values a lane: from a line int8 (.xy) and its scale, from the host fp16 and scale 0
-  uint4 kraw[KPW], vraw[KPW];
-  float ks[KPW], vs[KPW];
-  auto get = [&](const int8_t* c8, const __half* cs_, const __half* hp, int c, uint4& raw, float& sc_) {
+  constexpr int KPW = KC / 8;
+  // 8 values a lane of key warp + 8 c, first of K, then of V: from a line int8 (.xy) and its scale, from the host
+  // fp16 and scale -1
+  uint4 raw[KPW];
+  float rs[KPW];
+  auto get = [&](const int8_t* c8, const __half* cs_, const __half* hp, int c) {
     const int t = warp + 8 * c, e = cs[t];
-    raw = make_uint4(0, 0, 0, 0), sc_ = 1.f;
+    raw[c] = make_uint4(0, 0, 0, 0), rs[c] = 1.f;
     if (t >= cnt) return;
     if (e >= 0) {
       const long a = (long)e * G + g;
       const uint2 x = __ldg(reinterpret_cast<const uint2*>(c8 + a * D) + lane);
-      raw.x = x.x, raw.y = x.y;
-      sc_ = __half2float(cs_[a * 8 + (lane >> 2)]);
+      raw[c].x = x.x, raw[c].y = x.y;
+      rs[c] = __half2float(cs_[a * 8 + (lane >> 2)]);
     } else {
-      raw = __ldg(reinterpret_cast<const uint4*>(hp + ((long)~e * G + g) * D) + lane);
-      sc_ = -1.f;
+      raw[c] = __ldg(reinterpret_cast<const uint4*>(hp + ((long)~e * G + g) * D) + lane);
+      rs[c] = -1.f;
     }
   };
-  auto wide = [&](const uint4& raw, float sc_, float (&f)[8]) {
-    if (sc_ >= 0.f) {
+  auto wide = [&](int c, float (&f)[8]) {
+    if (rs[c] >= 0.f) {
+      const float d = rs[c], e = d * -32896.f;
+      const unsigned u[2] = {raw[c].x ^ 0x80808080u, raw[c].y ^ 0x80808080u};
 #pragma unroll
-      for (int i = 0; i < 8; ++i) f[i] = i8(i < 4 ? raw.x : raw.y, i & 3) * sc_;
+      for (int i = 0; i < 8; ++i) f[i] = i8_scaled(u[i >> 2], d, e, i & 3);
     } else {
-      const __half2* hp = reinterpret_cast<const __half2*>(&raw);
+      const unsigned u[4] = {raw[c].x, raw[c].y, raw[c].z, raw[c].w};
 #pragma unroll
-      for (int i = 0; i < 4; ++i) { const float2 a = __half22float2(hp[i]); f[2 * i] = a.x; f[2 * i + 1] = a.y; }
+      for (int i = 0; i < 4; ++i) {
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u[i]));
+        f[2 * i] = a.x, f[2 * i + 1] = a.y;
+      }
     }
   };
 #pragma unroll
-  for (int c = 0; c < KPW; ++c) get(ln.k, ln.ks, hk, c, kraw[c], ks[c]);
-#pragma unroll
-  for (int c = 0; c < KPW; ++c) get(ln.v, ln.vs, hv, c, vraw[c], vs[c]);
-  float a[KPW][H];
+  for (int c = 0; c < KPW; ++c) get(ln.k, ln.ks, hk, c);
 #pragma unroll
   for (int c = 0; c < KPW; ++c) {
-    float kf[8];
-    wide(kraw[c], ks[c], kf);
+    float kf[8], a[H];
+    wide(c, kf);
+    get(ln.v, ln.vs, hv, c);
 #pragma unroll
     for (int h = 0; h < H; ++h) {
       const float4 qa = *reinterpret_cast<const float4*>(qsm + h * D + lane * 8), qb = *reinterpret_cast<const float4*>(qsm + h * D + lane * 8 + 4);
       float x = qa.x * kf[0];
       x = fmaf(qa.y, kf[1], x); x = fmaf(qa.z, kf[2], x); x = fmaf(qa.w, kf[3], x);
       x = fmaf(qb.x, kf[4], x); x = fmaf(qb.y, kf[5], x); x = fmaf(qb.z, kf[6], x); x = fmaf(qb.w, kf[7], x);
-      a[c][h] = x;
+      a[h] = x;
     }
-  }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
-#pragma unroll
-    for (int c = 0; c < KPW; ++c)
-#pragma unroll
-      for (int h = 0; h < H; ++h) a[c][h] += __shfl_xor_sync(0xffffffffu, a[c][h], o);
-  if (lane == 0) {
-#pragma unroll
-    for (int c = 0; c < KPW; ++c)
-#pragma unroll
-      for (int h = 0; h < H; ++h) sc[h][warp + 8 * c] = warp + 8 * c < cnt ? a[c][h] : -INFINITY;
+    const float x = sum_heads(a, lane);
+    if ((lane & 3) == 0) sc[lane >> 2][warp + 8 * c] = warp + 8 * c < cnt ? x : -INFINITY;
   }
   __syncthreads();
   {
     const int h = warp;
     float m = -INFINITY, l = 0.f;
-    for (int t = lane; t < C; t += 32) m = fmaxf(m, sc[h][t]);
+    for (int t = lane; t < KC; t += 32) m = fmaxf(m, sc[h][t]);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    for (int t = lane; t < C; t += 32) { const float p = t < cnt ? exp2f(sc[h][t] - m) : 0.f; sc[h][t] = p; l += p; }
+    for (int t = lane; t < KC; t += 32) { const float p = t < cnt ? exp2f(sc[h][t] - m) : 0.f; sc[h][t] = p; l += p; }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
     if (lane == 0) { float* o = ml + (((long)rg * S + s) * H + h) * 2; o[0] = m; o[1] = l; }
@@ -311,7 +328,7 @@ __global__ void __launch_bounds__(256) attend_kernel(
       if (c) __syncthreads();
       {
         float f[8];
-        wide(vraw[c], vs[c], f);
+        wide(c, f);
         __half2* o = reinterpret_cast<__half2*>(vsm + warp * 32 + lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) o[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
@@ -321,9 +338,13 @@ __global__ void __launch_bounds__(256) attend_kernel(
 #pragma unroll
       for (int t = 0; t < 8; ++t) vv[t] = __half2float(reinterpret_cast<const __half*>(vsm)[t * D + tid]);
 #pragma unroll
-      for (int h = 0; h < H; ++h)
-#pragma unroll
-        for (int t = 0; t < 8; ++t) acc[h] = fmaf(sc[h][8 * c + t], vv[t], acc[h]);
+      for (int h = 0; h < H; ++h) {
+        const float4 pa = *reinterpret_cast<const float4*>(&sc[h][8 * c]), pb = *reinterpret_cast<const float4*>(&sc[h][8 * c + 4]);
+        float x = acc[h];
+        x = fmaf(pa.x, vv[0], x); x = fmaf(pa.y, vv[1], x); x = fmaf(pa.z, vv[2], x); x = fmaf(pa.w, vv[3], x);
+        x = fmaf(pb.x, vv[4], x); x = fmaf(pb.y, vv[5], x); x = fmaf(pb.z, vv[6], x); x = fmaf(pb.w, vv[7], x);
+        acc[h] = x;
+      }
     }
 #pragma unroll
     for (int h = 0; h < H; ++h) part[(((long)rg * S + s) * H + h) * D + tid] = acc[h];
@@ -375,7 +396,7 @@ __global__ void __launch_bounds__(256) attend_kernel(
 
 /// idx [R, topk], r2t [*, ctx], req / nk [>= R] int32; k, v the pool (host or VRAM) [*, G, 256] fp16; ck, cv the cache
 /// [L, G, 256] int8, cks, cvs its scales [L, G, 8] fp16;
-/// cells [>= R * topk]; part [>= R * G * ceil(topk / 64) * 2048] and ml [.. * 16] fp32 scratch; tickets [>= R * G], zero
+/// cells [>= R * topk]; part [>= R * G * ceil(topk / 40) * 2048] and ml [.. * 16] fp32 scratch; tickets [>= R * G], zero
 /// before the first call and left zero; q, out [R, 8 G, 256] fp16.
 inline void hot_attn_pascal_run(
     tvm::ffi::TensorView q, tvm::ffi::TensorView k, tvm::ffi::TensorView v, tvm::ffi::TensorView ck, tvm::ffi::TensorView cv, tvm::ffi::TensorView cks, tvm::ffi::TensorView cvs,
@@ -407,7 +428,7 @@ inline void hot_attn_pascal_run(
   TensorMatcher({any3}).with_dtype(i32).with_device(device).verify(req);
   TensorMatcher({any4}).with_dtype(i32).with_device(device).verify(nk);
   const int R = (int)R_.unwrap(), G = (int)G_.unwrap(), topk = (int)K_.unwrap(), nsets = (int)(L.unwrap() / WAYS);
-  const int S = (topk + C - 1) / C;
+  const int S = (topk + kFewKeys - 1) / kFewKeys;
   CHECK_HOST(QH.unwrap() == 8 * G && S <= kMaxSplits && any3.unwrap() >= R && any4.unwrap() >= R) << "hot attention shapes";
   if (R == 0) return;
   const auto st = LaunchKernel::resolve_device(device.unwrap());
@@ -416,11 +437,16 @@ inline void hot_attn_pascal_run(
       I(idx), idx.stride(0), I(r2t), r2t.stride(0), I(req), I(nk), I(tags), I(stamp), I(clock), I(cells), topk, nsets);
   admit_kernel<<<dim3((topk + 255) / 256, R), 256, 0, st>>>(
       static_cast<const uint4*>(k.data_ptr()), static_cast<const uint4*>(v.data_ptr()), ln, I(nk), I(tags), I(stamp), I(clock), I(cells), I(lock), topk, nsets, G);
-  attend_kernel<<<dim3(S, G, R), 256, 0, st>>>(
-      static_cast<const __half*>(q.data_ptr()), ln,
-      static_cast<const __half*>(k.data_ptr()), static_cast<const __half*>(v.data_ptr()), I(cells), I(nk),
-      static_cast<float*>(part.data_ptr()), static_cast<float*>(ml.data_ptr()), static_cast<unsigned*>(tickets.data_ptr()),
-      static_cast<__half*>(out.data_ptr()), topk, G, (float)(scale * 1.4426950408889634));
+  const auto attend = [&](auto kc) {
+    constexpr int KC = decltype(kc)::value;
+    attend_kernel<KC><<<dim3((topk + KC - 1) / KC, G, R), 256, 0, st>>>(
+        static_cast<const __half*>(q.data_ptr()), ln,
+        static_cast<const __half*>(k.data_ptr()), static_cast<const __half*>(v.data_ptr()), I(cells), I(nk),
+        static_cast<float*>(part.data_ptr()), static_cast<float*>(ml.data_ptr()), static_cast<unsigned*>(tickets.data_ptr()),
+        static_cast<__half*>(out.data_ptr()), topk, G, (float)(scale * 1.4426950408889634));
+  };
+  if (S * G * R <= kSlots) attend(std::integral_constant<int, kFewKeys>{});
+  else attend(std::integral_constant<int, kManyKeys>{});
   CHECK_CUDA(cudaGetLastError());
 }
 

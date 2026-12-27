@@ -105,6 +105,8 @@ class _WatchdogNoop(Watchdog):
 
 
 class WatchdogRaw:
+    DUMP_INFO_LIMIT_S = 10.0
+
     def __init__(
         self,
         debug_name: str,
@@ -142,6 +144,25 @@ class WatchdogRaw:
                 f"{self.debug_name} watchdog thread crashed: {e}", exc_info=True
             )
 
+    def _log_dump_info(self):
+        """The dump may read tensors on a device that is itself stuck: never let it
+        keep the timeout from being reported and acted on."""
+        if self.dump_info is None:
+            return
+
+        def run():
+            try:
+                if info_msg := self.dump_info():
+                    logger.error(f"{self.debug_name} debug info:\n{info_msg}")
+            except Exception:
+                logger.exception(f"{self.debug_name} watchdog: dump_info failed")
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(self.DUMP_INFO_LIMIT_S)
+        if t.is_alive():
+            logger.error(f"{self.debug_name} debug info: no answer in {self.DUMP_INFO_LIMIT_S:g} s")
+
     def _watchdog_once(self):
         watchdog_last_counter = 0
         watchdog_last_time = time.perf_counter()
@@ -158,8 +179,7 @@ class WatchdogRaw:
                     watchdog_last_time = current
             time.sleep(self.watchdog_timeout / 2)
 
-        if self.dump_info is not None and (info_msg := self.dump_info()):
-            logger.error(f"{self.debug_name} debug info:\n{info_msg}")
+        self._log_dump_info()
 
         pyspy_dump_schedulers()
         logger.error(
