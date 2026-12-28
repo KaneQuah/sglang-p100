@@ -123,17 +123,19 @@ The 26B A4B experts are 704 wide, which is not a whole number of 256-value block
 `ffn_down_exps` in a 32-value type (Q5_1 and Q8_0 in the UD-Q4_K_XL file). The experts run on the generic GGUF
 kernels: the fused Pascal ones take SiLU only.
 
-Run on 2x P100 16GB (commit 9735eff8 plus the `q8_gemm_half` row check that follows it, `--tp 2 --ep-size 1`,
-8k context, about 950 tokens in and 256 out, mean of 3 runs):
+Run on 2x P100 16GB (`--tp 2 --ep-size 1`, 8k context, about 950 tokens in and 256 out). The float16 rows are
+commit 1cad21dc, mean of 2 runs. The float32 rows are commit 9735eff8, before the faster Q8_0 kernels for these
+widths, mean of 3 runs:
 
 | Model | dtype | Write, 1 chat | Write, 4 chats total | Read, 1 chat | Peak memory a card | Right answers |
 |---|---|---|---|---|---|---|
-| Gemma 4 E4B Q8_0 | float16 | 63.1 tok/s | 137.0 tok/s | 1,096 tok/s | 14,497 MiB | 5 of 5 |
+| Gemma 4 E4B Q8_0 | float16 | 72.3 tok/s | 156.0 tok/s | 1,103 tok/s | 14,461 MiB | 5 of 5 |
 | Gemma 4 E4B Q8_0 | float32 | 42.1 tok/s | 67.6 tok/s | 694 tok/s | 15,549 MiB | 5 of 5 |
-| Gemma 4 26B A4B UD-Q4_K_XL | float16 | 53.5 tok/s | 109.9 tok/s | 458 tok/s | 14,753 MiB | 5 of 5 |
+| Gemma 4 26B A4B UD-Q4_K_XL | float16 | 70.3 tok/s | 145.1 tok/s | 625 tok/s | 14,507 MiB | 5 of 5 |
 | Gemma 4 26B A4B UD-Q4_K_XL | float32 | 41.9 tok/s | 75.3 tok/s | 336 tok/s | 16,141 MiB | 5 of 5 |
 
-All four also found a fact in a 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
+On commit 9735eff8 (26B A4B in float16 with the `q8_gemm_half` row check added), all four also found a fact in a
+3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
 
 Run on 2x P100 16GB (commit cdc6e20f, fp16, `--tp 2`, 8k context, about 1,000 tokens in and 256 out, prompt
 cache cleared, mean of 3 runs):
