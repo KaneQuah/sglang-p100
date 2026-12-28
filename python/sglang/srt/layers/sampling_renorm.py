@@ -25,6 +25,7 @@ from typing import Callable, Optional, Union
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
+from sglang.srt.pascal import is_pascal
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
@@ -38,7 +39,8 @@ def _flashinfer_has_deterministic(name: str) -> bool:
     # top-p has had is_deterministic since 0.6.7; top-k only since
     # flashinfer-ai/flashinfer#4831 (0.7.x). sglang pins 0.7.2, but a deployment
     # on an older flashinfer must not fail at the first sampled request.
-    if _flashinfer_sampling is None:
+    # It refuses Pascal; the platform kernels there reduce in a fixed order.
+    if _flashinfer_sampling is None or is_pascal():
         return False
     fn = getattr(_flashinfer_sampling, name, None)
     return fn is not None and "is_deterministic" in inspect.signature(fn).parameters
@@ -98,8 +100,8 @@ def _top_p_renorm_prob(
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
-    # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP,
-    # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
+    # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP
+    # and Pascal, sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
     # reductions, deterministic already).
     return _platform.top_p_renorm_prob(probs, top_p)
 

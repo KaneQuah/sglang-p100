@@ -89,11 +89,37 @@ Measured on two P100s with UD-Q4_K_XL:
 |---|---|
 | One picture, about 400 tokens | 1.0-1.5 s |
 | Two pictures | 1.5 s |
-| 3000x2000 picture, scaled to the limit | 3.7 s |
+| 3000x2000 picture, scaled to the limit | 3.7-3.8 s |
 | Short mp4 | 2.6-2.8 s |
 
-Text is as fast as without a tower (125-144 tok/s writing). VRAM peaks at about 16,265 MiB a card. On 21 simple drawings
-with text and two questions each, 42 of 42 answers held the right text, as in llama.cpp with the same files.
+Text is as fast as without a tower (125-144 tok/s writing). On 21 simple drawings with text and two questions each, 42 of
+42 answers held the right text, as in llama.cpp with the same files.
+
+VRAM is nearly full: it peaks at about 16,265 MiB a card, with 10 MiB free at the lowest point. The log can show
+out-of-memory warnings while a picture or a long text is read; the server recovered from all of them and no request
+failed.
+
+Several pictures at once, all answers right:
+
+| | One message, all done | As separate chats, all done |
+|---|---|---|
+| 2 pictures | 1.5 s | 2.9 s |
+| 4 pictures | 2.6 s | 3.1 s |
+| 8 pictures | 5.0 s | 5.7 s |
+| 2 of 3000x2000 | 7.7 s | 7.5 s |
+| 4 of 3000x2000 | 14.8 s | 14.4 s |
+
+At the lowest point 4 MiB of VRAM was free.
+
+**Limit the number of pictures.** All pictures of a request are prepared in RAM before its length is checked, so a
+request with far too many can use up the RAM: 72 pictures of 3000x2000 stopped a server that was capped at 21.5 GB.
+`--limit-mm-data-per-request '{"image": 16}'` refuses such a request in 0.2 s, before its pictures are loaded. A chat sends
+its earlier pictures again with each message, so they count too. With the limit, 16 pictures of 3000x2000 in one message
+were all read correctly; the first word came after 59 s, and RAM use grew by about 2 GB. The limit is per request: several
+such requests at the same moment can still use up the RAM, so take a lower one, such as 8, if many chats send large
+pictures.
+
+Chats with a temperature above 0 write about 10% slower than at 0 when drafting. `min_p` is refused with drafting.
 
 ### Older model families
 
@@ -244,10 +270,35 @@ tower stay in pinned RAM and are copied to the cards one at a time while an imag
 VRAM. Pass `--mm-preprocessing-device cpu`. The tower is checked on a CPU against Mistral's reference encoder with small
 random weights (`test/registered/unit/models/test_nemochonk_vl.py`).
 
-On two P100s, with layers `14,15,17,19,22,24,29,30` in RAM and 128 slots, five of five questions about pictures were
-answered correctly, and the text in 21 of 21 simple drawings was read (one answer had a long dash for a hyphen). The
-first token takes about 9-13 s for normal pictures and 22 s for one of 3000x2000; writing runs at 40-42 tok/s. VRAM
-peaks at 16,197 MiB a card, and 14 GB of RAM is pinned.
+With pictures, keep layers `14,15,17,19,22,24,29,30` in RAM: with six layers there, text alone already comes within
+about 90 MiB of the limit (not tried with pictures). Measured on two P100s with those eight layers, 128 slots and `--mem-fraction-static 0.97`, one chat at a time:
+
+| | 8k context | 16k context, `--max-total-tokens 24576` |
+|---|---|---|
+| First token, 3000x2000 picture | 11.0 s | 46.8 s with 12,000 tokens of text |
+| First token, 3,438 tokens of text | 9.5 s | not measured |
+| Writing | 48-55 tok/s | not measured |
+| Peak VRAM a card | 16,217 MiB | 16,255 MiB |
+| Lowest free VRAM | 54 MiB | 16 MiB |
+
+At 8k, five of five questions about pictures were answered correctly, and the text in 21 of 21 simple drawings was read
+(one answer had a long dash for a hyphen). The log can show out-of-memory warnings, more of them at 16k; the server
+recovered from all of them and no request failed. Do not run several picture chats at once with the 16k settings: that is
+not tested, and almost no VRAM is left. About 14 GB of RAM is pinned.
+
+Several pictures at once with the 8k settings, all answers right. Separate chats wait for each other:
+
+| | One message, all done | As separate chats, first word of the first / last | All done |
+|---|---|---|---|
+| 2 pictures | 7.7 s | 6.0 / 10.5 s | 11.6 s |
+| 4 pictures | 14.1 s | 3.4 / 17.7 s | 19.4 s |
+| 8 pictures | 26.8 s | 3.5 / 36.1 s | 37.3 s |
+| 2 of 3000x2000 | 23.4 s | 11.2 / 23.4 s | 24.5 s |
+| 3 of 3000x2000 | 36.8 s | not measured | not measured |
+| 4 of 3000x2000 | not measured | 11.4 / 48.1 s | 49.2 s |
+
+With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
+context: the server refuses the request with a clear error and goes on.
 
 ## Neo kernels (optional, faster)
 
