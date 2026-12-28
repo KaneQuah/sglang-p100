@@ -69,7 +69,12 @@ class _CudaView:
         }
 
 
-_TYPESTR = {torch.uint8: "|u1", torch.float16: "<f2", torch.float32: "<f4", torch.int32: "<i4"}
+_TYPESTR = {
+    torch.uint8: "|u1",
+    torch.float16: "<f2",
+    torch.float32: "<f4",
+    torch.int32: "<i4",
+}
 
 
 def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
@@ -80,14 +85,21 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
     host.copy_(t)
     dev = torch.device("cuda", torch.cuda.current_device())
-    view = torch.as_tensor(_CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev)
-    assert view.data_ptr() == host.data_ptr(), "pinned memory is not device-mapped (no UVA?)"
+    view = torch.as_tensor(
+        _CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev
+    )
+    assert view.data_ptr() == host.data_ptr(), (
+        "pinned memory is not device-mapped (no UVA?)"
+    )
     _backings.append(host)
     _hosted_bytes += t.numel() * t.element_size()
     if layer_id is not None:
         logger.info(
             "Pascal host experts: layer %s %s %.0f MB in pinned RAM (total %.2f GB)",
-            layer_id, tuple(t.shape), t.numel() * t.element_size() / 2**20, _hosted_bytes / 2**30,
+            layer_id,
+            tuple(t.shape),
+            t.numel() * t.element_size() / 2**20,
+            _hosted_bytes / 2**30,
         )
     return view
 
@@ -100,9 +112,19 @@ class ExpertSlots:
     experts, copy the missing ones over the least recently used slots and return
     slot ids, all on the GPU, so decode graphs capture it. The slots are allocated
     while loading, before the KV cache is sized.
+
+    A batch that routes to more experts than there are slots runs in pieces
+    (``run_in_pieces``): the kernels' own reads of mapped memory are small and slow,
+    and a prompt chunk may read an expert many times, so each expert is copied once.
+    ``pinned``: the CPU tensors behind ``hosts``, the source of those copies.
     """
 
-    def __init__(self, hosts: list[torch.Tensor], num_slots: int):
+    def __init__(
+        self,
+        hosts: list[torch.Tensor],
+        num_slots: int,
+        pinned: list[torch.Tensor] | None = None,
+    ):
         num_experts = hosts[0].shape[0]
         device = hosts[0].device
         self.num_slots = min(num_slots, num_experts)
@@ -117,6 +139,7 @@ class ExpertSlots:
             )
 
         self._hosts = hosts
+        self._pinned = pinned or hosts
         self._host_ptrs = address(hosts)
         self._table_ptrs = address(self.tables)
         self._expert_bytes = torch.tensor(
@@ -174,6 +197,140 @@ class ExpertSlots:
         shape = topk_ids.shape
         return *self.tables, slot_weights.view(shape), slot_ids.view(shape)
 
+    def can_run_in_pieces(self) -> bool:
+        """The plan is made on the CPU, which a captured graph cannot replay."""
+        return self.num_slots >= 2 and not (
+            self._step.is_cuda and torch.cuda.is_current_stream_capturing()
+        )
+
+    def run_in_pieces(self, run, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Sum of ``run(w1, w2, slot ids)`` over pieces that cover every routed expert.
+
+        ``run`` must skip negative ids. The slots serve as two copy buffers: one half is
+        filled on a side stream while the experts in the other half compute. They end up
+        holding the batch's most used experts, for the tokens that follow. Waits for the
+        GPU once, for the routes."""
+        num_experts = self._expert_slot.numel()
+        ids = topk_ids.to(torch.int32).clamp_min(-1)
+        counts = torch.bincount(ids.flatten() + 1, minlength=num_experts + 1)[1:]
+        state = torch.cat([counts, self._slot_expert.to(counts.dtype)]).tolist()
+        held = state[num_experts:]
+        resident, pieces = plan_pieces(state[:num_experts], held)
+
+        lookup = torch.full((1 + len(pieces), num_experts), -1, dtype=torch.int32)
+        for piece, slots in enumerate([resident, *pieces]):
+            for slot, expert in slots:
+                lookup[piece, expert] = slot
+        for piece in pieces:
+            for slot, expert in piece:
+                held[slot] = expert
+        device = ids.device
+        lookup = lookup.to(device)
+        streams = _Streams(device)
+        routed, first = ids >= 0, ids.clamp_min(0).long()
+
+        def compute(piece: int) -> torch.Tensor:
+            slot_ids = lookup[piece][first].masked_fill(~routed, -1)
+            return run(*self.tables, slot_ids).float()
+
+        # Without routes, a run over none of the experts gives the zeros.
+        total = compute(0) if resident or not pieces else None
+        if pieces:
+            # Empty until all pieces are in: if one fails, no slot names a wrong expert.
+            self._slot_expert.fill_(-1)
+            self._expert_slot.fill_(-1)
+        # Per half, the last kernel that reads it: up to here, any earlier one.
+        read = [streams.computed()] * 2
+        for piece, slots in enumerate(pieces):
+            half = piece % 2
+            streams.copy(read[half], lambda slots=slots: self._copy_in(slots))
+            part = compute(piece + 1)
+            read[half] = streams.computed()
+            total = part if total is None else total.add_(part)
+        self._remember(held, [slot for slots in pieces for slot, _ in slots])
+        return total
+
+    def _copy_in(self, slots: list[tuple[int, int]]) -> None:
+        """RAM -> slots, one copy for each run of experts that are neighbours in both."""
+        start = 0
+        for end in range(1, len(slots) + 1):
+            slot, expert = slots[start]
+            count = end - start
+            if end < len(slots) and slots[end] == (slot + count, expert + count):
+                continue
+            for table, source in zip(self.tables, self._pinned):
+                table[slot : slot + count].copy_(
+                    source[expert : expert + count], non_blocking=True
+                )
+            start = end
+
+    def _remember(self, held: list[int], filled: list[int]) -> None:
+        """The slots' state after ``run_in_pieces``: what they hold, just used if filled."""
+        expert_slot = [-1] * self._expert_slot.numel()
+        for slot, expert in enumerate(held):
+            if expert >= 0:
+                expert_slot[expert] = slot
+        new = [False] * len(held)
+        for slot in filled:
+            new[slot] = True
+        device = self._step.device
+        self._slot_expert.copy_(torch.tensor(held, dtype=torch.int32))
+        self._expert_slot.copy_(torch.tensor(expert_slot, dtype=torch.int32))
+        self._slot_last_use.copy_(
+            torch.where(
+                torch.tensor(new, device=device), self._step, self._slot_last_use
+            )
+        )
+
+
+Slots = list[tuple[int, int]]  # (slot, expert)
+
+
+def plan_pieces(counts: list[int], held: list[int]) -> tuple[Slots, list[Slots]]:
+    """How a batch with ``counts`` routes per expert runs through slots that hold
+    experts ``held`` (-1: empty): the held experts it uses, then the pieces to copy in.
+
+    Pieces fill the lower and the upper half of the slots in turn. The most used
+    experts come last, so that they are what the slots hold afterwards."""
+    resident = [(slot, e) for slot, e in enumerate(held) if e >= 0 and counts[e]]
+    half = len(held) // 2
+    known = set(held)
+    missing = [e for e, count in enumerate(counts) if count and e not in known]
+    popular = set(sorted(missing, key=lambda e: counts[e])[-2 * half :])
+    order = [e for e in missing if e not in popular] + sorted(popular)
+    pieces = []
+    for piece, start in enumerate(range(0, len(order), half)):
+        first = piece % 2 * half
+        pieces.append(
+            [(first + i, e) for i, e in enumerate(order[start : start + half])]
+        )
+    return resident, pieces
+
+
+class _Streams:
+    """Copies on a side stream, ordered with the current one. Nothing to order on a CPU."""
+
+    _side: torch.cuda.Stream | None = None
+
+    def __init__(self, device: torch.device):
+        self._on = device.type == "cuda"
+        if self._on and _Streams._side is None:
+            _Streams._side = torch.cuda.Stream(device=device)
+
+    def computed(self):
+        return torch.cuda.current_stream().record_event() if self._on else None
+
+    def copy(self, after, copy) -> None:
+        """Run ``copy`` once ``after`` has passed; later kernels wait for it."""
+        if not self._on:
+            copy()
+            return
+        self._side.wait_event(after)
+        with torch.cuda.stream(self._side):
+            copy()
+            done = self._side.record_event()
+        torch.cuda.current_stream().wait_event(done)
+
 
 def finalize_host_module(module) -> None:
     """Move a SGLANG_PASCAL_HOST_EXPERTS layer's packed GGUF expert tensors to pinned RAM.
@@ -187,7 +344,9 @@ def finalize_host_module(module) -> None:
     for name in ("w13_qweight", "w2_qweight"):
         param = getattr(module, name, None)
         if isinstance(param, torch.Tensor) and not param.is_meta:
-            param.data = to_host_mapped(param.data, layer_id=f"{module.layer_id} {name}")
+            param.data = to_host_mapped(
+                param.data, layer_id=f"{module.layer_id} {name}"
+            )
             hosts.append((name, _backings[-1]))
     if hosts and torch.cuda.is_available():
         if len(hosts) == 2:
@@ -197,7 +356,9 @@ def finalize_host_module(module) -> None:
             num_slots = envs.SGLANG_PASCAL_EXPERT_SLOTS.get()
             if num_slots > 0:
                 module._pascal_expert_slots = ExpertSlots(
-                    [module.w13_qweight.data, module.w2_qweight.data], num_slots
+                    [module.w13_qweight.data, module.w2_qweight.data],
+                    num_slots,
+                    pinned=[host for _, host in hosts],
                 )
         torch.cuda.empty_cache()
 
@@ -232,7 +393,16 @@ def _aligned(n: int) -> int:
 
 
 class _Slot:
-    __slots__ = ("buf", "layer", "ready", "free", "last_use", "prefetch", "scratch", "lo")
+    __slots__ = (
+        "buf",
+        "layer",
+        "ready",
+        "free",
+        "last_use",
+        "prefetch",
+        "scratch",
+        "lo",
+    )
 
     def __init__(self, buf):
         self.buf = buf
@@ -249,7 +419,9 @@ class _Stager:
     def __init__(self):
         self.min_tokens = int(os.environ.get("SGLANG_PASCAL_HX_STAGE_MIN", "65"))
         self.nbufs = max(1, int(os.environ.get("SGLANG_PASCAL_HX_STAGE_BUFS", "2")))
-        self.layers: dict[int, list[tuple[str, torch.Tensor, int]]] = {}  # id -> (name, host, offset)
+        self.layers: dict[
+            int, list[tuple[str, torch.Tensor, int]]
+        ] = {}  # id -> (name, host, offset)
         self.order: list[int] = []
         self.need = 0
         self.slots: list[_Slot] = []
@@ -270,13 +442,15 @@ class _Stager:
             dev = torch.device("cuda", torch.cuda.current_device())
             self.slots = []  # drop the smaller slots before allocating the new ones
             self.slots = [
-                _Slot(torch.empty(off, dtype=torch.uint8, device=dev)) for _ in range(self.nbufs)
+                _Slot(torch.empty(off, dtype=torch.uint8, device=dev))
+                for _ in range(self.nbufs)
             ]
             if self.stream is None:
                 self.stream = torch.cuda.Stream(device=dev)
             logger.info(
                 "Pascal host experts: %d prefill staging slot(s) of %.0f MB in VRAM",
-                self.nbufs, off / 2**20,
+                self.nbufs,
+                off / 2**20,
             )
 
     def _issue(self, layer_id: int, busy: _Slot | None) -> _Slot | None:
@@ -338,7 +512,11 @@ class _Stager:
         """(slot, first ``nbytes`` of its buffer) as prefill scratch, or None. Never a
         slot with a pending prefetch; pass the slot to ``give_back`` after the kernels
         reading the scratch are queued."""
-        if nbytes > self.need or not self.slots or torch.cuda.is_current_stream_capturing():
+        if (
+            nbytes > self.need
+            or not self.slots
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return None
         cands = [s for s in self.slots if not s.prefetch]
         if not cands:
@@ -393,7 +571,10 @@ def return_scratch(slot) -> None:
 
 def _register_staging(module, hosts) -> None:
     global _stager
-    if os.environ.get("SGLANG_PASCAL_HX_STAGE", "1") == "0" or not torch.cuda.is_available():
+    if (
+        os.environ.get("SGLANG_PASCAL_HX_STAGE", "1") == "0"
+        or not torch.cuda.is_available()
+    ):
         return
     if _stager is None:
         _stager = _Stager()

@@ -3,7 +3,7 @@
 // lane8_raw returns the 8 values as unsigned bytes w (w0 = values 0-3, w1 = 4-7), a sign
 // mask s (bit k: value k negative) and an affine map: value_k = f * (+-byte_k) + c.
 // Shared by the decode mat-vec (gguf_moe_pascal.cuh) and the grouped prefill
-// (gguf_moe_pf_pascal.cuh).
+// (gguf_moe_pf_tiles.cuh).
 #pragma once
 
 #include <cuda_fp16.h>

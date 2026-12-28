@@ -4,33 +4,39 @@ Usage: SGLANG_PASCAL=1 CUDA_VISIBLE_DEVICES=0 python test/manual/pascal_merged_s
 Times are of a step that walks over 64 MB of weights, so that none are in the 4 MB L2.
 """
 
+import time
+
 import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm import gguf_l8_multi_mv as mv
 from sglang.kernels.ops.gemm.fp32_mv import fp32_mv
+from sglang.kernels.ops.layernorm.layer_norm_fp16 import layer_norm_fp16
 from sglang.kernels.ops.layernorm.stream_residual import (
     rms_norm_fp16,
     stream_residual,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.sdsa_triton_backend import (
+    TokenSparseMQA,
+    indexer_scores,
+)
 from sglang.srt.layers.quantization.gguf import fused_moe_gguf
 from sglang.srt.models.nemochonk import route_score_space
 from sglang.srt.models.nemotron_shortcut import clamped_relu2
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels
 
 COLD_BYTES = 64 << 20
-FP16_SCALE = torch.tensor([0.01], dtype=torch.float16).view(torch.uint8)
 
 
-def make_weight(qtype: int, rows: int, cols: int) -> torch.Tensor:
+def make_weight(qtype: int, rows: int, cols: int, scale: float = 0.01) -> torch.Tensor:
     if qtype == 1:
         return torch.randn(rows, cols, device="cuda", dtype=torch.float16)
     size = mv.ROW_BYTES[qtype]
     w = torch.randint(
         0, 256, (rows, cols // 256, size), dtype=torch.uint8, device="cuda"
     )
-    scale = FP16_SCALE.cuda()
+    scale = torch.tensor([scale], dtype=torch.float16, device="cuda").view(torch.uint8)
     if qtype == 20:  # a scale in each 18 bytes
         w = w.view(rows, -1, 18)
     if qtype == 29:  # the scale is in the top nibbles of four shorts
@@ -209,9 +215,8 @@ def check_streams() -> None:
     )
     t0 = queued_us([lambda: F.rms_norm(x.float(), (768,), norm, 1e-5).half()])
     print(
-        f"routed norm: {t0:.1f} -> {queued_us([lambda: rms_norm_fp16(
-                    x, norm, one, 1e-5
-                )]):.1f} us"
+        f"routed norm: {t0:.1f} -> {
+            queued_us([lambda: rms_norm_fp16(x, norm, one, 1e-5)]):.1f} us"
     )
 
 
@@ -246,15 +251,13 @@ def check_router() -> None:
         torch.testing.assert_close(dense[0], dense[1], rtol=1e-5, atol=1e-6)
         if tokens == 1:
             print(
-                f"router top-k: {separate(lambda: queued_us(
-                        [route]
-                    )):.1f} -> {queued_us([route]):.1f} us"
+                f"router top-k: {separate(lambda: queued_us([route])):.1f} -> {
+                    queued_us([route]):.1f} us"
             )
             t0 = queued_us([lambda g=g: x.float() @ g.T for g in gates])
             print(
-                f"router logits: {t0:.1f} -> {queued_us([lambda g=g: fp32_mv(
-                            x, g
-                        ) for g in gates]):.1f} us"
+                f"router logits: {t0:.1f} -> {
+                    queued_us([lambda g=g: fp32_mv(x, g) for g in gates]):.1f} us"
             )
 
 
@@ -318,11 +321,262 @@ def check_experts() -> None:
             )
 
 
+def check_experts_prefill() -> None:
+    """The grouped kernel against exact products, the per-route kernel and one matmul per expert."""
+    from sglang.kernels.ops.moe.gguf_l8_relu2_moe import gguf_l8_relu2_moe
+    from sglang.kernels.ops.moe.gguf_relu2_moe_prefill import gguf_relu2_moe_prefill
+
+    timed = ((21, 18), (18, 22), (22, 17), (17, 16))
+    others = ((18, 18), (22, 18), (18, 17), (21, 22), (21, 21))
+    for up_type, down_type in timed + others:
+        w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
+        w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
+        liked = torch.randn(512, device="cuda")  # experts are not equally popular
+        lengths = (3, 65, 128, 256, 512, 1024, 2500)
+        for tokens in lengths if (up_type, down_type) in timed else (3, 1024):
+            x = torch.randn(tokens, 768, device="cuda").half() * 0.02
+            ids = (
+                (torch.randn(tokens, 512, device="cuda") + liked).topk(10).indices.int()
+            )
+            ids[0, 3] = ids[2] = -1
+            weights = torch.rand(tokens, 10, device="cuda")
+
+            def run(fn):
+                args = (up_type, down_type, 100.0, torch.empty_like(x))
+                return fn(x, w1, w2, weights, ids, *args)
+
+            def by_expert():
+                return fused_moe_gguf(
+                    x, w1, w2, weights, ids, up_type, down_type, "relu2", False, 100.0
+                )
+
+            new = run(gguf_relu2_moe_prefill)
+            want = run(gguf_l8_relu2_moe).float()  # its products are FP32
+            if tokens == 3:
+                want = exact_experts(x, w1, w2, weights, ids, up_type, down_type, 100.0)
+            assert new.isfinite().all() and not new[2].any()
+            error = float((new - want).norm() / want.norm())
+            assert error < 5e-3, (up_type, down_type, tokens, error)
+            times = [
+                queued_us([lambda: run(gguf_relu2_moe_prefill)], 5),
+                queued_us([lambda: run(gguf_l8_relu2_moe)], 5),
+            ]
+            if tokens > 64:
+                times.append(separate(lambda: queued_us([by_expert], 2)))
+            print(
+                f"experts {up_type}/{down_type}, {tokens} tokens: grouped, per route, per expert "
+                f"{' '.join(f'{t:.0f}' for t in times)} us, off {error:.1e}",
+                flush=True,
+            )
+
+
+def check_experts_prefill_range() -> None:
+    """Activations as large as NemoChonk's on real text: up to 16.2, at most 3.5 RMS a chunk."""
+    from sglang.kernels.ops.moe.gguf_l8_relu2_moe import gguf_l8_relu2_moe
+    from sglang.kernels.ops.moe.gguf_relu2_moe_prefill import gguf_relu2_moe_prefill
+
+    tokens = 1024
+    w1 = make_weight(21, 512 * 2048, 768, 0.001).view(512, 2048, -1)
+    w2 = make_weight(18, 512 * 768, 2048, 0.001).view(512, 768, -1)
+    x = (torch.randn(tokens, 768, device="cuda") * 3.5).clamp(-16.2, 16.2).half()
+    x[::7, 5] = 16.2
+    ids = torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
+    weights = torch.rand(tokens, 10, device="cuda") / 10
+    outs = [
+        fn(x, w1, w2, weights, ids, 21, 18, 100.0, torch.empty_like(x)).float()
+        for fn in (gguf_relu2_moe_prefill, gguf_l8_relu2_moe)
+    ]
+    error = float((outs[0] - outs[1]).norm() / outs[1].norm())
+    top = float(outs[1].abs().max())
+    assert outs[0].isfinite().all() and top > 100 and error < 5e-3, (error, top)
+    print(
+        f"grouped experts, inputs up to 16.2, outputs up to {top:.0f}: off {error:.1e}"
+    )
+
+
+def check_experts_in_ram() -> None:
+    """Experts in pinned RAM: through 128 VRAM slots in pieces, and read in place."""
+    from sglang.srt.pascal import host_experts
+
+    up_type, down_type = 21, 18
+    w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
+    w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
+    mapped, pinned = [], []
+    for w in (w1, w2):
+        mapped.append(host_experts.to_host_mapped(w))
+        pinned.append(host_experts._backings[-1])
+    for tokens in (30, 100, 1024, 2048):
+        for kind in ("few experts", "all experts"):
+            x = torch.randn(tokens, 768, device="cuda").half() * 0.02
+            liked = torch.randn(512, device="cuda") * (8 if kind[0] == "f" else 0.3)
+            noise = torch.randn(tokens, 512, device="cuda")
+            ids = (noise + liked).topk(10).indices.int()
+            ids[2] = -1
+            weights = torch.rand(tokens, 10, device="cuda")
+
+            def run(w1, w2, ids, in_ram=False):
+                return fused_moe_gguf(
+                    x, w1, w2, weights, ids, up_type, down_type, "relu2", False, 100.0,
+                    in_host_memory=in_ram,
+                )  # fmt: skip
+
+            want = run(w1, w2, ids).float()
+            times = []
+            for _ in range(3):
+                slots = host_experts.ExpertSlots(mapped, 128, pinned)
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                got = slots.run_in_pieces(run, ids)
+                torch.cuda.synchronize()
+                times.append((time.perf_counter() - start) * 1e3)
+            error = float((got - want).norm() / want.norm())
+            assert got.isfinite().all() and error < 3e-3, (tokens, kind, error)
+            start = time.perf_counter()
+            run(*mapped, ids, True)
+            torch.cuda.synchronize()
+            old = (time.perf_counter() - start) * 1e3
+            print(
+                f"experts in RAM, {tokens} tokens, {int(ids[ids >= 0].unique().numel())} experts: "
+                f"in place {old:.0f} ms, in pieces {min(times):.0f} ms, off {error:.1e}",
+                flush=True,
+            )
+
+
+def check_layer_norm() -> None:
+    for dim in (128, 3072):
+        x = torch.randn(3, dim, device="cuda").half() * 3 + 0.5
+        w, b = (torch.randn(dim, device="cuda") for _ in "wb")
+        want = F.layer_norm(x.float(), (dim,), w, b, 1e-5)
+        got = layer_norm_fp16(x, w, b, 1e-5)
+        error = float((got.float() - want).norm() / want.norm())
+        assert error < 1e-3, (dim, error)
+        one = x[:1]
+        t0 = queued_us([lambda: F.layer_norm(one.float(), (dim,), w, b, 1e-5).half()])
+        t1 = queued_us([lambda: layer_norm_fp16(one, w, b, 1e-5)])
+        print(f"layer norm {dim}: {t0:.1f} -> {t1:.1f} us, off {error:.1e}", flush=True)
+
+
+def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
+    """Contexts below, at and above topk, full ones, and scores with many ties."""
+    keys, values = (
+        torch.randn(slots, 1, 256, device="cuda", dtype=torch.float16) for _ in "kv"
+    )
+    index_keys = torch.randn(slots, 128, device="cuda", dtype=torch.float16)
+    width = 8192
+    r2t = torch.stack(
+        [torch.randperm(slots, device="cuda")[:width].int() for _ in range(4)]
+    )
+    mqa = TokenSparseMQA(r2t, topk, width)
+    scale = 256**-0.5
+    for name, lens in (
+        ("one row", [1]),
+        ("one row", [126]),
+        ("one row", [2048]),
+        ("one row", [2049]),
+        ("one row", [4100]),
+        ("one row", [8192]),
+        ("four rows", [8192, 5, 3000, 2048]),
+        ("ties", [8192]),
+        ("ties", [6001]),
+    ):
+        rows = len(lens)
+        q = torch.randn(rows, 8, 256, device="cuda", dtype=torch.float16)
+        index_q = torch.randn(rows, 4, 128, device="cuda", dtype=torch.float16)
+        index_w = torch.randn(rows, 4, device="cuda")
+        cache = index_keys
+        if (
+            name == "ties"
+        ):  # 1 in 8 keys scores, the rest are zero: the boundary is a tie
+            cache = index_keys * (torch.rand(slots, 1, device="cuda") < 0.125)
+            index_w = index_w.abs()
+        requests = torch.arange(rows, device="cuda").flip(0)
+        seq_lens = torch.tensor(lens, device="cuda")
+        caches = (keys, values, cache)
+
+        def run():
+            return mqa.decode(
+                q, scale, index_q, index_w, caches, requests, seq_lens, width
+            )
+
+        new = run()
+        assert int(mqa.tickets.abs().sum()) == 0
+        # FP64 over the keys that a stable sort picks: ties go to the earlier positions.
+        want = torch.empty(rows, 8, 256, device="cuda", dtype=torch.float64)
+        for r, n in enumerate(lens):
+            slot = r2t[requests[r], :n].long()
+            score = indexer_scores(index_q[r : r + 1], index_w[r : r + 1], cache[slot])
+            best = score[0].sort(descending=True, stable=True).indices[:topk]
+            k, v = (c[slot[best], 0].double() for c in (keys, values))
+            want[r] = (q[r].double() @ k.T * scale).softmax(-1) @ v
+        error = float((new.double() - want).norm() / want.norm())
+        assert error < 2e-3, (name, lens, error)
+        off = "-"
+        if name != "ties":  # the separate path may take other ones of equal keys
+            old = separate(run)
+            off = f"{float((old.double() - want).norm() / want.norm()):.1e}"
+        assert torch.equal(new, run()), "not repeatable"
+        t0, t1 = separate(lambda: queued_us([run])), queued_us([run])
+        print(
+            f"sparse mqa, {name} {lens}: {t0:.0f} -> {t1:.0f} us, off {off} -> {error:.1e}",
+            flush=True,
+        )
+
+
+def check_sparse_mqa_prompt(slots: int = 20480, topk: int = 2048) -> None:
+    """Prompt chunks past topk keys (TokenSparseMQA.extend): every 97th row against FP64."""
+    keys, values = (
+        torch.randn(slots, 1, 256, device="cuda", dtype=torch.float16) for _ in "kv"
+    )
+    index_keys = torch.randn(slots, 128, device="cuda", dtype=torch.float16)
+    r2t = torch.randperm(slots, device="cuda")[None, :16384].int()
+    mqa = TokenSparseMQA(r2t, topk, 16384)
+    scale = 256**-0.5
+    for total in (2500, 3072, 4096, 8192, 16384):
+        rows = 1024
+        q = torch.randn(rows, 8, 256, device="cuda", dtype=torch.float16)
+        index_q = torch.randn(rows, 4, 128, device="cuda", dtype=torch.float16)
+        index_w = torch.randn(rows, 4, device="cuda")
+        caches = (keys, values, index_keys)
+
+        def run():
+            return mqa.extend(q, scale, index_q, index_w, caches, [0], [total], [rows])
+
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        new = run()
+        peak = (torch.cuda.max_memory_allocated() - before) >> 20
+        off, size = 0.0, 0.0
+        for row in range(0, rows, 97):
+            slot = r2t[0, : total - rows + row + 1].long()
+            score = indexer_scores(
+                index_q[row : row + 1], index_w[row : row + 1], index_keys[slot]
+            )
+            best = score[0].topk(min(topk, len(slot))).indices
+            k, v = (c[slot[best], 0].double() for c in (keys, values))
+            want = (q[row].double() @ k.T * scale).softmax(-1) @ v
+            off += float((new[row].double() - want).square().sum())
+            size += float(want.square().sum())
+        error = (off / size) ** 0.5
+        assert new.isfinite().all() and error < 2e-3, (total, error)
+        print(
+            f"sparse mqa, {rows} prompt tokens of {total}: {queued_us([run], 3) / 1e3:.1f} ms, "
+            f"scratch {peak} MiB, off {error:.1e}",
+            flush=True,
+        )
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     check_experts()
+    check_experts_prefill()
+    check_experts_prefill_range()
+    check_experts_in_ram()
     check_group()
     check_streams()
     check_router()
+    check_layer_norm()
+    check_sparse_mqa()
+    check_sparse_mqa_prompt()
     check_mat_vecs()
     print("merged steps ok")

@@ -30,15 +30,15 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.sdsa_kv_pool import TokenSdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.pascal import merged_steps
 from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-# Query rows attended at once. Each gathers its own index_topk keys and values: at
-# 2,048 of width 256, about 6 MB a row.
-_EXTEND_ROWS = 16
+# Bound on the logits of a prompt that are held at once: 32 rows of 8 heads at 8,192 keys.
+_EXTEND_LOGIT_BYTES = 8 << 20
 # Bound on the index keys one decode step gathers at once.
 _DECODE_KEY_BYTES = 128 << 20
 
@@ -80,6 +80,10 @@ class TokenSparseMQA:
         self.index_topk = index_topk
         # The longest context a captured decode graph has to cover.
         self.max_context = max_context
+        # Counters of the merged decode kernels, zero between steps.
+        self.tickets = torch.zeros(
+            req_to_token.shape[0], dtype=torch.int32, device=req_to_token.device
+        )
 
     def decode(
         self,
@@ -95,6 +99,21 @@ class TokenSparseMQA:
         """One token ``q [R, H, D]`` per request over ``caches`` (keys, values, index
         keys), looking at the first ``width`` positions (default: ``max_context``)."""
         width = self.max_context if width is None else min(width, self.max_context)
+        merged = merged_steps.sparse_mqa(
+            q,
+            scale,
+            index_q,
+            index_w,
+            caches,
+            self.req_to_token,
+            requests,
+            seq_lens,
+            self.index_topk,
+            width,
+            self.tickets,
+        )
+        if merged is not None:
+            return merged
         index_keys = caches[2]
         key_bytes = width * index_keys.shape[-1] * index_keys.element_size()
         step = max(1, _DECODE_KEY_BYTES // key_bytes)
@@ -123,29 +142,52 @@ class TokenSparseMQA:
         seq_lens: List[int],
         new_lens: List[int],
     ) -> torch.Tensor:
-        """Each request's last ``new_lens`` tokens, concatenated in ``q [T, H, D]``."""
+        """Each request's last ``new_lens`` tokens, concatenated in ``q [T, H, D]``.
+
+        A row multiplies all of its request's keys and masks the ones it did not select.
+        That is more products than over its own ``index_topk`` keys, but they are two
+        large matmuls over keys and values that the rows share, not a gather per row."""
         out = torch.empty_like(q)
+        heads = q.shape[1]
         end = 0
         for request, seq_len, num_new in zip(requests, seq_lens, new_lens):
             begin, end = end, end + num_new
-            all_slots = self.req_to_token[request, :seq_len]
-            keys = caches[2][all_slots.long()].float()
+            slots = self.req_to_token[request, :seq_len].long()
+            keys, values, index_keys = (c[slots].flatten(1).float() for c in caches)
             prefix = seq_len - num_new
-            for start in range(begin, end, _EXTEND_ROWS):
-                stop = min(start + _EXTEND_ROWS, end)
+            step = max(1, _EXTEND_LOGIT_BYTES // (4 * heads * seq_len))
+            for start in range(begin, end, step):
+                stop = min(start + step, end)
                 chunk = slice(start, stop)
                 # Keys past the chunk's last token are causal for none of its rows.
                 width = prefix + stop - begin
-                scores = indexer_scores(index_q[chunk], index_w[chunk], keys[:width])
                 context = torch.arange(
                     prefix + start - begin + 1, width + 1, device=q.device
                 )
                 causal = torch.arange(width, device=q.device) < context.unsqueeze(1)
-                slots = all_slots[:width].expand(stop - start, -1)
-                out[chunk] = self._attend(
-                    q[chunk], scale, scores, causal, slots, caches
+                selected = self._select(
+                    indexer_scores(index_q[chunk], index_w[chunk], index_keys[:width]),
+                    causal,
                 )
+                logits = (q[chunk].float() * scale).flatten(0, 1) @ keys[:width].T
+                logits = logits.view(stop - start, heads, width)
+                logits.masked_fill_(~selected.unsqueeze(1), float("-inf"))
+                weights = logits.softmax(dim=-1).flatten(0, 1)
+                out[chunk] = (weights @ values[:width]).view_as(q[chunk]).to(q.dtype)
         return out
+
+    def _select(self, scores: torch.Tensor, causal: torch.Tensor) -> torch.Tensor:
+        """Mask ``[R, L]`` of each row's ``index_topk`` best causal keys."""
+        width = scores.shape[-1]
+        if width <= self.index_topk:
+            return causal
+        best = (
+            scores.masked_fill(~causal, float("-inf"))
+            .topk(self.index_topk, dim=-1, sorted=False)
+            .indices
+        )
+        # A row with fewer causal keys also gets others here: they stay masked.
+        return torch.zeros_like(causal).scatter_(1, best, True) & causal
 
     def _attend(self, q, scale, scores, causal, slots, caches) -> torch.Tensor:
         """``q [R, H, D]`` over each row's best causal keys among ``slots [R, L]``."""

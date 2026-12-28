@@ -1006,23 +1006,31 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 in_host_memory = False
             elif staged is not None:
                 in_host_memory = False
-        output = fused_moe_gguf(
-            x=x,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            qweight_type=layer.w13_qweight_type.weight_type,
-            qweight_type2=layer.w2_qweight_type.weight_type,
-            activation=moe_runner_config.activation,
-            is_gated=moe_runner_config.is_gated,
-            clamp_limit=(
-                None
-                if moe_runner_config.is_gated
-                else moe_runner_config.gemm1_clamp_limit
-            ),
-            in_host_memory=in_host_memory,
-        )
+
+        def run(w1, w2, topk_ids):
+            return fused_moe_gguf(
+                x=x,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                qweight_type=layer.w13_qweight_type.weight_type,
+                qweight_type2=layer.w2_qweight_type.weight_type,
+                activation=moe_runner_config.activation,
+                is_gated=moe_runner_config.is_gated,
+                clamp_limit=(
+                    None
+                    if moe_runner_config.is_gated
+                    else moe_runner_config.gemm1_clamp_limit
+                ),
+                in_host_memory=in_host_memory,
+            )
+
+        if in_host_memory and slots is not None and slots.can_run_in_pieces():
+            in_host_memory = False
+            output = slots.run_in_pieces(run, topk_ids).to(x.dtype)
+        else:
+            output = run(w1, w2, topk_ids)
         if staged is not None:
             from sglang.srt.pascal.host_experts import release_staged
 

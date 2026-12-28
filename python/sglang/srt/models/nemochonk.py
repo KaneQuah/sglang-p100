@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import math
 import re
 from collections.abc import Iterable
 from typing import Optional
@@ -94,6 +93,10 @@ class LayerNorm32(nn.Module):
         self.out_dtype = torch.get_default_dtype()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.out_dtype == torch.float16:
+            merged = merged_steps.layer_norm(x, self.weight, self.bias, self.eps)
+            if merged is not None:
+                return merged
         x = F.layer_norm(x.float(), self.weight.shape, self.weight, self.bias, self.eps)
         return x.to(self.out_dtype)
 
@@ -327,14 +330,25 @@ class NemoChonkIndexer(nn.Module):
             self.num_heads * self.head_dim, prefix=add_prefix("q_proj", prefix)
         )
         self.k_proj = linear(self.head_dim, prefix=add_prefix("k_proj", prefix))
+        self.merged_q = merged_steps.LinearGroup(self.q_proj)
 
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        q = self.q_proj(self.q_norm(x))[0].view(-1, self.num_heads, self.head_dim)
-        scale = 1.0 / math.sqrt(self.num_heads * self.head_dim)
+    def forward(
+        self, x: torch.Tensor, k: Optional[torch.Tensor] = None
+    ) -> dict[str, torch.Tensor]:
+        """``k``: ``k_proj(x)`` if the caller has it."""
+        q_in = self.q_norm(x)
+        q = self.merged_q(q_in)
+        if q is None:
+            q = self.q_proj(q_in)[0]
+        # The reference also divides by sqrt(num_heads * head_dim). The weights only rank keys,
+        # so that is left out.
+        w = merged_steps.router_logits(x, self.head_weight)
+        if w is None:
+            w = torch.matmul(x.float(), self.head_weight.t())
         return dict(
-            sdsa_index_q=q,
-            sdsa_index_w=torch.matmul(x.float(), self.head_weight.t()) * scale,
-            sdsa_index_k=self.k_norm(self.k_proj(x)[0]),
+            sdsa_index_q=q.view(-1, self.num_heads, self.head_dim),
+            sdsa_index_w=w,
+            sdsa_index_k=self.k_norm(self.k_proj(x)[0] if k is None else k),
         )
 
 
@@ -393,10 +407,21 @@ class NemoChonkAttention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
         )
+        self.keys = merged_steps.LinearGroup(
+            self.k_proj, self.v_proj, self.indexer.k_proj
+        )
+        self.key_sizes = [head_dim, head_dim, self.indexer.head_dim]
 
     def forward(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
-        q, k, v = (p(x)[0] for p in (self.q_proj, self.k_proj, self.v_proj))
-        out = self.attn(q, k, v, forward_batch, **self.indexer(x))
+        q = self.q_proj(x)[0]
+        merged = self.keys(x)
+        if merged is not None:
+            k, v, index_k = (
+                part.contiguous() for part in merged.split(self.key_sizes, dim=1)
+            )
+        else:
+            k, v, index_k = self.k_proj(x)[0], self.v_proj(x)[0], None
+        out = self.attn(q, k, v, forward_batch, **self.indexer(x, index_k))
         return self.o_proj(out)[0]
 
 

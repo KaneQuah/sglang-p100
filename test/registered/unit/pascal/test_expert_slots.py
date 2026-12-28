@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.pascal.host_experts import ExpertSlots
+from sglang.srt.pascal.host_experts import ExpertSlots, plan_pieces
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -97,6 +97,59 @@ class TestExpertSlots(CustomTestCase):
     def test_only_batches_that_fit_use_the_slots(self):
         self.assertTrue(self.slots.holds(torch.zeros(2, TOP_K)))
         self.assertFalse(self.slots.holds(torch.zeros(3, TOP_K)))
+
+    def test_a_long_prompt_runs_in_pieces_and_leaves_its_popular_experts(self):
+        self._step([[3, 9, 1]])
+        generator = torch.Generator().manual_seed(1)
+        # 2 and 11 are the most used of the experts that have no slot yet.
+        ids = torch.randint(-1, EXPERTS, (40, TOP_K), generator=generator)
+        ids[:15, 0], ids[15:30, 0] = 2, 11
+        weights = torch.rand(ids.shape)
+        seen = []
+
+        def run(up, down, slot_ids):
+            # An expert's stand-in: a token adds its route's weight times row sums.
+            routed = slot_ids >= 0
+            rows = up.float().sum((1, 2)) + down.float().sum((1, 2)) * 3
+            seen.append(slot_ids[routed].unique().numel())
+            values = rows[slot_ids.clamp_min(0).long()] * routed
+            return (values * weights).sum(1, keepdim=True)
+
+        want = run(self.up, self.down, ids)
+        seen.clear()
+        got = self.slots.run_in_pieces(run, ids)
+        torch.testing.assert_close(got, want)
+        self.assertLessEqual(max(seen), SLOTS)
+        held = set(self.slots._slot_expert.tolist())
+        self.assertTrue({2, 11} <= held)
+        # The state still names true copies, and short batches go on from it.
+        self.assertEqual(self._step([[2, 11, -1]]), 0)
+        self._step([[4, 5, 6]])
+        self.assertEqual(self.slots.run_in_pieces(run, ids * 0 - 1).abs().sum(), 0)
+
+    def test_a_failed_piece_leaves_no_wrong_expert_in_the_slots(self):
+        self._step([[3, 9, 1]])
+
+        def fail(up, down, slot_ids):
+            raise MemoryError
+
+        with self.assertRaises(MemoryError):
+            self.slots.run_in_pieces(fail, torch.tensor([[2, 11, 5]]))
+        self.assertEqual(self._step([[3, 9, 1]]), 3)
+        self.assertEqual(self._step([[2, 11, 5]]), 3)
+
+    def test_pieces_cover_each_missing_expert_once(self):
+        counts = [0, 5, 1, 1, 9, 1, 2, 1, 0, 1]
+        resident, pieces = plan_pieces(counts, [4, 0, -1, -1])
+        self.assertEqual(resident, [(0, 4)])
+        self.assertEqual([[e for _, e in piece] for piece in pieces][:1], [[2, 3]])
+        copied = [e for piece in pieces for _, e in piece]
+        self.assertEqual(sorted(copied), [1, 2, 3, 5, 6, 7, 9])
+        self.assertTrue({1, 6} <= set(copied[-4:]))
+        for index, piece in enumerate(pieces):
+            self.assertTrue(
+                {slot for slot, _ in piece} <= ({0, 1} if index % 2 == 0 else {2, 3})
+            )
 
 
 if __name__ == "__main__":
