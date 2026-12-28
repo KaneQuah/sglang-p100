@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 
 #include "gguf_iq_lane.cuh"
+#include "gguf_l8_mv.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -59,14 +60,8 @@ using gguf_iq::is_lane8;
 L8FMT(8) L8FMT(20) L8FMT(16) L8FMT(17) L8FMT(18) L8FMT(19) L8FMT(21) L8FMT(121) L8FMT(22) L8FMT(23) L8FMT(29)
 #undef L8FMT
 
-// sum_k byte_k(w) * (x_k with sign bit k of s flipped), over 4 bytes; bit 0 of s = k 0
-__device__ __forceinline__ float dot4s(uint32_t w, uint32_t s, const float* x, float a) {
-  using gguf_iq::ubyte_f;
-  a = fmaf(ubyte_f<0>(w), __int_as_float(__float_as_int(x[0]) ^ ((s << 31) & 0x80000000u)), a);
-  a = fmaf(ubyte_f<1>(w), __int_as_float(__float_as_int(x[1]) ^ ((s << 30) & 0x80000000u)), a);
-  a = fmaf(ubyte_f<2>(w), __int_as_float(__float_as_int(x[2]) ^ ((s << 29) & 0x80000000u)), a);
-  return fmaf(ubyte_f<3>(w), __int_as_float(__float_as_int(x[3]) ^ ((s << 28) & 0x80000000u)), a);
-}
+using gguf_l8_mv::dot4s;
+using gguf_l8_mv::warp_sum;
 
 // dot of lane's 8 weights of super-block sb with x[0:8]; xsum = sum x[0:8]
 template <int TY>
@@ -197,12 +192,6 @@ __device__ __forceinline__ float sb_dot(const uint8_t* __restrict__ sb, int lane
     acc = fmaf((float)__ldg(scp + 6), 256.f * f3 - 160.f * xs[3], acc);
     return d * acc;
   }
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
 }
 
 // grid (I / kWarps, routes); each warp: rows j and I + j of expert e
@@ -642,48 +631,18 @@ __global__ void __launch_bounds__(kWarps * 32) q6r_mv_kernel(
 
 // Dense mat-vec for lane-8 formats (IQ*, Q8_0, IQ4_NL): y [M, N] = x [M, K] @ dequant(w)^T, M <= MT <= 4.
 // One warp a row (grid-strided), lane l decodes the group of 8 columns 32 sb + l of each super-block once
-// for all M rows. x staged fp32 with 4 floats of pad every 4 groups (distinct banks per warp phase).
-__device__ __forceinline__ int l8x_pos(int G) { return 8 * G + 4 * (G >> 2); }
+// for all M rows (gguf_l8_mv.cuh).
 template <int TY, int MT>
 __global__ void __launch_bounds__(kWarps * 32) l8_mv_kernel(
     const __half* __restrict__ x, const uint8_t* __restrict__ w, __half* __restrict__ y, int M, int N, int K,
     long ldx, long ldy, long rb) {
   extern __shared__ __align__(16) float xs[];
-  const int KP = l8x_pos(K / 8);  // floats a staged row
-  for (int i = threadIdx.x; i < MT * (K / 4); i += blockDim.x) {
-    const int m = i / (K / 4), c = i % (K / 4);
-    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (m < M) {
-      const uint2 raw = *reinterpret_cast<const uint2*>(x + m * ldx + 4 * c);
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-      v = make_float4(a.x, a.y, b.x, b.y);
-    }
-    *reinterpret_cast<float4*>(xs + m * KP + l8x_pos(c >> 1) + 4 * (c & 1)) = v;
-  }
+  gguf_l8_mv::l8_stage<MT>(xs, x, M, K, ldx);
   __syncthreads();
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int nsb = K / 256;
+  const int KP = gguf_l8_mv::l8x_pos(K / 8), lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   for (int r = blockIdx.x * kWarps + warp; r < N; r += gridDim.x * kWarps) {
-    const uint8_t* row = w + (long)r * rb;
     float acc[MT];
-#pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
-#pragma unroll 4
-    for (int sb = 0; sb < nsb; ++sb) {
-      const gguf_iq::L8 q = gguf_iq::lane8_raw<TY>(row + sb * gguf_iq::sb_bytes<TY>(), lane >> 2, lane & 3);
-      const int xo = l8x_pos(32 * sb + lane);
-#pragma unroll
-      for (int m = 0; m < MT; ++m) {
-        const float4 a0 = *reinterpret_cast<const float4*>(xs + m * KP + xo);
-        const float4 a1 = *reinterpret_cast<const float4*>(xs + m * KP + xo + 4);
-        const float xv0[4] = {a0.x, a0.y, a0.z, a0.w}, xv1[4] = {a1.x, a1.y, a1.z, a1.w};
-        float d = dot4s(q.w0, q.s, xv0, 0.f);
-        d = dot4s(q.w1, q.s >> 4, xv1, d);
-        const float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
-        acc[m] += fmaf(q.f, d, q.c * xsum);
-      }
-    }
+    gguf_l8_mv::l8_row<TY, MT>(w + (long)r * rb, xs, KP, K / 256, lane, acc);
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
       const float v = warp_sum(acc[m]);

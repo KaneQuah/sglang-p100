@@ -381,6 +381,7 @@ def fused_moe_gguf(
     activation: str,
     is_gated: bool = True,
     clamp_limit: float | None = None,
+    in_host_memory: bool = False,
 ) -> torch.Tensor:
     def relu2(x: torch.Tensor) -> torch.Tensor:
         if clamp_limit is not None:
@@ -426,6 +427,15 @@ def fused_moe_gguf(
         return neo.moe(
             x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
         )
+    if _is_pascal_gguf() and not is_gated and clamp_limit:
+        from sglang.srt.pascal import merged_steps
+
+        merged = merged_steps.relu2_experts(
+            x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, clamp_limit, out_hidden_states,
+            in_host_memory=in_host_memory,
+        )
+        if merged is not None:
+            return merged
     if _is_pascal_gguf() and x.shape[0] <= 64 and activation == "silu":
         from sglang.srt.pascal.moe_gguf import moe_gguf, moe_supported
 
@@ -981,7 +991,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 )
             )
         w1, w2, staged = layer.w13_qweight, layer.w2_qweight, None
-        if getattr(layer, "_pascal_host_experts", False):
+        in_host_memory = getattr(layer, "_pascal_host_experts", False)
+        if in_host_memory:
             from sglang.srt.pascal.host_experts import staged_experts
 
             # SGLANG_PASCAL_HOST_EXPERTS layer and a big batch: run on a VRAM copy
@@ -992,6 +1003,9 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             if staged is None and slots is not None and slots.holds(topk_ids):
                 # ids become slots of the layer's VRAM copies
                 w1, w2, topk_weights, topk_ids = slots.resident(topk_weights, topk_ids)
+                in_host_memory = False
+            elif staged is not None:
+                in_host_memory = False
         output = fused_moe_gguf(
             x=x,
             w1=w1,
@@ -1007,6 +1021,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 if moe_runner_config.is_gated
                 else moe_runner_config.gemm1_clamp_limit
             ),
+            in_host_memory=in_host_memory,
         )
         if staged is not None:
             from sglang.srt.pascal.host_experts import release_staged
