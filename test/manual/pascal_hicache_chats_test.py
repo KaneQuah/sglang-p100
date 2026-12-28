@@ -6,6 +6,8 @@ size of all chats together and --enable-cache-report, then:
   python test/manual/pascal_hicache_chats_test.py --save /tmp/replies.json
 Restart it with the same --hicache-storage-backend directory and compare with the saved replies:
   python test/manual/pascal_hicache_chats_test.py --compare /tmp/replies.json
+With --at-once 4, four chats run at the same time, and "again" replaces "card": a second round of returns.
+Replies may then differ in wording, because the batch changes the rounding; the codes must still be right.
 """
 
 import argparse
@@ -14,6 +16,7 @@ import pathlib
 import random
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 DOCS = (
     pathlib.Path(__file__).resolve().parents[2] / "docs" / "docs" / "advanced_features"
@@ -115,6 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--chats", type=int, default=4)
     parser.add_argument("--characters", type=int, default=16000)
     parser.add_argument("--new-tokens", type=int, default=96)
+    parser.add_argument("--at-once", type=int, default=1)
     parser.add_argument("--save")
     parser.add_argument("--compare")
     args = parser.parse_args()
@@ -126,8 +130,18 @@ if __name__ == "__main__":
         replies = json.loads(pathlib.Path(args.compare).read_text())
         names = ["restarted"]
     else:
-        names = ["new", "back"]
+        names = ["new", "back"] + ["again"] * (args.at_once > 1)
     for name in names:
+        if args.at_once > 1:
+            start = time.perf_counter()
+            with ThreadPoolExecutor(args.at_once) as pool:
+                jobs = [
+                    pool.submit(visit, args.url, name, i, chat, args.new_tokens)
+                    for i, chat in enumerate(chats)
+                ]
+                replies[name] = [job.result() for job in jobs]
+            print(f"{name}: all chats took {time.perf_counter() - start:.1f} s")
+            continue
         replies[name] = []
         for i, chat in enumerate(chats):
             replies[name].append(visit(args.url, name, i, chat, args.new_tokens))
@@ -135,6 +149,8 @@ if __name__ == "__main__":
                 again = visit(args.url, "card", i, chat, args.new_tokens)
                 replies.setdefault("card", []).append(again)
     for name, texts in replies.items():
+        right = sum(c in t for chat, t in zip(chats, texts) for c in chat["codes"])
+        print(f"{name}: {right} of {len(PLACES) * len(texts)} codes")
         equal = sum(a == b for a, b in zip(replies["new"], texts))
         print(f"{name}: {equal} of {len(texts)} replies are the same as when new")
     if args.save:
