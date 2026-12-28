@@ -4,6 +4,8 @@ Usage: SGLANG_PASCAL=1 CUDA_VISIBLE_DEVICES=0 python test/manual/pascal_merged_s
 Times are of a step that walks over 64 MB of weights, so that none are in the 4 MB L2.
 """
 
+import time
+
 import torch
 import torch.nn.functional as F
 
@@ -369,6 +371,54 @@ def check_experts_prefill() -> None:
             )
 
 
+def check_experts_in_ram() -> None:
+    """Experts in pinned RAM: through 128 VRAM slots in pieces, and read in place."""
+    from sglang.srt.pascal import host_experts
+
+    up_type, down_type = 21, 18
+    w1 = make_weight(up_type, 512 * 2048, 768).view(512, 2048, -1)
+    w2 = make_weight(down_type, 512 * 768, 2048).view(512, 768, -1)
+    mapped, pinned = [], []
+    for w in (w1, w2):
+        mapped.append(host_experts.to_host_mapped(w))
+        pinned.append(host_experts._backings[-1])
+    for tokens in (30, 100, 1024, 2048):
+        for kind in ("few experts", "all experts"):
+            x = torch.randn(tokens, 768, device="cuda").half() * 0.02
+            liked = torch.randn(512, device="cuda") * (8 if kind[0] == "f" else 0.3)
+            noise = torch.randn(tokens, 512, device="cuda")
+            ids = (noise + liked).topk(10).indices.int()
+            ids[2] = -1
+            weights = torch.rand(tokens, 10, device="cuda")
+
+            def run(w1, w2, ids, in_ram=False):
+                return fused_moe_gguf(
+                    x, w1, w2, weights, ids, up_type, down_type, "relu2", False, 100.0,
+                    in_host_memory=in_ram,
+                )  # fmt: skip
+
+            want = run(w1, w2, ids).float()
+            times = []
+            for _ in range(3):
+                slots = host_experts.ExpertSlots(mapped, 128, pinned)
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                got = slots.run_in_pieces(run, ids)
+                torch.cuda.synchronize()
+                times.append((time.perf_counter() - start) * 1e3)
+            error = float((got - want).norm() / want.norm())
+            assert got.isfinite().all() and error < 3e-3, (tokens, kind, error)
+            start = time.perf_counter()
+            run(*mapped, ids, True)
+            torch.cuda.synchronize()
+            old = (time.perf_counter() - start) * 1e3
+            print(
+                f"experts in RAM, {tokens} tokens, {int(ids[ids >= 0].unique().numel())} experts: "
+                f"in place {old:.0f} ms, in pieces {min(times):.0f} ms, off {error:.1e}",
+                flush=True,
+            )
+
+
 def check_layer_norm() -> None:
     for dim in (128, 3072):
         x = torch.randn(3, dim, device="cuda").half() * 3 + 0.5
@@ -497,6 +547,7 @@ if __name__ == "__main__":
     torch.manual_seed(0)
     check_experts()
     check_experts_prefill()
+    check_experts_in_ram()
     check_group()
     check_streams()
     check_router()
