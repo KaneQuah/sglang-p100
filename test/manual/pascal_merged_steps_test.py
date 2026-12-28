@@ -75,8 +75,8 @@ def separate(fn):
 
 
 def check_mat_vecs() -> None:
-    print("type  cols  rows  M  same bits  separate us  ahead us")
-    for qtype in (16, 17, 18, 21, 22, 23, 12):
+    print("type  cols  rows  M  off  separate us  ahead us")
+    for qtype in (16, 17, 18, 20, 21, 22, 23, 12):
         for cols, rows in (
             (3072, 1536),
             (3072, 4608),
@@ -91,16 +91,14 @@ def check_mat_vecs() -> None:
                 new = mv.gguf_l8_multi_mv(
                     x, mv.matrix_table([(w, qtype, rows)], cols), rows
                 )
-                same = torch.equal(old, new)
                 error = float((old.float() - new.float()).norm() / old.float().norm())
-                if qtype == 12:  # its separate kernel is the less exact one
+                if qtype in (12, 20):  # their separate kernel is the less exact one
                     dense = _gguf_kernels.dequantize(
                         w, qtype, rows, cols, torch.float32
                     )
                     ref = x.double() @ dense.double().T
                     error = float((new - ref).norm() / ref.norm())
                 assert new.isfinite().all() and error < 1e-3, (qtype, cols, rows, error)
-                assert same or qtype == 12, (qtype, cols, rows, "not bit for bit")
                 times = "-"
                 if tokens == 1 and rows > 13:
                     many = [w.clone() for _ in range(COLD_BYTES // w.numel() + 1)]
@@ -118,7 +116,7 @@ def check_mat_vecs() -> None:
                     )
                     times = f"{before:8.1f} {after:8.1f}"
                 print(
-                    f"{qtype:4} {cols:5} {rows:5} {tokens:2}  {same!s:5} {times}",
+                    f"{qtype:4} {cols:5} {rows:5} {tokens:2}  {error:.1e} {times}",
                     flush=True,
                 )
 
@@ -139,7 +137,8 @@ def check_group() -> None:
     for layer, table in zip(layers, tables):
         old = torch.cat(separate(lambda: apart(layer)), 1).float()
         new = mv.gguf_l8_multi_mv(x, table, rows).float()
-        assert float((old - new).norm() / old.norm()) < 1e-2  # Q4_K, as below
+        error = float((old - new).norm() / old.norm())
+        assert error < 1e-2, error  # Q4_K, as above
     before = separate(lambda: queued_us([lambda a=a: apart(a) for a in layers]))
     after = queued_us([lambda t=t: mv.gguf_l8_multi_mv(x, t, rows) for t in tables])
     print(
@@ -148,9 +147,10 @@ def check_group() -> None:
 
     w = make_weight(23, 2048, 3072)
     table = mv.matrix_table([(w, 23, 2048)], 3072)
-    scale = 40.0  # past the clamp and fp16's flat part
-    up = separate(lambda: _gguf_kernels.matmul(w, x * scale, 23, 2048))
-    for clamp in (4.0, 100.0):
+    # Up values of 0.65 clamps RMS. Far above the clamp, a rounding error of a row's largest products
+    # flips rows near 0 between 0 and clamp^2, which says nothing about the kernel.
+    for clamp, scale in ((4.0, 0.004), (100.0, 0.1)):
+        up = separate(lambda: _gguf_kernels.matmul(w, x * scale, 23, 2048))
         old = clamped_relu2(up, clamp)
         new = mv.gguf_l8_multi_mv(x * scale, table, 2048, clamp)
         error = float((old.float() - new.float()).abs().max() / old.float().abs().max())
@@ -351,7 +351,7 @@ def check_experts_prefill() -> None:
                 )
 
             new = run(gguf_relu2_moe_prefill)
-            want = run(gguf_l8_relu2_moe).float()  # its products are FP32
+            want = run(gguf_l8_relu2_moe).float()
             if tokens == 3:
                 want = exact_experts(x, w1, w2, weights, ids, up_type, down_type, 100.0)
             assert new.isfinite().all() and not new[2].any()
@@ -454,6 +454,120 @@ def check_layer_norm() -> None:
         t0 = queued_us([lambda: F.layer_norm(one.float(), (dim,), w, b, 1e-5).half()])
         t1 = queued_us([lambda: layer_norm_fp16(one, w, b, 1e-5)])
         print(f"layer norm {dim}: {t0:.1f} -> {t1:.1f} us, off {error:.1e}", flush=True)
+
+
+def exact_gdp_step(x, conv, conv_w, a_log, dt_bias, state, norm_w, eps, n=3):
+    """One token of rows whose conv windows and states are ``conv`` [N, C, 3] and ``state``, in FP64."""
+    rows, heads, v_dim, k_dim = state.shape
+    sizes = [n * heads * v_dim, n * heads * k_dim, heads * k_dim, heads * v_dim]
+    channels = sum(sizes[:3])
+    x, conv, conv_w, a_log, dt_bias, h, norm_w = (
+        t.double() for t in (x, conv, conv_w, a_log, dt_bias, state, norm_w)
+    )
+    window = torch.cat([conv, x[:, :channels, None]], 2)
+    mixed = F.silu((window * conv_w).sum(2))
+    v, k, q, z, a, b = torch.cat([mixed, x[:, channels:]], 1).split(
+        [*sizes, heads, n * heads], 1
+    )
+    v = v.view(rows, n, heads, v_dim)
+    k, q = k.view(rows, n, heads, k_dim), q.view(rows, heads, k_dim)
+    k, q = (t / (t.square().sum(-1, keepdim=True) + 1e-6).sqrt() for t in (k, q))
+    h = h * (-a_log.exp() * F.softplus(a + dt_bias)).exp()[..., None, None]
+    beta = b.view(rows, n, heads).sigmoid()
+    for i in range(n):
+        u = (v[:, i] - (h @ k[:, i, :, :, None])[..., 0]) * beta[:, i, :, None]
+        h = h + u[..., None] * k[:, i, :, None]
+    o = (h @ q[..., None])[..., 0] * k_dim**-0.5 * F.silu(z.view(rows, heads, v_dim))
+    o = o / (o.square().mean(-1, keepdim=True) + eps).sqrt()
+    return o.flatten(1) * norm_w, window[..., 1:], h
+
+
+def check_gdp_step(heads: int = 12, eps: float = 1e-5) -> None:
+    """Several tokens in a row with a padded row, against FP64; then the time of 32 layers' states."""
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm
+    from sglang.kernels.ops.attention.gdp_step_pascal import gdp_step, supports
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
+    from sglang.srt.layers.attention.linear.gdp_backend import gdp_split_conv_output
+    from sglang.srt.layers.attention.linear.gdp_triton_backend import gdp_decode_triton
+
+    channels, values = 704 * heads, 64 * heads
+    conv_w = torch.randn(channels, 4, device="cuda") * 0.5
+    a_log = torch.rand(heads, device="cuda") * 2
+    dt_bias = torch.rand(heads, device="cuda") * 4 - 6
+    norm_w = torch.rand(values, device="cuda") + 0.5
+    weights = (conv_w, a_log, dt_bias)
+    slot_lists = [[2], [4, 0], [1, -1, 3], [7, 6, 5, 4, 3, 2, 1, 0]]
+    for slots in slot_lists:
+        rows = len(slots)
+        conv = torch.randn(8, channels, 3, device="cuda").half()
+        state = torch.randn(8, heads, 64, 128, device="cuda") * 0.2
+        at = torch.tensor(slots, dtype=torch.int32, device="cuda")
+        real = [i for i, slot in enumerate(slots) if slot >= 0]
+        used = [slots[i] for i in real]
+        idle = [slot for slot in range(8) if slot not in slots]
+        for _ in range(4):
+            x = torch.randn(rows, 772 * heads, device="cuda").half() * 2
+            assert supports(x, conv, state, 3)
+            conv0, state0 = conv.clone(), state.clone()
+            want, want_conv, want_state = exact_gdp_step(
+                x[real], conv0[used], *weights, state0[used], norm_w, eps
+            )
+            got = gdp_step(x, conv, *weights, state, at, norm_w, eps)
+            error = float((got[real] - want).norm() / want.norm())
+            drift = float((state[used] - want_state).norm() / want_state.norm())
+            assert error < 1e-3 and drift < 1e-5, (slots, error, drift)
+            assert torch.equal(conv[used].double(), want_conv)
+            assert torch.equal(conv[idle], conv0[idle])
+            assert torch.equal(state[idle], state0[idle])
+            assert all(not got[i].any() for i in range(rows) if i not in real)
+        print(f"gdp step slots {slots}: off {error:.1e}, state {drift:.1e}", flush=True)
+
+    norm = RMSNorm(
+        values, eps=eps, group_size=64, norm_before_gate=False, device="cuda"
+    )
+    layer = type("Layer", (), {"A_log": a_log, "dt_bias": dt_bias})
+
+    def chain(x, conv, state, at):
+        mixed, z, a, b = (
+            part.contiguous()
+            for part in x.split([channels, values, heads, 3 * heads], 1)
+        )
+        mixed = causal_conv1d_update(
+            mixed, conv, conv_w, None, "silu", conv_state_indices=at
+        )
+        q, k, v = gdp_split_conv_output(
+            mixed, num_householder=3, num_heads=heads, head_k_dim=128, head_v_dim=64
+        )
+        out = gdp_decode_triton(
+            layer=layer,
+            query=q,
+            key=k,
+            value=v,
+            a=a,
+            b=b,
+            ssm_states=state,
+            cache_indices=at,
+        )
+        return norm(out.reshape(-1, values), z)
+
+    layers = [
+        (
+            torch.randn(8, channels, 3, device="cuda").half(),
+            torch.randn(8, heads, 64, 128, device="cuda") * 0.2,
+        )
+        for _ in range(32)
+    ]
+    for rows in (1, 2, 4, 8):
+        x = torch.randn(rows, 772 * heads, device="cuda").half()
+        at = torch.arange(rows, dtype=torch.int32, device="cuda")
+        t0 = queued_us([lambda c=c, s=s: chain(x, c, s, at) for c, s in layers])
+        t1 = queued_us(
+            [
+                lambda c=c, s=s: gdp_step(x, c, *weights, s, at, norm_w, eps)
+                for c, s in layers
+            ]
+        )
+        print(f"gdp step x{rows}: {t0:.1f} -> {t1:.1f} us", flush=True)
 
 
 def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
@@ -576,6 +690,7 @@ if __name__ == "__main__":
     check_streams()
     check_router()
     check_layer_norm()
+    check_gdp_step()
     check_sparse_mqa()
     check_sparse_mqa_prompt()
     check_mat_vecs()

@@ -135,6 +135,50 @@ def sparse_mqa(
     )
 
 
+def _gdp_weights(mixer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+    """The mixer's conv, decay and norm weights in fp32, made once."""
+    sources = (mixer.conv1d.weight, mixer.A_log, mixer.dt_bias, mixer.norm.weight)
+    key = tuple(source.data_ptr() for source in sources)
+    cached = getattr(mixer, "_gdp_step_weights", None)
+    if cached is None or cached[0] != key:
+        conv, *rest = (source.detach().float() for source in sources)
+        cached = mixer._gdp_step_weights = (key, (conv.flatten(1), *rest))
+    return cached[1]
+
+
+def gdp_step(
+    mixer: torch.nn.Module, projected: torch.Tensor, forward_batch
+) -> torch.Tensor | None:
+    """A decode step of a NemoChonk GDP mixer, from its merged projections to the input of ``o_proj``, or None."""
+    if not enabled(projected) or not forward_batch.forward_mode.is_decode():
+        return None
+    from sglang.kernels.ops.attention import gdp_step_pascal as gdp
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    backend = get_attn_backend()
+    backend = getattr(backend, "linear_attn_backend", backend)
+    layer_id = mixer.attn.layer_id
+    cache = backend.state_layer_cache(layer_id)
+    conv, state = cache.conv[0], cache.temporal
+    if not gdp.supports(projected, conv, state, backend.num_householder):
+        return None
+    slots = backend.forward_metadata.mamba_cache_indices
+    conv_weight, a_log, dt_bias, norm_weight = _gdp_weights(mixer)
+    out = gdp.gdp_step(
+        projected,
+        conv,
+        conv_weight,
+        a_log,
+        dt_bias,
+        state,
+        slots[: projected.shape[0]].to(torch.int32),
+        norm_weight,
+        mixer.norm.eps,
+    )
+    backend.track_mamba_state_decode(forward_batch, conv, state, slots, layer_id)
+    return out
+
+
 # The per-route kernel reads an expert once a route; above the first limit, experts in VRAM are grouped
 # and read once per tile of routes. Experts in RAM then run one by one, each as a matmul over its
 # tokens: over PCIe the reads decide (a 100-token prompt took 440 ms per layer, against 10 ms in VRAM).

@@ -296,6 +296,9 @@ class NemoChonkGDPMixer(nn.Module):
     def forward(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         merged = self.projections(x)
         if merged is not None:
+            out = merged_steps.gdp_step(self, merged, forward_batch)
+            if out is not None:
+                return self.o_proj(out)[0]
             mixed, gate, a, b = (
                 part.contiguous() for part in merged.split(self.projection_sizes, dim=1)
             )

@@ -1,8 +1,8 @@
 """Mat-vecs of several GGUF matrices with one input, in one launch: a CUDA JIT kernel for Pascal.
 
 Serves F16, Q4_K and the IQ types for 1 or 2 input rows. Decode reads weights that are not in any
-cache, so each warp has its next row on the way while it multiplies one. Products are bit for bit
-those of the one-matrix kernel (l8_mv_kernel in kernels/jit/csrc/moe/gguf_moe_pascal.cuh).
+cache, so each warp has its next row on the way while it multiplies one. Products are
+FP16, summed in FP32 after every fourth: rows are up to 5e-4 off, FP16 matrices are exact.
 """
 
 from __future__ import annotations
