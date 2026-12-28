@@ -224,7 +224,7 @@ Notes:
   4 MB L2 otherwise stream at only about 76 GB/s. Longer chunks group the experts in VRAM by expert and multiply in
   fp16. Experts in RAM that are not in a slot are first copied there, each once a chunk
   and in pieces if they do not all fit. Without slots, more than 64 tokens take one product per expert, read from RAM.
-- No MTP drafting, HiCache or PD disaggregation.
+- No MTP drafting or PD disaggregation; HiCache is not tested with this model.
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
 needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
@@ -236,6 +236,39 @@ On two P100s, with layers `14,15,17,19,22,24,29,30` in RAM and 128 slots, five o
 answered correctly, and the text in 21 of 21 simple drawings was read (one answer had a long dash for a hyphen). The
 first token takes about 9-13 s for normal pictures and 22 s for one of 3000x2000; writing runs at 40-42 tok/s. VRAM
 peaks at 16,197 MiB a card, and 14 GB of RAM is pinned.
+
+## Chat history in RAM and on disk (HiCache)
+
+HiCache keeps the KV of idle chats and shared prompts in RAM and, with a storage backend, on disk, so the cards need
+room only for the chats that are being read or written. Add to the launch command:
+
+```bash
+export SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=<folder> SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE=20G
+... --page-size 64 --max-total-tokens 10000 \
+  --enable-hierarchical-cache --hicache-size 3 --hicache-write-policy write_through \
+  --hicache-storage-backend file --hicache-storage-prefetch-policy wait_complete
+```
+
+- `--max-total-tokens` is the KV pool on the cards. It must hold at least one whole chat.
+- `--hicache-size` is GB of RAM **a card**. HiCache leaves 10 GiB of RAM free and refuses to start if the pools do not
+  fit. A memory limit on the server (`systemd-run -p MemoryMax=`) counts too.
+- The disk limit is also per card. Write `20G`: `20GB` is not understood and turns the limit off.
+- Use `--page-size 64`. Page size 1 writes one file a token and pool.
+- KV rows must be a multiple of 128 bytes a card.
+
+Gemma 4 26B A4B UD-Q4_K_XL on 2x P100 16GB (commit 7761af8d, fp16, `--tp 2`, the settings above, four chats of
+4,458 to 7,181 tokens taking turns, three codes hidden in each, `test/manual/pascal_hicache_chats_test.py`):
+
+| Visit | First token (mean) | Codes found |
+|---|---|---|
+| New | 9.8 s | 12 of 12 |
+| Still on the cards | 0.28 s | 12 of 12 |
+| Back from RAM | 0.34 s | 12 of 12 |
+| From disk after a restart (files may have been in Linux's cache) | 0.75 s | 12 of 12 |
+
+Replies from RAM and disk were the same, letter for letter, as with the history still on the cards. Writing takes
+the same time with and without HiCache (53.6 tok/s with one chat, measured at page size 1). The four chats took
+2.1 GB on disk, about 100 KB a token. Not tested: several chats at once, a full disk limit, other models.
 
 ## Neo kernels (optional, faster)
 
