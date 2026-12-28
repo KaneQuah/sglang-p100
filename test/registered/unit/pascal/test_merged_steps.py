@@ -15,7 +15,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 class TestRelu2Experts(CustomTestCase):
     def path(self, tokens: int, in_host_memory: bool, enabled: bool = True):
-        x = torch.zeros(tokens, 256)
+        x = torch.zeros(tokens, 256, device="cpu")
         with (
             patch.object(merged_steps, "enabled", return_value=enabled),
             patch.object(gguf_l8_relu2_moe, "supports", return_value=True),
