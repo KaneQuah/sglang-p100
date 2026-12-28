@@ -158,6 +158,7 @@ def is_layer_skipped_gguf(prefix: str, modules_to_not_convert: list[str]):
 
 
 UNQUANTIZED_TYPES = {WeightType.F32, WeightType.F16, WeightType.BF16}
+PASCAL_Q8_0R = 1008  # sglang.srt.pascal: a row's int8 values, then its fp16 scales
 STANDARD_QUANT_TYPES = {
     WeightType.Q4_0,
     WeightType.Q4_1,
@@ -572,8 +573,10 @@ def apply_gguf_embedding(
 ) -> torch.Tensor:
     if qweight_type in UNQUANTIZED_TYPES:
         return torch.embedding(qweight, x)
-    elif qweight_type in DEQUANT_TYPES:
-        block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    elif qweight_type in DEQUANT_TYPES or qweight_type == PASCAL_Q8_0R:
+        # Q8_0R holds the bytes of a Q8_0 row in another order.
+        file_type = WeightType.Q8_0 if qweight_type == PASCAL_Q8_0R else qweight_type
+        block_size, type_size = gguf.GGML_QUANT_SIZES[file_type]
         x_flat = x.flatten()
         assert hidden_size == qweight.shape[1] // type_size * block_size
         quant = torch.index_select(qweight, dim=0, index=x_flat)
