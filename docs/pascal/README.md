@@ -138,10 +138,10 @@ Measured on two P100s, one chat, 256 tokens written, nothing cached, two runs ea
 
 | MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
 |---|---|---|---|---|
-| 22, 24, 29, 30, 32, 33 (above) | 128 | 41.7-43.3 | 75-77 / 240-243 / 237-239 | 16,089 MiB |
+| 22, 24, 29, 30, 32, 33 (above) | 128 | 51.1-52.4 | 73-77 / 344-346 / 328-340 | 16,037 MiB |
 
-The first word of a 100-token prompt takes 1.3 s, of a 4,000-token one 16.6 s. The same with
-`SGLANG_PASCAL_MERGED_STEPS=0`, which turns the merged kernels below off:
+The first word of a 100-token prompt takes 1.3-1.4 s, of a 4,000-token one 11.6 s. With
+`SGLANG_PASCAL_MERGED_STEPS=0`, which turns the merged kernels below off (measured on an earlier commit):
 
 | MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
 |---|---|---|---|---|
@@ -151,19 +151,23 @@ The first word of a 100-token prompt takes 1.3 s, of a 4,000-token one 16.6 s. T
 
 - The late layers reuse few experts within a chat: about 95% of their routes found the expert in a slot. The early
   ones (3 to 9) reuse far fewer.
-- The first setup peaks close to 16 GB. For more chats or a larger `--max-total-tokens`, start from the second.
-- Accuracy: 97 of the first 100 GSM8K questions with the merged kernels, 98 without (sgl-eval 0.1.3, temperature 1.0,
+- The first setup peaks close to 16 GB. Its token pool ended at 8,934 tokens, whatever `--max-total-tokens` says: room for
+  one full-length chat. With `--context-length 16384` and state slots for more chats the pool fell to 3,385 tokens, and
+  a 4,000-token prompt was refused. For more chats or a longer context, start from the second setup (not measured).
+- Accuracy: 97 of the first 100 GSM8K questions with the merged kernels, 98 without, both before the attention and
+  long-prompt kernels were added (sgl-eval 0.1.3, temperature 1.0,
   top-p 1.0, min-p 0.005, reasoning effort high, up to 7,000 tokens; none was cut off).
-- Not measured: several chats at once, contexts above 8k, and tool calls.
+- Two tool calls were checked and came out right. Not measured: four chats at once and contexts above 8k.
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
 - The model always thinks first: its template takes `reasoning_effort` low, high (the default) or max, not none.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.
 - The token table (1.6 GB as fp16) always stays in pinned RAM.
 - MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
 - Merged kernels (`python/sglang/srt/pascal/merged_steps.py`): one launch for the projections of a GDP layer, for each
-  read and write of the residual streams, for the router, and for the routed experts of up to 512 tokens. They fetch each
-  row of weights ahead, because on a P100 weights outside the 4 MB L2 otherwise stream at only about 76 GB/s.
-  Larger chunks, and experts read straight from RAM for more than 64 tokens, take one product per expert.
+  read and write of the residual streams, for the router, and for the routed experts of up to 128 tokens; three for a
+  writing step of the sparse attention. They fetch each row of weights ahead, because on a P100 weights outside the
+  4 MB L2 otherwise stream at only about 76 GB/s. Longer chunks group the experts in VRAM by expert and multiply in
+  fp16. Experts read straight from RAM for more than 64 tokens take one product per expert.
 - No MTP drafting, HiCache or PD disaggregation.
 
 ## Neo kernels (optional, faster)
