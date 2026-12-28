@@ -268,7 +268,23 @@ Gemma 4 26B A4B UD-Q4_K_XL on 2x P100 16GB (commit 7761af8d, fp16, `--tp 2`, the
 
 Replies from RAM and disk were the same, letter for letter, as with the history still on the cards. Writing takes
 the same time with and without HiCache (53.6 tok/s with one chat, measured at page size 1). The four chats took
-2.1 GB on disk, about 100 KB a token. Not tested: several chats at once, a full disk limit, other models.
+2.1 GB on disk, about 100 KB a token. Not tested: a full disk limit, other models.
+
+Several chats at once (commit b295a03f, `--max-total-tokens 20000`, eight chats of 3,830 to 7,181 tokens, four sent at a
+time with `--at-once 4`, one run):
+
+| Round | All eight chats took | First token (mean, slowest) | Codes found |
+|---|---|---|---|
+| New | 80 s | 24.6 s, 43.0 s | 24 of 24 |
+| Back, from RAM and disk | 9.6 s | 1.1 s, 3.7 s | 24 of 24 |
+| Back again | 22 s | 6.6 s, 16.4 s | 24 of 24 |
+| After a restart, from disk | 19 s | 5.7 s, 12.8 s | 24 of 24 |
+
+In each of the last two rounds one of the eight chats was read again from the start although its KV was saved, and the
+chats next to it waited too. After the restart the likely cause is a limit in SGLang: loads from disk may ask for at most
+half of the RAM pool at a time (here 16,320 of 32,640 tokens), and a chat refused there is read again once it is first in
+the queue. A larger `--hicache-size` raises the limit (not tested). The cause in the round before is not known. Some replies were worded differently from the first round (2, 4 and 1 of 8); the same load was
+not run without HiCache.
 
 ## Neo kernels (optional, faster)
 
