@@ -316,8 +316,8 @@ void gguf_l8_relu2_moe_run(
     const int row_smem = (int)(rb + 15) / 16 * 16 + 16;
     const size_t smem = (size_t)kWarps * row_smem + (size_t)l8x_pos(k / 8) * sizeof(float);
     CHECK_HOST(row_smem <= 512 * kRowLoads && smem <= 48 * 1024) << "gguf_l8_relu2_moe: rows too long";
-    const int g =
-        (int)std::max<int64_t>(1, std::min<int64_t>((blocks + routes - 1) / routes, (n + kWarps - 1) / kWarps));
+    // Never more than `blocks`: a few blocks over a multiple of the SMs leave most of the card waiting for them.
+    const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks / routes, (n + kWarps - 1) / kWarps));
     kernel<<<dim3(g, routes), kWarps * 32, smem, st>>>(
         in, static_cast<const uint8_t*>(w.data_ptr()), idp, wts, y, per_x, n, k, rb, row_smem, (float)clamp);
     CHECK_CUDA(cudaGetLastError());

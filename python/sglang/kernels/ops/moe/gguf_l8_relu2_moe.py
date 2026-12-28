@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.kernels.ops.gemm.gguf_l8_multi_mv import ROW_BYTES, _blocks
+from sglang.kernels.ops.gemm.gguf_l8_multi_mv import ROW_BYTES
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -32,6 +32,12 @@ def _module(up_type: int, down_type: int) -> Module:
         cuda_files=["moe/gguf_l8_mv.cuh"],
         cuda_wrappers=[("run", f"gguf_l8_relu2_moe_run<{up_type}, {down_type}>")],
     )
+
+
+@cache_once
+def _blocks(device: torch.device) -> int:
+    # Three an SM is what fits; 10, 20 and 40 routes then share 160 of a P100's 168.
+    return 3 * torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def supports(
