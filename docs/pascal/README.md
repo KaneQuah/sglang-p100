@@ -134,7 +134,8 @@ SGLANG_PASCAL_HX_STAGE=0 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_LEVEL=PHB python -m sg
   --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral
 ```
 
-Measured on two P100s, one chat, 256 tokens written, nothing cached, two runs each:
+Measured on two P100s with `NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0` (that PC cannot use direct card-to-card copies),
+one chat, 256 tokens written, nothing cached, two runs each:
 
 | MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
 |---|---|---|---|---|
@@ -157,7 +158,7 @@ The first word of a 100-token prompt takes 1.3-1.4 s, of a 4,000-token one 11.6 
 - Accuracy: 97 of the first 100 GSM8K questions with the merged kernels, 98 without, both before the attention and
   long-prompt kernels were added (sgl-eval 0.1.3, temperature 1.0,
   top-p 1.0, min-p 0.005, reasoning effort high, up to 7,000 tokens; none was cut off).
-- Two tool calls were checked and came out right. Not measured: four chats at once and contexts above 8k.
+- Tool calls need `--tool-call-parser mistral` as well; two were checked and came out right. Not measured: four chats at once and contexts above 8k.
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
 - The model always thinks first: its template takes `reasoning_effort` low, high (the default) or max, not none.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.
