@@ -154,6 +154,21 @@ static void launch(const torch::Tensor& w, const torch::Tensor& x, torch::Tensor
 struct MvSeg { const uint8_t* w; __half* y; long row_bytes; long stride_y; int rows; };
 struct MvSegs { MvSeg s[4]; int bstart[4]; int n; };
 
+// How the threads of a block share a row of K columns. Rows of more than 32 chunks take whole warps:
+// threads past the last chunk multiply by zero.
+template <int K>
+struct MvShape {
+  static_assert(K % 32 == 0, "K");
+  static constexpr int N = K / 16;                                           // 16-col chunks a row
+  static constexpr int CPR = N <= 32 ? N : N <= 256 ? (N + 31) / 32 * 32 : (N + 255) / 256 * 256;  // with the empty ones
+  static_assert(CPR > 32 || (CPR & (CPR - 1)) == 0, "one warp sums a power of two");
+  static constexpr int TPR = CPR < 256 ? CPR : 256;                          // threads a row
+  static constexpr int RPP = 256 / TPR;                                      // rows a pass
+  static constexpr int CPT = CPR / TPR;                                      // chunks a thread a row
+  static constexpr int THREADS = TPR * RPP;
+  static constexpr bool FULL = CPR == N;
+};
+
 template <int K, int RB, int MT>
 __global__ void __launch_bounds__(256) q8r_mv_small(const MvSegs segs, const __half* __restrict__ x, int M,
                                                     long stride_x) {
@@ -164,10 +179,8 @@ __global__ void __launch_bounds__(256) q8r_mv_small(const MvSegs segs, const __h
   __half* __restrict__ y = segs.s[si].y;
   const long row_bytes = segs.s[si].row_bytes, stride_y = segs.s[si].stride_y;
   const int rows = segs.s[si].rows;
-  constexpr int CPR = K / 16;                 // 16-col chunks a row
-  constexpr int TPR = CPR < 256 ? CPR : 256;  // threads a row
-  constexpr int RPP = 256 / TPR;              // rows a pass
-  constexpr int CPT = CPR / TPR;              // chunks a thread a row
+  using S = MvShape<K>;
+  constexpr int TPR = S::TPR, RPP = S::RPP, CPT = S::CPT;
   constexpr int PASSES = RB / RPP;
   static_assert(RB % RPP == 0, "RB");
   const int t = threadIdx.x;
@@ -182,7 +195,8 @@ __global__ void __launch_bounds__(256) q8r_mv_small(const MvSegs segs, const __h
     const uint8_t* wr = w + (long)row * row_bytes;
 #pragma unroll
     for (int c = 0; c < CPT; ++c) {
-      const int col = (ci + c * TPR) * 16;
+      int col = (ci + c * TPR) * 16;
+      if (!S::FULL && col >= K) col = 0;
       qv[p][c] = __ldcg(reinterpret_cast<const uint4*>(wr + col));
       sv[p][c] = __ldg(reinterpret_cast<const unsigned short*>(wr + K + (col >> 5) * 2));
     }
@@ -193,8 +207,9 @@ __global__ void __launch_bounds__(256) q8r_mv_small(const MvSegs segs, const __h
 #pragma unroll
     for (int c = 0; c < CPT; ++c) {
       const int col = (ci + c * TPR) * 16;
-      const uint4 raw = m < M ? *reinterpret_cast<const uint4*>(x + m * stride_x + col) : make_uint4(0, 0, 0, 0);
-      const uint4 raw2 = m < M ? *reinterpret_cast<const uint4*>(x + m * stride_x + col + 8) : make_uint4(0, 0, 0, 0);
+      const bool used = m < M && (S::FULL || col < K);
+      const uint4 raw = used ? *reinterpret_cast<const uint4*>(x + m * stride_x + col) : make_uint4(0, 0, 0, 0);
+      const uint4 raw2 = used ? *reinterpret_cast<const uint4*>(x + m * stride_x + col + 8) : make_uint4(0, 0, 0, 0);
       const uint32_t rw[8] = {raw.x, raw.y, raw.z, raw.w, raw2.x, raw2.y, raw2.z, raw2.w};
       float s = 0.f;
 #pragma unroll
@@ -406,9 +421,7 @@ static bool q8r_tune() {
 
 template <int K, int MT>
 static void launch_small(MvSegs segs, const torch::Tensor& x, int M) {
-  constexpr int TPR = (K / 16) < 256 ? (K / 16) : 256;
-  constexpr int RPP = 256 / TPR;
-  constexpr int CPT = (K / 16) / TPR;
+  constexpr int RPP = MvShape<K>::RPP, CPT = MvShape<K>::CPT;
   int maxrows = 0;
   for (int i = 0; i < segs.n; ++i) maxrows = std::max(maxrows, segs.s[i].rows);
   const int blocks1 = (maxrows + RPP - 1) / RPP;
@@ -430,7 +443,7 @@ static void launch_small(MvSegs segs, const torch::Tensor& x, int M) {
       nb += (segs.s[i].rows + RB - 1) / RB;
     }
     for (int i = segs.n; i < 4; ++i) segs.bstart[i] = nb;
-    q8r_mv_small<K, RB, MT><<<nb, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+    q8r_mv_small<K, RB, MT><<<nb, MvShape<K>::THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
         segs, reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), M, x.stride(0));
   };
   if (passes >= 8) go(std::integral_constant<int, RPP * 8>{});
@@ -472,7 +485,10 @@ bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::
     case 256: run(std::integral_constant<int, 256>{}); return true;
     case 512: run(std::integral_constant<int, 512>{}); return true;
     case 1024: run(std::integral_constant<int, 1024>{}); return true;
+    case 1056: run(std::integral_constant<int, 1056>{}); return true;  // Gemma 4 26B down_proj on one of two cards
     case 2048: run(std::integral_constant<int, 2048>{}); return true;
+    case 2560: run(std::integral_constant<int, 2560>{}); return true;  // Gemma 4 E4B
+    case 2816: run(std::integral_constant<int, 2816>{}); return true;  // Gemma 4 26B
     case 4096: run(std::integral_constant<int, 4096>{}); return true;
     default: return false;
   }
@@ -483,7 +499,7 @@ bool q8r_mv(torch::Tensor w, torch::Tensor x, torch::Tensor y) { return q8r_mvg(
 void q8r_gemv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   const int M = x.size(0), N = x.size(1), rows = y.size(1);
   TORCH_CHECK(M <= 16 && M > 0, "q8r_gemv: 1 <= M <= 16");
-  TORCH_CHECK(N % 512 == 0, "q8r_gemv: N % 512 == 0");
+  TORCH_CHECK(N % 32 == 0 && w.stride(0) % 16 == 0, "q8r_gemv: N % 32 == 0, 16-byte aligned rows");
   TORCH_CHECK(x.stride(1) == 1 && y.stride(1) == 1 && w.stride(1) == 1, "contiguous last dim");
   TORCH_CHECK(x.stride(0) % 2 == 0, "x row stride must be even (half2 loads)");
   if (M == 1) launch<1>(w, x, y, M, rows, N);
@@ -602,7 +618,7 @@ static void launch_bmv(const torch::Tensor& w, const torch::Tensor& x, torch::Te
 
 void q8r_bmv(torch::Tensor w, torch::Tensor x, torch::Tensor y) {
   const int M = x.size(0), N = x.size(1), rows = y.size(1);
-  TORCH_CHECK(M <= 16 && M > 0 && N % 512 == 0, "q8r_bmv: 1 <= M <= 16, N % 512 == 0");
+  TORCH_CHECK(M <= 16 && M > 0 && N % 32 == 0 && w.stride(0) % 16 == 0, "q8r_bmv: 1 <= M <= 16, N % 32 == 0, 16-byte aligned rows");
   TORCH_CHECK(x.stride(1) == 1 && y.stride(1) == 1 && w.stride(1) == 1 && x.stride(0) % 4 == 0, "q8r_bmv: layout");
   if (M <= 4) launch_bmv<4, 4>(w, x, y, M, rows, N);
   else if (M <= 8) launch_bmv<8, 4>(w, x, y, M, rows, N);
@@ -631,7 +647,7 @@ def _load():
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         _mod = load_inline(
-            name=f"sglang_pascal_q8r_gemv_v11_sm{major}{minor}",
+            name=f"sglang_pascal_q8r_gemv_v12_sm{major}{minor}",
             cpp_sources=_CPP,
             cuda_sources=_SRC,
             functions=["q8r_gemv", "q8r_mv", "q8r_mvg", "q8r_bmv"],
@@ -681,7 +697,7 @@ def gemv(weight: torch.Tensor, x: torch.Tensor, rows: int):
             y = torch.empty((M, rows), dtype=x.dtype, device=x.device)
             if _mvg(mod, x, [weight], [y]):
                 return y
-    if not (1 <= M <= 16) or N % 512 or x.dtype != torch.float16 or x.stride(-1) != 1 or x.stride(0) % 2:
+    if not (1 <= M <= 16) or N % 32 or weight.stride(0) % 16 or x.dtype != torch.float16 or x.stride(-1) != 1 or x.stride(0) % 2:
         return None
     mod = _load()
     if mod is None:

@@ -90,11 +90,37 @@ Measured on two P100s with UD-Q4_K_XL:
 |---|---|
 | One picture, about 400 tokens | 1.0-1.5 s |
 | Two pictures | 1.5 s |
-| 3000x2000 picture, scaled to the limit | 3.7 s |
+| 3000x2000 picture, scaled to the limit | 3.7-3.8 s |
 | Short mp4 | 2.6-2.8 s |
 
-Text is as fast as without a tower (125-144 tok/s writing). VRAM peaks at about 16,265 MiB a card. On 21 simple drawings
-with text and two questions each, 42 of 42 answers held the right text, as in llama.cpp with the same files.
+Text is as fast as without a tower (125-144 tok/s writing). On 21 simple drawings with text and two questions each, 42 of
+42 answers held the right text, as in llama.cpp with the same files.
+
+VRAM is nearly full: it peaks at about 16,265 MiB a card, with 10 MiB free at the lowest point. The log can show
+out-of-memory warnings while a picture or a long text is read; the server recovered from all of them and no request
+failed.
+
+Several pictures at once, all answers right:
+
+| | One message, all done | As separate chats, all done |
+|---|---|---|
+| 2 pictures | 1.5 s | 2.9 s |
+| 4 pictures | 2.6 s | 3.1 s |
+| 8 pictures | 5.0 s | 5.7 s |
+| 2 of 3000x2000 | 7.7 s | 7.5 s |
+| 4 of 3000x2000 | 14.8 s | 14.4 s |
+
+At the lowest point 4 MiB of VRAM was free.
+
+**Limit the number of pictures.** All pictures of a request are prepared in RAM before its length is checked, so a
+request with far too many can use up the RAM: 72 pictures of 3000x2000 stopped a server that was capped at 21.5 GB.
+`--limit-mm-data-per-request '{"image": 16}'` refuses such a request in 0.2 s, before its pictures are loaded. A chat sends
+its earlier pictures again with each message, so they count too. With the limit, 16 pictures of 3000x2000 in one message
+were all read correctly; the first word came after 59 s, and RAM use grew by about 2 GB. The limit is per request: several
+such requests at the same moment can still use up the RAM, so take a lower one, such as 8, if many chats send large
+pictures.
+
+Chats with a temperature above 0 write about 10% slower than at 0 when drafting. `min_p` is refused with drafting.
 
 ### Older model families
 
@@ -124,17 +150,19 @@ The 26B A4B experts are 704 wide, which is not a whole number of 256-value block
 `ffn_down_exps` in a 32-value type (Q5_1 and Q8_0 in the UD-Q4_K_XL file). The experts run on the generic GGUF
 kernels: the fused Pascal ones take SiLU only.
 
-Run on 2x P100 16GB (commit 9735eff8 plus the `q8_gemm_half` row check that follows it, `--tp 2 --ep-size 1`,
-8k context, about 950 tokens in and 256 out, mean of 3 runs):
+Run on 2x P100 16GB (`--tp 2 --ep-size 1`, 8k context, about 950 tokens in and 256 out). The float16 rows are
+commit 1cad21dc, mean of 2 runs. The float32 rows are commit 9735eff8, before the faster Q8_0 kernels for these
+widths, mean of 3 runs:
 
 | Model | dtype | Write, 1 chat | Write, 4 chats total | Read, 1 chat | Peak memory a card | Right answers |
 |---|---|---|---|---|---|---|
-| Gemma 4 E4B Q8_0 | float16 | 63.1 tok/s | 137.0 tok/s | 1,096 tok/s | 14,497 MiB | 5 of 5 |
+| Gemma 4 E4B Q8_0 | float16 | 72.3 tok/s | 156.0 tok/s | 1,103 tok/s | 14,461 MiB | 5 of 5 |
 | Gemma 4 E4B Q8_0 | float32 | 42.1 tok/s | 67.6 tok/s | 694 tok/s | 15,549 MiB | 5 of 5 |
-| Gemma 4 26B A4B UD-Q4_K_XL | float16 | 53.5 tok/s | 109.9 tok/s | 458 tok/s | 14,753 MiB | 5 of 5 |
+| Gemma 4 26B A4B UD-Q4_K_XL | float16 | 70.3 tok/s | 145.1 tok/s | 625 tok/s | 14,507 MiB | 5 of 5 |
 | Gemma 4 26B A4B UD-Q4_K_XL | float32 | 41.9 tok/s | 75.3 tok/s | 336 tok/s | 16,141 MiB | 5 of 5 |
 
-All four also found a fact in a 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
+On commit 9735eff8 (26B A4B in float16 with the `q8_gemm_half` row check added), all four also found a fact in a
+3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
 
 Run on 2x P100 16GB (commit cdc6e20f, fp16, `--tp 2`, 8k context, about 1,000 tokens in and 256 out, prompt
 cache cleared, mean of 3 runs):
@@ -178,7 +206,8 @@ SGLANG_PASCAL_HX_STAGE=0 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_LEVEL=PHB python -m sg
   --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 \
   --mem-fraction-static 0.97 --chunked-prefill-size 1024 --max-mamba-cache-size 10 \
-  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral
+  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral \
+  --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
 ```
 
 Measured on two P100s with `NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0` (that PC cannot use direct card-to-card copies),
@@ -186,11 +215,12 @@ one chat, a different real document each time, 256 tokens written, nothing cache
 
 | Prompt | First word | Reading | Writing after it |
 |---|---|---|---|
-| 1,000 tokens | 2.4 s | 415-417 tok/s | 48.5-50.3 tok/s |
-| 4,000 tokens | 9.2-9.6 s | 416-434 tok/s | 44.4-47.8 tok/s |
-| 7,500 tokens | 17.6-18.1 s | 415-426 tok/s | 46.9-48.7 tok/s |
+| 1,000 tokens | 2.4 s | 415-418 tok/s | 62-67 tok/s |
+| 4,000 tokens | 9.3-11.1 s | 362-432 tok/s | 57-62 tok/s |
+| 7,500 tokens | 17.8-18.2 s | 412-422 tok/s | 61-64 tok/s |
 
-Peak VRAM is 16,181 MiB a card, which leaves 88 MiB, and at least 8 GB of a 31 GB PC's RAM stayed free. Twenty documents
+After a short prompt it writes 70-73 tok/s. Peak VRAM is 16,071 MiB a card, which leaves 198 MiB, and at least 8 GB of a
+31 GB PC's RAM stayed free. llama.cpp (9c6a37d) with the same file and texts there wrote 18-20 tok/s and read 259-294. Twenty documents
 of 3,000 to 5,800 tokens read at about 390 tok/s, against about 100 with `SGLANG_PASCAL_MERGED_STEPS=0` on an earlier
 commit, which turns the merged kernels below off; all 80 answers were right with both. Time reading with real text:
 prompts made of a few repeated words route to few experts.
@@ -199,12 +229,16 @@ For several chats or a 16k context, keep more layers in RAM:
 `SGLANG_PASCAL_HOST_EXPERTS="14,15,17,19,22,24,29,30"`, `--max-running-requests 4 --max-mamba-cache-size 20
 --context-length 16384 --max-total-tokens 24576`. Each chat needs 5 state slots, so with 10 only two run at once.
 
-- One chat writes 51-52 tok/s, four write 73-74 in total. Four prompts of 1,980 tokens sent together all had their first
+- Before the last two writing kernels, one chat wrote 51-52 tok/s here and four 73-74 in total. Four prompts of 1,980 tokens sent together all had their first
   word after 18.7 s.
 - The peak is 15,463 MiB a card, but only 3.6 GB of the 31 GB PC's RAM stayed free.
 
 Notes:
 
+- The last two flags make follow-up questions quick: after a 5,048-token document they had their first word in 0.4-0.8 s
+  instead of about 12.5 s. At the default level 2 only the state near the end of an answer is kept. The model's thinking
+  is not sent back, so the next turn often cannot use that state and reads everything again. Writing speed and VRAM did
+  not change. There are 10 states in all, so switching between several long chats still means reading some again.
 - The late layers reuse few experts within a chat: about 95% of their routes found the expert in a slot. The early
   ones (3 to 9) reuse far fewer.
 - The token pool of the first setup ended at 8,934 tokens, whatever `--max-total-tokens` says: room for one full-length
@@ -219,11 +253,16 @@ Notes:
 - The token table (1.6 GB as fp16) always stays in pinned RAM.
 - MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
 - Merged kernels (`python/sglang/srt/pascal/merged_steps.py`): one launch for the projections of a GDP layer, for each
-  read and write of the residual streams, for the router, and for the routed experts of up to 128 tokens; three for a
-  writing step of the sparse attention. They fetch each row of weights ahead, because on a P100 weights outside the
+  read and write of the residual streams, for the router, for the routed experts of up to 128 tokens, and for the rest
+  of a GDP layer's writing step (convolution, recurrence and norm); three for a writing step of the sparse attention.
+  When writing, the weights are multiplied two at a time in fp16 and summed in fp32. They fetch each row of weights ahead, because on a P100 weights outside the
   4 MB L2 otherwise stream at only about 76 GB/s. Longer chunks group the experts in VRAM by expert and multiply in
   fp16. Experts in RAM that are not in a slot are first copied there, each once a chunk
   and in pieces if they do not all fit. Without slots, more than 64 tokens take one product per expert, read from RAM.
+- The first start after an update can take 8 minutes longer, while the changed kernels compile. The result is cached.
+- `--chunked-prefill-size 2048` with 96 slots and 0.96 read 8-11% faster and wrote 2-8% slower.
+- The GDP layers' convolution windows are stored in fp16 on Pascal. With `SGLANG_MAMBA_CONV_DTYPE=bfloat16` the merged
+  GDP step does not run.
 - No MTP drafting or PD disaggregation; HiCache is not tested with this model.
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
@@ -232,10 +271,35 @@ tower stay in pinned RAM and are copied to the cards one at a time while an imag
 VRAM. Pass `--mm-preprocessing-device cpu`. The tower is checked on a CPU against Mistral's reference encoder with small
 random weights (`test/registered/unit/models/test_nemochonk_vl.py`).
 
-On two P100s, with layers `14,15,17,19,22,24,29,30` in RAM and 128 slots, five of five questions about pictures were
-answered correctly, and the text in 21 of 21 simple drawings was read (one answer had a long dash for a hyphen). The
-first token takes about 9-13 s for normal pictures and 22 s for one of 3000x2000; writing runs at 40-42 tok/s. VRAM
-peaks at 16,197 MiB a card, and 14 GB of RAM is pinned.
+With pictures, keep layers `14,15,17,19,22,24,29,30` in RAM: with six layers there, text alone already comes within
+about 90 MiB of the limit (not tried with pictures). Measured on two P100s with those eight layers, 128 slots and `--mem-fraction-static 0.97`, one chat at a time:
+
+| | 8k context | 16k context, `--max-total-tokens 24576` |
+|---|---|---|
+| First token, 3000x2000 picture | 11.0 s | 46.8 s with 12,000 tokens of text |
+| First token, 3,438 tokens of text | 9.5 s | not measured |
+| Writing | 48-55 tok/s | not measured |
+| Peak VRAM a card | 16,217 MiB | 16,255 MiB |
+| Lowest free VRAM | 54 MiB | 16 MiB |
+
+At 8k, five of five questions about pictures were answered correctly, and the text in 21 of 21 simple drawings was read
+(one answer had a long dash for a hyphen). The log can show out-of-memory warnings, more of them at 16k; the server
+recovered from all of them and no request failed. Do not run several picture chats at once with the 16k settings: that is
+not tested, and almost no VRAM is left. About 14 GB of RAM is pinned.
+
+Several pictures at once with the 8k settings, all answers right. Separate chats wait for each other:
+
+| | One message, all done | As separate chats, first word of the first / last | All done |
+|---|---|---|---|
+| 2 pictures | 7.7 s | 6.0 / 10.5 s | 11.6 s |
+| 4 pictures | 14.1 s | 3.4 / 17.7 s | 19.4 s |
+| 8 pictures | 26.8 s | 3.5 / 36.1 s | 37.3 s |
+| 2 of 3000x2000 | 23.4 s | 11.2 / 23.4 s | 24.5 s |
+| 3 of 3000x2000 | 36.8 s | not measured | not measured |
+| 4 of 3000x2000 | not measured | 11.4 / 48.1 s | 49.2 s |
+
+With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
+context: the server refuses the request with a clear error and goes on.
 
 ## Chat history in RAM and on disk (HiCache)
 

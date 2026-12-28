@@ -92,6 +92,14 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.gdp_step",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.gdp_step_pascal:gdp_step",
+        capabilities=CUDA_ONLY,
+    )
+)
 for _fn in ("qsa_mtp_capture", "qsa_mtp_lookup"):
     _register_op(
         f"attention.{_fn}",

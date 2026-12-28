@@ -1,8 +1,9 @@
-"""ROCm-compatible top-k / top-p probability renormalization fallbacks."""
+"""Top-k / top-p probability renormalization where FlashInfer does not run: ROCm
+and Pascal."""
 
 from __future__ import annotations
 
-from typing import Union
+from typing import Optional, Union
 
 import torch
 import triton
@@ -280,13 +281,16 @@ def top_p_renorm_probs_triton(
 
 
 def top_k_renorm_probs_triton(
-    probs: torch.Tensor, top_k: Union[torch.Tensor, int]
+    probs: torch.Tensor,
+    top_k: Union[torch.Tensor, int],
+    sort_rows: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply exact top-k thresholding and renormalize each probability row.
 
     Sorting uses PyTorch's device kernels because a vocabulary-sized in-register
     Triton sort does not scale to 100K+ vocabularies. Triton performs the
-    bandwidth-heavy masking, partial reduction, and normalization.
+    bandwidth-heavy masking, partial reduction, and normalization. ``sort_rows``
+    caps the rows sorted at once, for GPUs with little free memory.
     """
     probs_fp32 = _prepare_probs(probs)
     batch_size, vocab_size = probs_fp32.shape
@@ -309,9 +313,14 @@ def top_k_renorm_probs_triton(
 
     # Match FlashInfer's threshold semantics: sort descending, keep the k highest
     # probabilities, and retain all ties at the pivot.
-    sorted_probs = torch.sort(probs_fp32, dim=-1, descending=True).values
-    cutoff = (top_ks - 1).clamp_(min=0, max=vocab_size - 1)
-    pivots = sorted_probs.gather(1, cutoff.unsqueeze(1)).squeeze(1).contiguous()
+    cutoff = (top_ks - 1).clamp_(min=0, max=vocab_size - 1).unsqueeze(1)
+    step = sort_rows or batch_size
+    pivots = torch.cat(
+        [
+            torch.sort(rows, dim=-1, descending=True).values.gather(1, cut)
+            for rows, cut in zip(probs_fp32.split(step), cutoff.split(step))
+        ]
+    ).squeeze(1)
 
     return _renorm_from_pivots(probs_fp32, pivots)
 

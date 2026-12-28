@@ -27,8 +27,10 @@ they are plain weights here.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, List, Optional
 
+import torch
 from transformers import PixtralVisionConfig
 from transformers.configuration_utils import PretrainedConfig
 
@@ -36,7 +38,9 @@ from sglang.srt.configs.linear_attn_model_registry import (
     LinearAttnModelSpec,
     register_linear_attn_model,
 )
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.configs.nemotron_shortcut import NemotronShortcutLayout
+from sglang.srt.environ import envs
 
 MODEL_TYPE = "nemochonk"
 ARCH = "NemoChonkForCausalLM"
@@ -256,6 +260,17 @@ class NemoChonkLayout(NemotronShortcutLayout):
         self.full_attention_layer_ids = [
             i for i, t in enumerate(config.layer_types) if t == "full_attention"
         ]
+
+    @property
+    def mamba2_cache_params(self) -> Mamba2CacheParams:
+        """The conv windows hold raw projections. Pascal runs in FP16 only: BF16 windows would round them,
+        and the merged decode step (srt/pascal/merged_steps.py) reads FP16."""
+        from sglang.srt.pascal import is_pascal
+
+        params = super().mamba2_cache_params
+        if not is_pascal() or envs.SGLANG_MAMBA_CONV_DTYPE.is_set():
+            return params
+        return replace(params, dtype=replace(params.dtype, conv=torch.float16))
 
 
 register_linear_attn_model(
