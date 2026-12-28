@@ -177,7 +177,8 @@ SGLANG_PASCAL_HX_STAGE=0 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_LEVEL=PHB python -m sg
   --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 \
   --mem-fraction-static 0.97 --chunked-prefill-size 1024 --max-mamba-cache-size 10 \
-  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral
+  --max-running-requests 1 --context-length 8192 --max-total-tokens 16384 --reasoning-parser mistral \
+  --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
 ```
 
 Measured on two P100s with `NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0` (that PC cannot use direct card-to-card copies),
@@ -205,6 +206,10 @@ For several chats or a 16k context, keep more layers in RAM:
 
 Notes:
 
+- The last two flags make follow-up questions quick: after a 5,048-token document they had their first word in 0.4-0.8 s
+  instead of about 12.5 s. At the default level 2 only the state near the end of an answer is kept. The model's thinking
+  is not sent back, so the next turn often cannot use that state and reads everything again. Writing speed and VRAM did
+  not change. There are 10 states in all, so switching between several long chats still means reading some again.
 - The late layers reuse few experts within a chat: about 95% of their routes found the expert in a slot. The early
   ones (3 to 9) reuse far fewer.
 - The token pool of the first setup ended at 8,934 tokens, whatever `--max-total-tokens` says: room for one full-length
