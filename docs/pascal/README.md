@@ -135,30 +135,37 @@ SGLANG_PASCAL_HX_STAGE=0 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_LEVEL=PHB python -m sg
 ```
 
 Measured on two P100s with `NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0` (that PC cannot use direct card-to-card copies),
-one chat, 256 tokens written, nothing cached, two runs each:
+one chat, a different real document each time, 256 tokens written, nothing cached, two runs each:
 
-| MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
-|---|---|---|---|---|
-| 22, 24, 29, 30, 32, 33 (above) | 128 | 51.1-52.4 | 73-77 / 344-346 / 328-340 | 16,037 MiB |
+| Prompt | First word | Reading | Writing after it |
+|---|---|---|---|
+| 1,000 tokens | 2.4 s | 415-417 tok/s | 48.5-50.3 tok/s |
+| 4,000 tokens | 9.2-9.6 s | 416-434 tok/s | 44.4-47.8 tok/s |
+| 7,500 tokens | 17.6-18.1 s | 415-426 tok/s | 46.9-48.7 tok/s |
 
-The first word of a 100-token prompt takes 1.3-1.4 s, of a 4,000-token one 11.6 s. With
-`SGLANG_PASCAL_MERGED_STEPS=0`, which turns the merged kernels below off (measured on an earlier commit):
+Peak VRAM is 16,181 MiB a card, which leaves 88 MiB, and at least 8 GB of a 31 GB PC's RAM stayed free. Twenty documents
+of 3,000 to 5,800 tokens read at about 390 tok/s, against about 100 with `SGLANG_PASCAL_MERGED_STEPS=0` on an earlier
+commit, which turns the merged kernels below off; all 80 answers were right with both. Time reading with real text:
+prompts made of a few repeated words route to few experts.
 
-| MoE layers in RAM | Slots | Writing (tok/s) | Reading 100 / 4,000 / 7,500 tokens (tok/s) | Peak VRAM a card |
-|---|---|---|---|---|
-| 22, 24, 29, 30, 32, 33 (above) | 128 | 27.8-28.7 | 43-45 / 235-243 / 225-235 | 16,153 MiB |
-| 14, 15, 17, 19, 22, 24, 29, 30 | 128 | 27.8-28.6 | 40-41 / 224 / 212-216 | 15,261 MiB |
-| 3-5, 7-9 | none | 16.7 | 38 / 187-188 / 178 | 15,901 MiB |
+For several chats or a 16k context, keep more layers in RAM:
+`SGLANG_PASCAL_HOST_EXPERTS="14,15,17,19,22,24,29,30"`, `--max-running-requests 4 --max-mamba-cache-size 20
+--context-length 16384 --max-total-tokens 24576`. Each chat needs 5 state slots, so with 10 only two run at once.
+
+- One chat writes 51-52 tok/s, four write 73-74 in total. Four prompts of 1,980 tokens sent together all had their first
+  word after 18.7 s.
+- The peak is 15,463 MiB a card, but only 3.6 GB of the 31 GB PC's RAM stayed free.
+
+Notes:
 
 - The late layers reuse few experts within a chat: about 95% of their routes found the expert in a slot. The early
   ones (3 to 9) reuse far fewer.
-- The first setup peaks close to 16 GB. Its token pool ended at 8,934 tokens, whatever `--max-total-tokens` says: room for
-  one full-length chat. With `--context-length 16384` and state slots for more chats the pool fell to 3,385 tokens, and
-  a 4,000-token prompt was refused. For more chats or a longer context, start from the second setup (not measured).
-- Accuracy: 97 of the first 100 GSM8K questions with the merged kernels, 98 without, both before the attention and
-  long-prompt kernels were added (sgl-eval 0.1.3, temperature 1.0,
-  top-p 1.0, min-p 0.005, reasoning effort high, up to 7,000 tokens; none was cut off).
-- Tool calls need `--tool-call-parser mistral` as well; two were checked and came out right. Not measured: four chats at once and contexts above 8k.
+- The token pool of the first setup ended at 8,934 tokens, whatever `--max-total-tokens` says: room for one full-length
+  chat. It is about 87 MiB, so a lower `--mem-fraction-static` leaves no room for it unless `SGLANG_PASCAL_EXPERT_SLOTS`
+  goes down too (a slot is about 6.3 MiB a card over the six layers).
+- Accuracy: 98 of the first 100 GSM8K questions (sgl-eval 0.1.3, temperature 1.0, top-p 1.0, min-p 0.005, reasoning
+  effort high, up to 7,000 tokens; none was cut off). Without the merged kernels it was 98 too.
+- Tool calls need `--tool-call-parser mistral` as well; two were checked and came out right.
 - The config and the tokenizer come from the GGUF. The Triton attention and expert backends are the defaults.
 - The model always thinks first: its template takes `reasoning_effort` low, high (the default) or max, not none.
 - `--tp` is 1 or 2, without data, expert or pipeline parallelism.
@@ -168,7 +175,8 @@ The first word of a 100-token prompt takes 1.3-1.4 s, of a 4,000-token one 11.6 
   read and write of the residual streams, for the router, and for the routed experts of up to 128 tokens; three for a
   writing step of the sparse attention. They fetch each row of weights ahead, because on a P100 weights outside the
   4 MB L2 otherwise stream at only about 76 GB/s. Longer chunks group the experts in VRAM by expert and multiply in
-  fp16. Experts read straight from RAM for more than 64 tokens take one product per expert.
+  fp16. Experts in RAM that are not in a slot are first copied there, each once a chunk
+  and in pieces if they do not all fit. Without slots, more than 64 tokens take one product per expert, read from RAM.
 - No MTP drafting, HiCache or PD disaggregation.
 
 ## Neo kernels (optional, faster)
