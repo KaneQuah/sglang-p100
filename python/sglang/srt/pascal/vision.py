@@ -72,7 +72,7 @@ def _groups(grid_thw: List[List[int]], max_patches: int) -> Iterator[List[List[i
     for frames, height, width in grid_thw:
         size = height * width
         while frames:
-            fit = min(frames, room // size)
+            fit = min(frames, max(room, 0) // size)  # a frame may exceed the limit
             if not fit and not group:
                 fit = 1
             if fit:

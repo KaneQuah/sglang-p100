@@ -53,6 +53,14 @@ class TestPascalVision(CustomTestCase):
         vision.encode_in_groups(tower, torch.randn(132, 3), grid, 32)
         self.assertEqual(tower.patches, [4, 64, 64])
 
+    def test_a_frame_may_follow_one_above_the_limit(self):
+        grid = torch.tensor([[1, 8, 8], [1, 4, 4]])
+        pixels = torch.randn(80, 3)
+        tower = _Tower()
+        result = vision.encode_in_groups(tower, pixels, grid, 32)
+        self.assertEqual(tower.patches, [64, 16])
+        self.assertTrue(torch.equal(result, _Tower()(pixels, grid)))
+
     def test_weights_come_from_ram_for_one_forward(self):
         block = nn.Linear(3, 3)
         inputs = torch.randn(2, 3)
