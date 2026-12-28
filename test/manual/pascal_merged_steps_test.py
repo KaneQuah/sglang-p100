@@ -27,17 +27,16 @@ from sglang.srt.models.nemotron_shortcut import clamped_relu2
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels
 
 COLD_BYTES = 64 << 20
-FP16_SCALE = torch.tensor([0.01], dtype=torch.float16).view(torch.uint8)
 
 
-def make_weight(qtype: int, rows: int, cols: int) -> torch.Tensor:
+def make_weight(qtype: int, rows: int, cols: int, scale: float = 0.01) -> torch.Tensor:
     if qtype == 1:
         return torch.randn(rows, cols, device="cuda", dtype=torch.float16)
     size = mv.ROW_BYTES[qtype]
     w = torch.randint(
         0, 256, (rows, cols // 256, size), dtype=torch.uint8, device="cuda"
     )
-    scale = FP16_SCALE.cuda()
+    scale = torch.tensor([scale], dtype=torch.float16, device="cuda").view(torch.uint8)
     if qtype == 20:  # a scale in each 18 bytes
         w = w.view(rows, -1, 18)
     if qtype == 29:  # the scale is in the top nibbles of four shorts
@@ -371,6 +370,30 @@ def check_experts_prefill() -> None:
             )
 
 
+def check_experts_prefill_range() -> None:
+    """Activations as large as NemoChonk's on real text: up to 16.2, at most 3.5 RMS a chunk."""
+    from sglang.kernels.ops.moe.gguf_l8_relu2_moe import gguf_l8_relu2_moe
+    from sglang.kernels.ops.moe.gguf_relu2_moe_prefill import gguf_relu2_moe_prefill
+
+    tokens = 1024
+    w1 = make_weight(21, 512 * 2048, 768, 0.001).view(512, 2048, -1)
+    w2 = make_weight(18, 512 * 768, 2048, 0.001).view(512, 768, -1)
+    x = (torch.randn(tokens, 768, device="cuda") * 3.5).clamp(-16.2, 16.2).half()
+    x[::7, 5] = 16.2
+    ids = torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
+    weights = torch.rand(tokens, 10, device="cuda") / 10
+    outs = [
+        fn(x, w1, w2, weights, ids, 21, 18, 100.0, torch.empty_like(x)).float()
+        for fn in (gguf_relu2_moe_prefill, gguf_l8_relu2_moe)
+    ]
+    error = float((outs[0] - outs[1]).norm() / outs[1].norm())
+    top = float(outs[1].abs().max())
+    assert outs[0].isfinite().all() and top > 100 and error < 5e-3, (error, top)
+    print(
+        f"grouped experts, inputs up to 16.2, outputs up to {top:.0f}: off {error:.1e}"
+    )
+
+
 def check_experts_in_ram() -> None:
     """Experts in pinned RAM: through 128 VRAM slots in pieces, and read in place."""
     from sglang.srt.pascal import host_experts
@@ -547,6 +570,7 @@ if __name__ == "__main__":
     torch.manual_seed(0)
     check_experts()
     check_experts_prefill()
+    check_experts_prefill_range()
     check_experts_in_ram()
     check_group()
     check_streams()
