@@ -122,6 +122,24 @@ def apply_rotary_pos_emb_native_eager(
     return q_embed, k_embed
 
 
+def apply_rotary_pos_emb_native_chunked(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rows: int = 2048,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``apply_rotary_pos_emb_native_eager`` over a few rows at a time, in place.
+    The float32 intermediates of a large image take several times the memory of
+    ``q`` and ``k`` themselves."""
+    for start in range(0, q.shape[0], rows):
+        part = slice(start, start + rows)
+        q[part], k[part] = apply_rotary_pos_emb_native_eager(
+            q[part], k[part], cos[part], sin[part]
+        )
+    return q, k
+
+
 @torch.compile(dynamic=True, backend=get_compiler_backend())
 def apply_rotary_pos_emb_native(
     q: torch.Tensor,

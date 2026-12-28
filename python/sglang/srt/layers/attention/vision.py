@@ -106,8 +106,12 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
-from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
+from sglang.srt.layers.rotary_embedding.utils import (
+    apply_rotary_pos_emb_native_chunked,
+    apply_rotary_pos_emb_native_eager,
+)
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.pascal import is_pascal
 
 _use_aiter = use_aiter()
 
@@ -1620,6 +1624,7 @@ class VisionAttention(nn.Module):
         Platform defaults:
         - CUDA (Hopper SM90): "fa3"
         - CUDA (Blackwell SM100/SM103/SM120/SM121): "fa4"
+        - CUDA (Pascal): "sdpa"
         - CUDA (other): "triton_attn"
         - Ascend NPU: "ascend_attn"
         - Other platforms: device-specific optimized backend or "sdpa"
@@ -1638,7 +1643,9 @@ class VisionAttention(nn.Module):
             backend = passed_backend
         elif is_cuda():
             major, _ = get_device_capability()
-            if major == 9:
+            if is_pascal():
+                backend = "sdpa"
+            elif major == 9:
                 backend = "fa3"
             elif major in (10, 12):
                 # SM120/SM121 use SGLang's architecture-owned fa4_sm120 kernels.
@@ -1835,11 +1842,13 @@ class VisionAttention(nn.Module):
             # CPU-to-CUDA copy. The eager version is captured as part of the
             # graph, so its pointwise work is still replayed without launch
             # overhead.
-            rotary_fn = (
-                apply_rotary_pos_emb_native_eager
-                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                else apply_rotary_pos_emb
-            )
+            if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
+                rotary_fn = apply_rotary_pos_emb_native_eager
+            elif is_pascal():
+                # q and k are this call's own contiguous copies.
+                rotary_fn = apply_rotary_pos_emb_native_chunked
+            else:
+                rotary_fn = apply_rotary_pos_emb
             q, k = rotary_fn(q, k, cos, sin)
             q = q.view(original_q_shape)
             k = k.view(original_k_shape)

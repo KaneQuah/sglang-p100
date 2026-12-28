@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.vision import (
     FLASHINFER_WORKSPACE_SIZE_BYTES,
     VisionAttention,
     VisionAttentionMetadata,
+    VisionSdpaAttention,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -88,6 +89,13 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
+from sglang.srt.pascal import is_pascal
+from sglang.srt.pascal.vision import (
+    encode_in_groups,
+    keep_stream_in_fp32,
+    read_in_fp32,
+    stream_from_host,
+)
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
 
@@ -975,7 +983,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
 
         # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
         actual_seq_lengths_cpu = None
-        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+        if isinstance(self.blocks[0].attn.qkv_backend, VisionSdpaAttention):
             actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
@@ -1329,6 +1337,15 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 prefix=add_prefix("model.visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
+            if is_pascal():
+                if self.visual.dtype == torch.float16:
+                    keep_stream_in_fp32(self.visual.blocks, ("norm1", "norm2"))
+                    for merger in (
+                        self.visual.merger,
+                        *self.visual.deepstack_merger_list,
+                    ):
+                        read_in_fp32(merger.norm)
+                stream_from_host(self.visual.blocks)
 
         # TODO: make it more elegant
         if language_model_cls is Qwen3LLMModel:
@@ -1471,7 +1488,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             items, range(len(items)), preserve_for_reprefill=True
         )
         assert pixel_values.dim() == 2, pixel_values.dim()
-        visual_features = self.visual(pixel_values, grid_thw=grid_thw)
+        if is_pascal():
+            visual_features = encode_in_groups(self.visual, pixel_values, grid_thw)
+        else:
+            visual_features = self.visual(pixel_values, grid_thw=grid_thw)
         if borrowed_items:
             self._offload_packed_visual_inputs(
                 pixel_values, borrowed_items, packed_ready

@@ -6,9 +6,11 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.speculative.lookup_drafter import LookupDrafter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,6 +46,26 @@ class TestLookupWidthTpSync(CustomTestCase):
     def test_one_card_has_no_group(self):
         d = LookupDrafter(2, 64, 8, "cpu", tp_group=SimpleNamespace(world_size=1))
         self.assertIsNone(d.tp_group)
+
+
+class TestLookupHistory(CustomTestCase):
+    def test_media_placeholders_are_not_kept(self):
+        media = MM_PAD_SHIFT_VALUE + (1 << 61)
+        prompt = [5, media, media, 7, 8, media, 9]
+        req = SimpleNamespace(rid="a", origin_input_ids=prompt, output_ids=[])
+        for cached in (0, 4):
+            d = LookupDrafter(2, 16, 8, "cpu")
+            batch = SimpleNamespace(
+                reqs=[req],
+                req_pool_indices=torch.tensor([1]),
+                req_pool_indices_cpu=torch.tensor([1]),
+                prefix_lens=[cached],
+                extend_lens=[len(prompt) - cached],
+                input_ids=torch.tensor(prompt[cached:]),
+                seq_lens=torch.tensor([len(prompt)]),
+            )
+            d.on_prefill(batch, torch.tensor([3]))
+            self.assertEqual(d.hist[1, :8].tolist(), [5, 0, 0, 7, 8, 0, 9, 3])
 
 
 if __name__ == "__main__":

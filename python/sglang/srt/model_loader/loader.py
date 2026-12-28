@@ -13,6 +13,7 @@ import fnmatch
 import gc
 import glob
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -3455,6 +3456,11 @@ class GGUFModelLoader(BaseModelLoader):
             transform = GGUF_WEIGHT_TRANSFORMS.get(model_config.hf_config.model_type)
             if transform is not None:
                 weights = transform(model_config.hf_config, weights)
+            from sglang.srt.model_loader.mmproj_gguf import mmproj_weights
+
+            vision_weights = mmproj_weights(local_model_path, model_config.hf_config)
+            if vision_weights is not None:
+                weights = itertools.chain(weights, vision_weights)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
             quant_config = None

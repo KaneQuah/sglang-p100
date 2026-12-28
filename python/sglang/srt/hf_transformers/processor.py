@@ -22,6 +22,7 @@ from transformers import (
     AutoProcessor,
     AutoTokenizer,
     PreTrainedTokenizerBase,
+    Qwen3VLProcessor,
 )
 from transformers.utils import cached_file
 
@@ -35,10 +36,12 @@ from .common import (
     _override_v_head_dim_if_zero,
     _resolve_local_or_cached_file,
     attach_additional_stop_token_ids,
+    check_gguf_file,
     download_from_hf,
     get_tokenizer_from_processor,
     resolve_runai_obj_uri,
 )
+from .gguf_native import build_gguf_config, has_native_gguf_support
 from .mistral_utils import (
     is_mistral_common_tokenizer,
     is_mistral_model,
@@ -356,6 +359,18 @@ def _load_fastokens_processor_over_repaired_backend(tokenizer_name, *args, **kwa
     return processor
 
 
+def _native_gguf_vision_config(gguf_path: str):
+    """The config of a GGUF that has a Pixtral mmproj next to it and carries its
+    own config and tokenizer, so that no processor files exist. Else None."""
+    if not has_native_gguf_support(gguf_path):
+        return None
+    config = build_gguf_config(gguf_path)
+    vision_config = getattr(config, "vision_config", None)
+    if getattr(vision_config, "model_type", None) != "pixtral":
+        return None
+    return config
+
+
 def _get_processor(
     tokenizer_name: str,
     *args,
@@ -377,7 +392,24 @@ def _get_processor(
     image_processor_backend = _normalize_image_processor_backend(
         image_processor_backend, use_fast
     )
+    if model_name is not None and check_gguf_file(model_name):
+        config = _native_gguf_vision_config(model_name)
+        if config is not None:
+            tokenizer = get_tokenizer(
+                tokenizer_name,
+                *args,
+                tokenizer_mode=tokenizer_mode,
+                trust_remote_code=trust_remote_code,
+                tokenizer_revision=revision,
+                tokenizer_backend=tokenizer_backend,
+            )
+            return wrap_as_pixtral(tokenizer, config)
+    if check_gguf_file(tokenizer_name):
+        tokenizer_name = str(Path(tokenizer_name).parent)
     tokenizer_name = resolve_runai_obj_uri(tokenizer_name)
+    if model_name is not None and check_gguf_file(model_name):
+        # The config.json, if any, is next to the .gguf.
+        model_name = str(Path(model_name).parent)
     if model_name is not None:
         model_name = resolve_runai_obj_uri(model_name)
 
@@ -461,6 +493,12 @@ def _get_processor(
                     trust_remote_code=trust_remote_code,
                     revision=revision,
                     **kwargs,
+                )
+            elif config.model_type == "qwen4_exp" and not trust_remote_code:
+                # The repository's own Qwen4VLProcessor is remote code; its image
+                # and video preprocessing is Qwen3-VL's.
+                processor = Qwen3VLProcessor.from_pretrained(
+                    tokenizer_name, *args, revision=revision, **kwargs
                 )
             else:
                 processor = AutoProcessor.from_pretrained(

@@ -14,7 +14,10 @@ from sglang.srt.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from sglang.srt.layers.attention import vision
-from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
+from sglang.srt.layers.rotary_embedding.utils import (
+    apply_rotary_pos_emb_native_chunked,
+    apply_rotary_pos_emb_native_eager,
+)
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
@@ -251,6 +254,15 @@ def test_eager_rotary_matches_the_shared_eager_rotary(cos_dtype):
 
     for actual_tensor, expected_tensor in zip(actual, expected):
         assert torch.equal(actual_tensor, expected_tensor)
+
+
+def test_chunked_rotary_gives_the_same_bits():
+    q, k = torch.randn(2, 11, NUM_HEADS, 8, dtype=torch.float16)
+    cos, sin = torch.rand(2, 11, 8)
+    expected = apply_rotary_pos_emb_native_eager(q, k, cos, sin)
+    result = apply_rotary_pos_emb_native_chunked(q.clone(), k.clone(), cos, sin, rows=4)
+    for part, whole in zip(result, expected):
+        assert torch.equal(part, whole)
 
 
 if __name__ == "__main__":

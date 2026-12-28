@@ -6,7 +6,7 @@ blobfile==3.0.0
 build
 compressed-tensors==0.18.0
 datasets
-decord2 ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'armv7l')
+decord2
 distro
 easydict
 einops

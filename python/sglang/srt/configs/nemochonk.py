@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional
 
+from transformers import PixtralVisionConfig
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.linear_attn_model_registry import (
@@ -39,6 +40,8 @@ from sglang.srt.configs.nemotron_shortcut import NemotronShortcutLayout
 
 MODEL_TYPE = "nemochonk"
 ARCH = "NemoChonkForCausalLM"
+VISION_ARCH = "NemoChonkForConditionalGeneration"
+_IMAGE_TOKEN = "[IMG]"
 _GGUF_ARCH = "nemochonk"
 
 # Constants of the architecture that the GGUF does not carry; llama.cpp
@@ -126,7 +129,32 @@ class NemoChonkConfig(PretrainedConfig):
     def from_gguf(cls, gguf_path: str) -> NemoChonkConfig:
         import gguf
 
-        return cls(**config_kwargs_from_metadata(_metadata(gguf.GGUFReader(gguf_path))))
+        reader = gguf.GGUFReader(gguf_path)
+        config = cls(**config_kwargs_from_metadata(_metadata(reader)))
+        config.add_vision(gguf_path, reader)
+        return config
+
+    def add_vision(self, gguf_path: str, reader: Any) -> None:
+        """Describe the vision tower in the mmproj file next to the model, if any."""
+        from sglang.srt.model_loader.mmproj_gguf import (
+            PIXTRAL,
+            find_mmproj,
+            mmproj_vision_config,
+        )
+
+        mmproj = find_mmproj(gguf_path)
+        if mmproj is None:
+            return
+        vision = PixtralVisionConfig(**mmproj_vision_config(mmproj, PIXTRAL))
+        if vision.projection_dim != self.hidden_size:
+            raise ValueError(
+                f"{mmproj} projects images to {vision.projection_dim} features, "
+                f"but the model takes {self.hidden_size}."
+            )
+        self.vision_config = vision
+        self.architectures = [VISION_ARCH]
+        tokens = reader.fields["tokenizer.ggml.tokens"]
+        self.image_token_index = tokens.contents().index(_IMAGE_TOKEN)
 
 
 def _metadata(reader: Any) -> dict[str, Any]:
@@ -237,7 +265,7 @@ register_linear_attn_model(
         backend_class_name=(
             "sglang.srt.layers.attention.linear.gdp_triton_backend.TritonGDPAttnBackend"
         ),
-        arch_names=[ARCH],
+        arch_names=[ARCH, VISION_ARCH],
         uses_mamba_radix_cache=True,
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,

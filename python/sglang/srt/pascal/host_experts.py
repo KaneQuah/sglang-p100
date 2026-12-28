@@ -24,6 +24,7 @@ from functools import lru_cache
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.paged_experts.store import pinned_host
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,9 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     tensor aliasing it. The pinned buffer is kept alive on the returned tensor."""
     global _hosted_bytes
     t = t.contiguous()
-    host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    # Exact size: torch's pinned allocator rounds up to a power of two, which cost
+    # several GB of RAM over the expert layers.
+    host = pinned_host(t.shape, t.dtype)
     host.copy_(t)
     dev = torch.device("cuda", torch.cuda.current_device())
     view = torch.as_tensor(

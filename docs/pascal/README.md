@@ -68,6 +68,33 @@ cards on CPU root ports. `SGLANG_QWEN4_GGUF_HOST_EMBED=1` keeps the IQ4_NL
 token table in pinned host RAM too (UVA gather): KV grows from 48.5k to 96.6k
 tokens at the same speed.
 
+#### Images and video
+
+llama.cpp keeps Qwen4's vision tower in a separate file (`mmproj-*.gguf`, about 0.9 GB). Put one next to the model's
+`.gguf` and leave out `--language-model-only`. The model's `config.json`, `preprocessor_config.json` and
+`video_preprocessor_config.json` must be there too. F16, BF16 and quantized files all load, as fp16.
+
+- Without an mmproj file the server is text-only. With several it stops and asks for one.
+- `--language-model-only` still turns vision off when the file is there.
+- On a P100 the blocks of the tower stay in pinned RAM and are copied to the cards one at a time while an image is
+  read, so that the text model keeps the VRAM. `--mm-enable-dp-encoder` runs out of memory on two 16 GB cards.
+- Pass `--mm-preprocessing-device cpu`: the cards have no room for it.
+- Larger media are scaled down to 2,048 tokens an image and 8,192 a video (one token covers 32x32 pixels). Set
+  other limits with `--mm-process-config`; the tower's time grows with the square of an image's size.
+- Video needs `decord2` (in `requirements-pascal.txt`).
+
+Measured on two P100s with UD-Q4_K_XL:
+
+| Input | First token |
+|---|---|
+| One picture, about 400 tokens | 1.0-1.5 s |
+| Two pictures | 1.5 s |
+| 3000x2000 picture, scaled to the limit | 3.7 s |
+| Short mp4 | 2.6-2.8 s |
+
+Text is as fast as without a tower (125-144 tok/s writing). VRAM peaks at about 16,265 MiB a card. On 21 simple drawings
+with text and two questions each, 42 of 42 answers held the right text, as in llama.cpp with the same files.
+
 ### Older model families
 
 These GGUF families load with the weights of the original checkpoint: checked on CPU with tiny random
@@ -138,7 +165,7 @@ take; 2 steps (24 rows) drop 8-agent throughput from 65 to 48 tok/s.
 
 ### NemoChonk (Mistral 5 Nano, 95B-A7B)
 
-Text only, from a llama.cpp GGUF whose tensors use the legacy, K-quant or IQ types. MXFP4 tensors (the Q3_K_XL file)
+Text, and images with an mmproj file (below), from a llama.cpp GGUF whose tensors use the legacy, K-quant or IQ types. MXFP4 tensors (the Q3_K_XL file)
 are not supported. The model's maths are checked on a CPU against a transcription of llama.cpp's graph
 (`test/registered/unit/models/test_nemochonk.py`), and the real file has run on two P100s (below).
 
@@ -197,6 +224,17 @@ Notes:
   fp16. Experts in RAM that are not in a slot are first copied there, each once a chunk
   and in pieces if they do not all fit. Without slots, more than 64 tokens take one product per expert, read from RAM.
 - No MTP drafting, HiCache or PD disaggregation.
+
+For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
+needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
+tower stay in pinned RAM and are copied to the cards one at a time while an image is read, so that the experts keep the
+VRAM. Pass `--mm-preprocessing-device cpu`. The tower is checked on a CPU against Mistral's reference encoder with small
+random weights (`test/registered/unit/models/test_nemochonk_vl.py`).
+
+On two P100s, with layers `14,15,17,19,22,24,29,30` in RAM and 128 slots, five of five questions about pictures were
+answered correctly, and the text in 21 of 21 simple drawings was read (one answer had a long dash for a hyphen). The
+first token takes about 9-13 s for normal pictures and 22 s for one of 3000x2000; writing runs at 40-42 tok/s. VRAM
+peaks at 16,197 MiB a card, and 14 GB of RAM is pinned.
 
 ## Neo kernels (optional, faster)
 
