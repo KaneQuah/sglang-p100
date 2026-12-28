@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-# Bound on the logits of a prompt that are held at once: 128 rows of 8 heads at 8,192 keys.
-_EXTEND_LOGIT_BYTES = 32 << 20
+# Bound on the logits of a prompt that are held at once: 32 rows of 8 heads at 8,192 keys.
+_EXTEND_LOGIT_BYTES = 8 << 20
 # Bound on the index keys one decode step gathers at once.
 _DECODE_KEY_BYTES = 128 << 20
 
