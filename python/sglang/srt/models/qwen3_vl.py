@@ -90,7 +90,12 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.pascal import is_pascal
-from sglang.srt.pascal.vision import encode_in_groups, stream_from_host
+from sglang.srt.pascal.vision import (
+    encode_in_groups,
+    keep_stream_in_fp32,
+    read_in_fp32,
+    stream_from_host,
+)
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
 
@@ -1333,6 +1338,13 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 use_data_parallel=self.use_data_parallel,
             )
             if is_pascal():
+                if self.visual.dtype == torch.float16:
+                    keep_stream_in_fp32(self.visual.blocks, ("norm1", "norm2"))
+                    for merger in (
+                        self.visual.merger,
+                        *self.visual.deepstack_merger_list,
+                    ):
+                        read_in_fp32(merger.norm)
                 stream_from_host(self.visual.blocks)
 
         # TODO: make it more elegant

@@ -34,7 +34,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemochonk import NemoChonkForCausalLM
 from sglang.srt.models.pixtral import PatchMerger, PixtralVisionModel
 from sglang.srt.pascal import is_pascal
-from sglang.srt.pascal.vision import stream_from_host
+from sglang.srt.pascal.vision import keep_stream_in_fp32, stream_from_host
 from sglang.srt.layers.utils.common import add_prefix
 
 
@@ -60,10 +60,9 @@ class NemoChonkVision(nn.Module):
         self.adapter = _Adapter(config.hidden_size, text_size)
         if self.tower.dtype == torch.float16:
             # The last MLP reaches about 300,000, above the fp16 range.
-            last = self.tower.transformer.layers[-1].float()
-            last.register_forward_pre_hook(
-                lambda _, args: (args[0].float(), *args[1:])
-            )
+            layers = self.tower.transformer.layers
+            layers[-1].float()
+            keep_stream_in_fp32(layers, ("attention_norm", "ffn_norm"))
 
     def forward(self, pixels: torch.Tensor) -> torch.Tensor:
         height, width = pixels.shape[-2:]

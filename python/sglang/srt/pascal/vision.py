@@ -45,6 +45,26 @@ def _stream_block(block: nn.Module) -> None:
     block.register_forward_hook(restore, always_call=True)
 
 
+def keep_stream_in_fp32(blocks: Iterable[nn.Module], norms: Iterable[str]) -> None:
+    """Add up the outputs of fp16 blocks in fp32.
+
+    A few features of a vision tower grow to several hundred, where fp16 steps are 0.25
+    to 0.5, and every block rounds them again. ``norms`` names the norms at the entry of
+    a block's branches: they read the fp32 stream and hand the branch its own dtype. Call
+    this on an empty tower, before ``stream_from_host``."""
+    for block in blocks:
+        for name in norms:
+            read_in_fp32(getattr(block, name))
+        block.register_forward_pre_hook(lambda _, args: (args[0].float(), *args[1:]))
+
+
+def read_in_fp32(norm: nn.Module) -> None:
+    """Let ``norm`` take fp32 and return the dtype that it was built in."""
+    dtype = next(norm.parameters()).dtype
+    norm.float()
+    norm.register_forward_hook(lambda _, args, output: output.to(dtype))
+
+
 def _groups(grid_thw: List[List[int]], max_patches: int) -> Iterator[List[List[int]]]:
     """Split ``(frames, height, width)`` rows into lists of at most ``max_patches``
     patches. A frame is never split: its patches attend to each other."""

@@ -77,6 +77,35 @@ class TestPascalVision(CustomTestCase):
             block(torch.randn(2, 4))
         self.assertEqual(block.weight.data_ptr(), hosted[0].data_ptr())
 
+    def test_the_stream_of_fp16_blocks_keeps_small_steps(self):
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(4)
+                self.linear = nn.Linear(4, 4)
+
+            def forward(self, x):
+                return x + self.linear(self.norm(x))
+
+        blocks = nn.ModuleList([Block() for _ in range(8)]).half()
+        for block in blocks:
+            block.linear.weight.data.zero_()
+            block.linear.bias.data.fill_(0.1)
+        seen = []
+        for block in blocks:
+            block.linear.register_forward_pre_hook(
+                lambda _, args: seen.append(args[0].dtype)
+            )
+        start = torch.tensor([[700.0, 1.0, 2.0, 3.0]], dtype=torch.float16)
+        rounded = nn.Sequential(*blocks)(start)
+        self.assertEqual(rounded[0, 0].item(), 700.0)  # 0.1 is lost every time
+
+        vision.keep_stream_in_fp32(blocks, ("norm",))
+        result = nn.Sequential(*blocks)(start)
+        self.assertEqual(result.dtype, torch.float32)
+        torch.testing.assert_close(result, start.float() + 0.8, atol=1e-3, rtol=0)
+        self.assertEqual(set(seen), {torch.float16})
+
     def test_default_limits_yield_to_the_users(self):
         from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
