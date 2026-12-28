@@ -150,15 +150,30 @@ The 26B A4B experts are 704 wide, which is not a whole number of 256-value block
 kernels: the fused Pascal ones take SiLU only.
 
 Run on 2x P100 16GB (`--tp 2 --ep-size 1`, 8k context, about 950 tokens in and 256 out). The float16 rows are
-commit 1cad21dc, mean of 2 runs. The float32 rows are commit 9735eff8, before the faster Q8_0 kernels for these
+commit a1b0c43d, mean of 2 runs. The float32 rows are commit 9735eff8, before the faster Q8_0 kernels for these
 widths, mean of 3 runs:
 
 | Model | dtype | Write, 1 chat | Write, 4 chats total | Read, 1 chat | Peak memory a card | Right answers |
 |---|---|---|---|---|---|---|
+| Gemma 4 E4B Q8_0 | float16, `SGLANG_PASCAL_HOST_AR=1` | 81.0 tok/s | 148.8 tok/s | 1,099 tok/s | 14,429 MiB | 5 of 5 |
 | Gemma 4 E4B Q8_0 | float16 | 72.3 tok/s | 156.0 tok/s | 1,103 tok/s | 14,461 MiB | 5 of 5 |
 | Gemma 4 E4B Q8_0 | float32 | 42.1 tok/s | 67.6 tok/s | 694 tok/s | 15,549 MiB | 5 of 5 |
+| Gemma 4 26B A4B UD-Q4_K_XL | float16, `SGLANG_PASCAL_HOST_AR=1` | 79.3 tok/s | 152.7 tok/s | 636 tok/s | 14,433 MiB | 5 of 5 |
 | Gemma 4 26B A4B UD-Q4_K_XL | float16 | 70.3 tok/s | 145.1 tok/s | 625 tok/s | 14,507 MiB | 5 of 5 |
 | Gemma 4 26B A4B UD-Q4_K_XL | float32 | 41.9 tok/s | 75.3 tok/s | 336 tok/s | 16,141 MiB | 5 of 5 |
+
+These cards cannot copy to each other directly (`NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0`). There,
+`SGLANG_PASCAL_HOST_AR=1` sums the cards' results through shared host memory instead of NCCL, and writing with one
+chat is 12-13% faster with the same replies. E4B's total for four chats depends on how the server groups the four prompts:
+148.8 tok/s is with groups of 1 and 3 and 156.0 with 2 and 2; the unmeasured warm-ups had them the other way round
+(166.5 with the setting, 140.4 without). Not run with it: long prompts, other sizes.
+
+```bash
+NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 python -m sglang.launch_server \
+  --model-path gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf --load-format gguf --quantization gguf --dtype float16 \
+  --tp 2 --ep-size 1 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.85 \
+  --max-running-requests 8 --cuda-graph-max-bs-decode 8 --chunked-prefill-size 4096
+```
 
 On commit 9735eff8 (26B A4B in float16 with the `q8_gemm_half` row check added), all four also found a fact in a
 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
