@@ -185,11 +185,12 @@ one chat, a different real document each time, 256 tokens written, nothing cache
 
 | Prompt | First word | Reading | Writing after it |
 |---|---|---|---|
-| 1,000 tokens | 2.4 s | 415-417 tok/s | 48.5-50.3 tok/s |
-| 4,000 tokens | 9.2-9.6 s | 416-434 tok/s | 44.4-47.8 tok/s |
-| 7,500 tokens | 17.6-18.1 s | 415-426 tok/s | 46.9-48.7 tok/s |
+| 1,000 tokens | 2.4 s | 415-418 tok/s | 62-67 tok/s |
+| 4,000 tokens | 9.3-11.1 s | 362-432 tok/s | 57-62 tok/s |
+| 7,500 tokens | 17.8-18.2 s | 412-422 tok/s | 61-64 tok/s |
 
-Peak VRAM is 16,181 MiB a card, which leaves 88 MiB, and at least 8 GB of a 31 GB PC's RAM stayed free. Twenty documents
+After a short prompt it writes 70-73 tok/s. Peak VRAM is 16,071 MiB a card, which leaves 198 MiB, and at least 8 GB of a
+31 GB PC's RAM stayed free. llama.cpp (9c6a37d) with the same file and texts there wrote 18-20 tok/s and read 259-294. Twenty documents
 of 3,000 to 5,800 tokens read at about 390 tok/s, against about 100 with `SGLANG_PASCAL_MERGED_STEPS=0` on an earlier
 commit, which turns the merged kernels below off; all 80 answers were right with both. Time reading with real text:
 prompts made of a few repeated words route to few experts.
@@ -198,7 +199,7 @@ For several chats or a 16k context, keep more layers in RAM:
 `SGLANG_PASCAL_HOST_EXPERTS="14,15,17,19,22,24,29,30"`, `--max-running-requests 4 --max-mamba-cache-size 20
 --context-length 16384 --max-total-tokens 24576`. Each chat needs 5 state slots, so with 10 only two run at once.
 
-- One chat writes 51-52 tok/s, four write 73-74 in total. Four prompts of 1,980 tokens sent together all had their first
+- Before the last two writing kernels, one chat wrote 51-52 tok/s here and four 73-74 in total. Four prompts of 1,980 tokens sent together all had their first
   word after 18.7 s.
 - The peak is 15,463 MiB a card, but only 3.6 GB of the 31 GB PC's RAM stayed free.
 
@@ -218,11 +219,16 @@ Notes:
 - The token table (1.6 GB as fp16) always stays in pinned RAM.
 - MoE layers are 3-5, 7-10, 12-15, 17-20, 22-25, 27-30, 32-34 and 36-37.
 - Merged kernels (`python/sglang/srt/pascal/merged_steps.py`): one launch for the projections of a GDP layer, for each
-  read and write of the residual streams, for the router, and for the routed experts of up to 128 tokens; three for a
-  writing step of the sparse attention. They fetch each row of weights ahead, because on a P100 weights outside the
+  read and write of the residual streams, for the router, for the routed experts of up to 128 tokens, and for the rest
+  of a GDP layer's writing step (convolution, recurrence and norm); three for a writing step of the sparse attention.
+  When writing, the weights are multiplied two at a time in fp16 and summed in fp32. They fetch each row of weights ahead, because on a P100 weights outside the
   4 MB L2 otherwise stream at only about 76 GB/s. Longer chunks group the experts in VRAM by expert and multiply in
   fp16. Experts in RAM that are not in a slot are first copied there, each once a chunk
   and in pieces if they do not all fit. Without slots, more than 64 tokens take one product per expert, read from RAM.
+- The first start after an update can take 8 minutes longer, while the changed kernels compile. The result is cached.
+- `--chunked-prefill-size 2048` with 96 slots and 0.96 read 8-11% faster and wrote 2-8% slower.
+- The GDP layers' convolution windows are stored in fp16 on Pascal. With `SGLANG_MAMBA_CONV_DTYPE=bfloat16` the merged
+  GDP step does not run.
 - No MTP drafting, HiCache or PD disaggregation.
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
