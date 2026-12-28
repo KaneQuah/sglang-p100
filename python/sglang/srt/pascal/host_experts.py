@@ -235,6 +235,10 @@ class ExpertSlots:
 
         # Without routes, a run over none of the experts gives the zeros.
         total = compute(0) if resident or not pieces else None
+        if pieces:
+            # Empty until all pieces are in: if one fails, no slot names a wrong expert.
+            self._slot_expert.fill_(-1)
+            self._expert_slot.fill_(-1)
         # Per half, the last kernel that reads it: up to here, any earlier one.
         read = [streams.computed()] * 2
         for piece, slots in enumerate(pieces):

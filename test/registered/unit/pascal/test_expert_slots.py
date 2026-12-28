@@ -127,6 +127,17 @@ class TestExpertSlots(CustomTestCase):
         self._step([[4, 5, 6]])
         self.assertEqual(self.slots.run_in_pieces(run, ids * 0 - 1).abs().sum(), 0)
 
+    def test_a_failed_piece_leaves_no_wrong_expert_in_the_slots(self):
+        self._step([[3, 9, 1]])
+
+        def fail(up, down, slot_ids):
+            raise MemoryError
+
+        with self.assertRaises(MemoryError):
+            self.slots.run_in_pieces(fail, torch.tensor([[2, 11, 5]]))
+        self.assertEqual(self._step([[3, 9, 1]]), 3)
+        self.assertEqual(self._step([[2, 11, 5]]), 3)
+
     def test_pieces_cover_each_missing_expert_once(self):
         counts = [0, 5, 1, 1, 9, 1, 2, 1, 0, 1]
         resident, pieces = plan_pieces(counts, [4, 0, -1, -1])
