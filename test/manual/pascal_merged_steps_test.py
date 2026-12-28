@@ -456,6 +456,120 @@ def check_layer_norm() -> None:
         print(f"layer norm {dim}: {t0:.1f} -> {t1:.1f} us, off {error:.1e}", flush=True)
 
 
+def exact_gdp_step(x, conv, conv_w, a_log, dt_bias, state, norm_w, eps, n=3):
+    """One token of rows whose conv windows and states are ``conv`` [N, C, 3] and ``state``, in FP64."""
+    rows, heads, v_dim, k_dim = state.shape
+    sizes = [n * heads * v_dim, n * heads * k_dim, heads * k_dim, heads * v_dim]
+    channels = sum(sizes[:3])
+    x, conv, conv_w, a_log, dt_bias, h, norm_w = (
+        t.double() for t in (x, conv, conv_w, a_log, dt_bias, state, norm_w)
+    )
+    window = torch.cat([conv, x[:, :channels, None]], 2)
+    mixed = F.silu((window * conv_w).sum(2))
+    v, k, q, z, a, b = torch.cat([mixed, x[:, channels:]], 1).split(
+        [*sizes, heads, n * heads], 1
+    )
+    v = v.view(rows, n, heads, v_dim)
+    k, q = k.view(rows, n, heads, k_dim), q.view(rows, heads, k_dim)
+    k, q = (t / (t.square().sum(-1, keepdim=True) + 1e-6).sqrt() for t in (k, q))
+    h = h * (-a_log.exp() * F.softplus(a + dt_bias)).exp()[..., None, None]
+    beta = b.view(rows, n, heads).sigmoid()
+    for i in range(n):
+        u = (v[:, i] - (h @ k[:, i, :, :, None])[..., 0]) * beta[:, i, :, None]
+        h = h + u[..., None] * k[:, i, :, None]
+    o = (h @ q[..., None])[..., 0] * k_dim**-0.5 * F.silu(z.view(rows, heads, v_dim))
+    o = o / (o.square().mean(-1, keepdim=True) + eps).sqrt()
+    return o.flatten(1) * norm_w, window[..., 1:], h
+
+
+def check_gdp_step(heads: int = 12, eps: float = 1e-5) -> None:
+    """Several tokens in a row with a padded row, against FP64; then the time of 32 layers' states."""
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm
+    from sglang.kernels.ops.attention.gdp_step_pascal import gdp_step, supports
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
+    from sglang.srt.layers.attention.linear.gdp_backend import gdp_split_conv_output
+    from sglang.srt.layers.attention.linear.gdp_triton_backend import gdp_decode_triton
+
+    channels, values = 704 * heads, 64 * heads
+    conv_w = torch.randn(channels, 4, device="cuda") * 0.5
+    a_log = torch.rand(heads, device="cuda") * 2
+    dt_bias = torch.rand(heads, device="cuda") * 4 - 6
+    norm_w = torch.rand(values, device="cuda") + 0.5
+    weights = (conv_w, a_log, dt_bias)
+    slot_lists = [[2], [4, 0], [1, -1, 3], [7, 6, 5, 4, 3, 2, 1, 0]]
+    for slots in slot_lists:
+        rows = len(slots)
+        conv = torch.randn(8, channels, 3, device="cuda").half()
+        state = torch.randn(8, heads, 64, 128, device="cuda") * 0.2
+        at = torch.tensor(slots, dtype=torch.int32, device="cuda")
+        real = [i for i, slot in enumerate(slots) if slot >= 0]
+        used = [slots[i] for i in real]
+        idle = [slot for slot in range(8) if slot not in slots]
+        for _ in range(4):
+            x = torch.randn(rows, 772 * heads, device="cuda").half() * 2
+            assert supports(x, conv, state, 3)
+            conv0, state0 = conv.clone(), state.clone()
+            want, want_conv, want_state = exact_gdp_step(
+                x[real], conv0[used], *weights, state0[used], norm_w, eps
+            )
+            got = gdp_step(x, conv, *weights, state, at, norm_w, eps)
+            error = float((got[real] - want).norm() / want.norm())
+            drift = float((state[used] - want_state).norm() / want_state.norm())
+            assert error < 1e-3 and drift < 1e-5, (slots, error, drift)
+            assert torch.equal(conv[used].double(), want_conv)
+            assert torch.equal(conv[idle], conv0[idle])
+            assert torch.equal(state[idle], state0[idle])
+            assert all(not got[i].any() for i in range(rows) if i not in real)
+        print(f"gdp step slots {slots}: off {error:.1e}, state {drift:.1e}", flush=True)
+
+    norm = RMSNorm(
+        values, eps=eps, group_size=64, norm_before_gate=False, device="cuda"
+    )
+    layer = type("Layer", (), {"A_log": a_log, "dt_bias": dt_bias})
+
+    def chain(x, conv, state, at):
+        mixed, z, a, b = (
+            part.contiguous()
+            for part in x.split([channels, values, heads, 3 * heads], 1)
+        )
+        mixed = causal_conv1d_update(
+            mixed, conv, conv_w, None, "silu", conv_state_indices=at
+        )
+        q, k, v = gdp_split_conv_output(
+            mixed, num_householder=3, num_heads=heads, head_k_dim=128, head_v_dim=64
+        )
+        out = gdp_decode_triton(
+            layer=layer,
+            query=q,
+            key=k,
+            value=v,
+            a=a,
+            b=b,
+            ssm_states=state,
+            cache_indices=at,
+        )
+        return norm(out.reshape(-1, values), z)
+
+    layers = [
+        (
+            torch.randn(8, channels, 3, device="cuda").half(),
+            torch.randn(8, heads, 64, 128, device="cuda") * 0.2,
+        )
+        for _ in range(32)
+    ]
+    for rows in (1, 2, 4, 8):
+        x = torch.randn(rows, 772 * heads, device="cuda").half()
+        at = torch.arange(rows, dtype=torch.int32, device="cuda")
+        t0 = queued_us([lambda c=c, s=s: chain(x, c, s, at) for c, s in layers])
+        t1 = queued_us(
+            [
+                lambda c=c, s=s: gdp_step(x, c, *weights, s, at, norm_w, eps)
+                for c, s in layers
+            ]
+        )
+        print(f"gdp step x{rows}: {t0:.1f} -> {t1:.1f} us", flush=True)
+
+
 def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
     """Contexts below, at and above topk, full ones, and scores with many ties."""
     keys, values = (
@@ -576,6 +690,7 @@ if __name__ == "__main__":
     check_streams()
     check_router()
     check_layer_norm()
+    check_gdp_step()
     check_sparse_mqa()
     check_sparse_mqa_prompt()
     check_mat_vecs()
