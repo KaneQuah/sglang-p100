@@ -66,13 +66,14 @@ except (AttributeError, ValueError):
 _is_triton_ge_37 = _triton_version_parts >= (3, 7)
 
 
-def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
+def _get_block_sizes_for_extend_attention(Lq: int, Lv: int, kv_itemsize: int = 2):
     """
     Get block sizes and configuration for extend attention kernels.
 
     Args:
         Lq: Query head dimension
         Lv: Value head dimension
+        kv_itemsize: Bytes per element of the KV buffer
 
     Returns:
         tuple: (BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps)
@@ -165,8 +166,13 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
                 BLOCK_M, BLOCK_N = (64, 32)
             elif Lq <= 128:
                 BLOCK_M, BLOCK_N = (32, 32)
-            else:
+            elif Lq <= 256:
                 BLOCK_M, BLOCK_N = (16, 16)
+            else:
+                # head_dim 512 (Gemma 4 full attention): (16, 16) needs 64 KB.
+                # Triton wants 16 columns for a 16-bit dot, which takes exactly
+                # 48 KB, and FP32 needs a few bytes more than that.
+                BLOCK_M, BLOCK_N = (8, 16) if kv_itemsize == 2 else (8, 8)
 
         num_warps = 4 if Lq <= 64 else 8
 
@@ -1142,7 +1148,7 @@ def extend_attention_fwd(
 
     # Get block sizes and configuration for the generic fallback.
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
+        _get_block_sizes_for_extend_attention(Lq, Lv, k_buffer.dtype.itemsize)
     )
 
     USE_CUSTOM_MASK = custom_mask is not None
@@ -1708,7 +1714,7 @@ def extend_attention_fwd_unified(
 
     # Get block sizes and configuration
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
+        _get_block_sizes_for_extend_attention(Lq, Lv, k_buffer.dtype.itemsize)
     )
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
@@ -2233,7 +2239,7 @@ def dense_prefill_attention_fwd(
     # Shares the extend-attention tables: same head dims, same archs, and the
     # 192/128 K3 entry is the shape this path exists to serve.
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
+        _get_block_sizes_for_extend_attention(Lq, Lv, k.dtype.itemsize)
     )
     assert BLOCK_DMODEL + BLOCK_DPE >= Lq, (
         f"tile {BLOCK_DMODEL}+{BLOCK_DPE} cannot cover head dim {Lq}"

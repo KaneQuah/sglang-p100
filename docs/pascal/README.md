@@ -81,6 +81,7 @@ Q8_0 models, whole and split for two cards. Of the families in the table, only L
 | Mixtral, Qwen2-MoE | refused | needed for Mixtral |
 | Gemma 1, 2 | norms off by one | needed for Gemma 1 |
 | Gemma 3 (text) | refused | needed for 4B and larger; the vision tower is not loaded |
+| Gemma 4, all sizes (text) | refused | recommended; the vision and audio towers are not loaded |
 | GPT-OSS | refused | needed |
 
 Start from `--load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1`. GPT-OSS and Gemma 3
@@ -88,6 +89,24 @@ can exceed the fp16 range, so give them `--dtype float32`: the quantized weights
 activations, KV cache, embedding and (for GPT-OSS) LM head take twice the memory. GPT-OSS experts are
 converted from MXFP4 to Q8_0 without loss while loading, which makes 20B about 20 GB, so it needs two cards;
 120B does not fit.
+
+Gemma 4 E4B and 26B A4B have run on two P100s, and `--dtype float16` gave the same replies as float32 to six
+test prompts, faster. By file size, E2B also fits one card and 12B and 31B need both; these have not been run.
+The 26B A4B experts are 704 wide, which is not a whole number of 256-value blocks, so llama.cpp stores
+`ffn_down_exps` in a 32-value type (Q5_1 and Q8_0 in the UD-Q4_K_XL file). The experts run on the generic GGUF
+kernels: the fused Pascal ones take SiLU only.
+
+Run on 2x P100 16GB (commit 9735eff8 plus the `q8_gemm_half` row check that follows it, `--tp 2 --ep-size 1`,
+8k context, about 950 tokens in and 256 out, mean of 3 runs):
+
+| Model | dtype | Write, 1 chat | Write, 4 chats total | Read, 1 chat | Peak memory a card | Right answers |
+|---|---|---|---|---|---|---|
+| Gemma 4 E4B Q8_0 | float16 | 63.1 tok/s | 137.0 tok/s | 1,096 tok/s | 14,497 MiB | 5 of 5 |
+| Gemma 4 E4B Q8_0 | float32 | 42.1 tok/s | 67.6 tok/s | 694 tok/s | 15,549 MiB | 5 of 5 |
+| Gemma 4 26B A4B UD-Q4_K_XL | float16 | 53.5 tok/s | 109.9 tok/s | 458 tok/s | 14,753 MiB | 5 of 5 |
+| Gemma 4 26B A4B UD-Q4_K_XL | float32 | 41.9 tok/s | 75.3 tok/s | 336 tok/s | 16,141 MiB | 5 of 5 |
+
+All four also found a fact in a 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
 
 Run on 2x P100 16GB (commit cdc6e20f, fp16, `--tp 2`, 8k context, about 1,000 tokens in and 256 out, prompt
 cache cleared, mean of 3 runs):

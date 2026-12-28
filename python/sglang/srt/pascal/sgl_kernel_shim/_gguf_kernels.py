@@ -463,7 +463,8 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     if quant_type == Q8_0R and M >= HALF_GEMM_MIN_M and M * rows >= _HALF_GEMM_MIN_SIZE:
         from sglang.kernels.ops.gemm.q8_gemm_half import q8_gemm_half, supports
 
-        if supports(x, rows):
+        # 16-byte weight loads: rows of 1,056 columns (Gemma 4 26B down_proj) are 1,122 bytes
+        if supports(x, rows) and weight.stride(0) % 16 == 0:
             return q8_gemm_half(x, weight[:, :N], weight[:, N : N + N // 16].view(torch.uint16), rows)
     if M > FUSED_MAX_M or quant_type == Q6R_DENSE:
         if rows <= _DEQUANT_MAX_ROWS:

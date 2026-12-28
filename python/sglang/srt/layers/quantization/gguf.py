@@ -55,11 +55,15 @@ if _is_cuda:
         ggml_mul_mat_vec_a8,
     )
 
-    from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
+    from sglang.kernels.ops.activation.activation import (
+        gelu_and_mul,
+        gelu_tanh_and_mul,
+        silu_and_mul,
+    )
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
 elif _is_musa:
-    from sgl_kernel import gelu_and_mul, moe_sum, silu_and_mul
+    from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, moe_sum, silu_and_mul
     from sgl_kernel.quantization import (
         ggml_dequantize,
         ggml_moe_a8,
@@ -394,6 +398,8 @@ def fused_moe_gguf(
             activation_fn = silu_and_mul
         elif activation == "gelu":
             activation_fn = gelu_and_mul
+        elif activation == "gelu_tanh":
+            activation_fn = gelu_tanh_and_mul
         else:
             raise ValueError(f"Unsupported activation: {activation}")
         if routed and _is_musa and not native_musa:
@@ -646,6 +652,14 @@ class GGUFLinearMethod(LinearMethodBase):
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        qweight = layer.qweight
+        if (
+            type(self) is GGUFLinearMethod  # an embedding may be a view of the file
+            and qweight.is_floating_point()
+            and qweight.dtype != self.params_dtype
+        ):
+            # A matmul needs the dtype of its input, not the one of the file.
+            qweight.data = qweight.data.to(self.params_dtype)
         if _is_cuda:
             from sglang.srt.pascal import is_pascal
 
@@ -943,9 +957,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         moe_runner_config = self.moe_runner_config
-        expected = "silu" if moe_runner_config.is_gated else "relu2"
-        assert moe_runner_config.activation == expected, (
-            "GGUF experts support gated SiLU or ungated squared ReLU, got "
+        expected = (
+            ("silu", "gelu", "gelu_tanh") if moe_runner_config.is_gated else ("relu2",)
+        )
+        assert moe_runner_config.activation in expected, (
+            "GGUF experts support gated SiLU or GELU, or ungated squared ReLU, got "
             f"{moe_runner_config.activation} with is_gated={moe_runner_config.is_gated}."
         )
 

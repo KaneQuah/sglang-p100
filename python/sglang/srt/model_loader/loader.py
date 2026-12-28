@@ -3386,8 +3386,6 @@ class GGUFModelLoader(BaseModelLoader):
         # hack: ggufs have a different name than transformers
         if model_type == "cohere":
             model_type = "command-r"
-        elif model_type == "gemma4_text":
-            model_type = "gemma4"
         elif model_type == "qwen3_moe":
             model_type = "qwen3moe"
         elif model_type == "qwen2_moe":
@@ -3408,9 +3406,6 @@ class GGUFModelLoader(BaseModelLoader):
         # from_config() records an attention implementation on the config it is
         # given, which SGLang's own Gemma 3 classes then refuse.
         dummy_config = copy.deepcopy(config)
-        if model_type == "gemma4":
-            # SGLang keeps K/V projections in shared-KV layers.
-            dummy_config.num_kv_shared_layers = 0
         with torch.device("meta"):
             dummy_model = AutoModelForCausalLM.from_config(dummy_config)
         state_dict = dummy_model.state_dict()
@@ -3418,8 +3413,6 @@ class GGUFModelLoader(BaseModelLoader):
         gguf_to_hf_name_map = {}
         for hf_name in state_dict:
             name, suffix = hf_name.rsplit(".", 1)
-            if model_type == "gemma4" and suffix == "layer_scalar":
-                name, suffix = hf_name, "weight"
             gguf_name = name_map.get_name(name)
             gguf_to_hf_name_map[f"{gguf_name}.{suffix}"] = hf_name
         return gguf_to_hf_name_map

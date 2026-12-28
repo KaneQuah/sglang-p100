@@ -704,6 +704,12 @@ class Gemma4DecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=add_prefix("moe", prefix),
+                # config.hidden_activation; the GGUF experts take it as is.
+                activation=(
+                    "gelu_tanh"
+                    if quant_config is not None and quant_config.get_name() == "gguf"
+                    else "gelu"
+                ),
                 reduce_results=False,
             )
 
