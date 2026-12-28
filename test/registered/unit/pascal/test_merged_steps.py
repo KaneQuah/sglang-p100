@@ -8,6 +8,8 @@ import torch
 
 from sglang.kernels.ops.attention import gdp_step_pascal
 from sglang.kernels.ops.moe import gguf_l8_relu2_moe, gguf_relu2_moe_prefill
+from sglang.srt.configs.nemochonk import NemoChonkConfig, NemoChonkLayout
+from sglang.srt.environ import envs
 from sglang.srt.pascal import merged_steps
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -89,6 +91,21 @@ class TestGdpStep(CustomTestCase):
         self.assertEqual({conv_weight.dtype, norm_weight.dtype}, {torch.float32})
         self.assertEqual((slots.tolist(), slots.dtype), ([2, 0], torch.int32))
         linear.track_mamba_state_decode.assert_called_once()
+
+    def test_conv_windows_have_the_type_the_kernel_reads(self):
+        config = NemoChonkConfig()
+        with (
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=2),
+            ),
+            patch("sglang.srt.pascal.is_pascal", return_value=True),
+        ):
+            dtype = NemoChonkLayout(config).mamba2_cache_params.dtype
+            self.assertEqual(dtype.conv, torch.float16)
+            with envs.SGLANG_MAMBA_CONV_DTYPE.override("bfloat16"):
+                dtype = NemoChonkLayout(config).mamba2_cache_params.dtype
+            self.assertEqual(dtype.conv, torch.bfloat16)
 
     def test_other_passes_run_the_separate_steps(self):
         self.assertIsNone(self.run_step(decode=False)[0])
