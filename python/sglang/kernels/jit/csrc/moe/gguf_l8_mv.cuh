@@ -98,6 +98,205 @@ l8_row(P row, const float* __restrict__ xs, int KP, int nsb, int lane, float (&a
   }
 }
 
+// The same with fp16 products, for the two kernels below. A weight is stored as a byte and a sign. Under a high byte
+// of 0x00 or 0x80 that is already an fp16 number, +-byte * 2^-24, so one byte_perm makes two weights. The staged x is
+// scaled to a largest value of 2^14 to 2^15, which keeps the products out of the subnormal range and their sums under 1.
+// Only 4 products are summed in fp16. The kernel's rows are then about 3e-4 off.
+struct StagedX {
+  uint4* v;     // [MT, K / 8]: 8 columns each
+  float* sum8;  // [MT, K / 8]: their sums, over unit
+  float* unit;  // [MT]: what a product of the fp16 numbers is worth
+  float* tops;  // [MT, kWarps]
+};
+__device__ __host__ __forceinline__ constexpr int staged_x_bytes(int MT, int K) {
+  return MT * (K / 8 * 20 + 16 + 4 * kWarps);
+}
+__device__ __forceinline__ StagedX staged_x(uint8_t* smem, int MT, int K) {
+  StagedX s;
+  s.v = reinterpret_cast<uint4*>(smem);
+  s.sum8 = reinterpret_cast<float*>(s.v + MT * (K / 8));
+  s.unit = s.sum8 + MT * (K / 8);
+  s.tops = s.unit + 4 * MT;
+  return s;
+}
+
+__device__ __forceinline__ __half2 as_half2(uint32_t v) {
+  return *reinterpret_cast<const __half2*>(&v);
+}
+
+// The block writes its MT rows of x (rows >= M are zero). Ends with a barrier.
+template <int MT>
+__device__ __forceinline__ void l8_stage_half(StagedX s, const __half* __restrict__ x, int M, int K, long ldx) {
+  const int n = K / 8, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    float top = 0.f;
+    for (int c = threadIdx.x; c < n && m < M; c += blockDim.x) {
+      const uint2* from = reinterpret_cast<const uint2*>(x + m * ldx + 8 * c);
+      const uint2 lo = from[0], hi = from[1];
+      const float2 a = __half22float2(as_half2(lo.x)), b = __half22float2(as_half2(lo.y));
+      const float2 d = __half22float2(as_half2(hi.x)), e = __half22float2(as_half2(hi.y));
+      s.v[m * n + c] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+      s.sum8[m * n + c] = ((a.x + a.y) + (b.x + b.y)) + ((d.x + d.y) + (e.x + e.y));
+      top = fmaxf(top, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+      top = fmaxf(top, fmaxf(fmaxf(fabsf(d.x), fabsf(d.y)), fmaxf(fabsf(e.x), fabsf(e.y))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+      top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    if (lane == 0) s.tops[m * kWarps + warp] = top;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    float top = 0.f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w)
+      top = fmaxf(top, s.tops[m * kWarps + w]);
+    // 2^k with top * 2^k in [2^14, 2^15), k <= 28, as two exact fp16 factors
+    const int e = (__float_as_int(top) >> 23) - 127, k = min(14 - e, 28), k0 = min(k, 14);
+    const float per_unit = __int_as_float((k - 24 + 127) << 23);
+    const __half2 up0 = __float2half2_rn(__int_as_float((k0 + 127) << 23));
+    const __half2 up1 = __float2half2_rn(__int_as_float((k - k0 + 127) << 23));
+    for (int c = threadIdx.x; c < n && m < M; c += blockDim.x) {
+      uint4 v = s.v[m * n + c];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const __half2 h = __hmul2(__hmul2(as_half2((&v.x)[i]), up0), up1);
+        (&v.x)[i] = *reinterpret_cast<const uint32_t*>(&h);
+      }
+      s.v[m * n + c] = v;
+      s.sum8[m * n + c] *= per_unit;
+    }
+    if (m >= M) {
+      for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        s.v[m * n + c] = make_uint4(0u, 0u, 0u, 0u);
+        s.sum8[m * n + c] = 0.f;
+      }
+    }
+    if (threadIdx.x == 0) s.unit[m] = __int_as_float((24 - k + 127) << 23);
+  }
+  __syncthreads();
+}
+
+// PRMT with all four bits of each selector: __byte_perm masks the top one, which repeats the chosen byte's sign.
+__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
+  uint32_t r;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
+  return r;
+}
+
+template <int TY>
+constexpr bool kIq4 = TY == 20 || TY == 23;
+
+// Eight weights of a lane as fp16 pairs, in the order of the lane's columns of x. value = f * (+-byte) + c.
+struct L8Half {
+  __half2 w[4];
+  float f, c;
+};
+
+template <int TY, typename P>
+__device__ __forceinline__ L8Half lane8_half(P sb, int lane) {
+  using namespace gguf_iq;
+  static_assert(TY != 8 && TY != 14, "bytes above 31 without a sign do not fit the shift below");
+  L8Half r;
+  r.c = 0.f;
+  const int ib = lane >> 2, g = lane & 3;
+  if constexpr (kIq4<TY>) {  // columns 32 ib + 4 g .. + 3 and the same + 16: the two nibbles of 4 bytes
+    uint32_t q;
+    if constexpr (TY == 20) {
+      const P b = sb + 18 * ib;
+      r.f = ld_f16(b);
+      q = ld_u32_2(b + 2 + 4 * g);
+    } else {
+      const uint32_t lo = (ld_u8(sb + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+      const uint32_t hi = (ld_u16(sb + 2) >> (2 * ib)) & 3;
+      r.f = ld_f16(sb) * (float)((int)(lo | (hi << 4)) - 32);
+      q = ld_u32_2(sb + 8 + 16 * ib + 4 * g);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i, q >>= 16) {
+      // prmt copies a byte for selectors < 8 and repeats its top bit, here 0, for the others: nibbles
+      // below 8 are -127, -104, -83, -65, -49, -35, -22, -10, the others 1, 13, 25, 38, 53, 69, 89, 113
+      const uint32_t v = prmt(0x4153687fu, 0x0a162331u, q) | prmt(0x26190d01u, 0x71594535u, q ^ 0x8888u);
+      const uint32_t s = prmt(0x40404040u, 0x40404040u, q) << 1;
+      r.w[i] = as_half2(__byte_perm(v, s, 0x6240));
+      r.w[2 + i] = as_half2(__byte_perm(v, s, 0x7351));
+    }
+  } else {
+    const L8 q = lane8_raw<TY>(sb, ib, g);
+    r.f = q.f;
+    if constexpr (l8_no_c<TY>()) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint32_t v = i ? q.w1 : q.w0;
+        const uint32_t s = ((i ? q.s >> 4 : q.s & 15u) * 0x10204080u) & 0x80808080u;  // bit k to byte k's top bit
+        r.w[2 * i] = as_half2(__byte_perm(v, s, 0x5140));
+        r.w[2 * i + 1] = as_half2(__byte_perm(v, s, 0x7362));
+      }
+    } else {  // small unsigned values: times 8 they are clear of the smallest numbers
+      r.f *= 0.125f;
+      r.c = q.c;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint32_t v = (i ? q.w1 : q.w0) << 3;
+        r.w[2 * i] = as_half2(__byte_perm(v, 0u, 0x4140));
+        r.w[2 * i + 1] = as_half2(__byte_perm(v, 0u, 0x4342));
+      }
+    }
+  }
+  return r;
+}
+
+// This lane's part of a row's dot with each staged x.
+template <int TY, int MT, typename P>
+__device__ __forceinline__ void l8_row_half(P row, const StagedX& x, int K, int lane, float (&acc)[MT]) {
+  const int n = K / 8, nsb = K / 256;
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+    acc[m] = 0.f;
+#pragma unroll 4
+  for (int sb = 0; sb < nsb; ++sb) {
+    const int at = 32 * sb + lane;
+    if constexpr (TY == kF16) {
+      const uint4 raw = gguf_iq::ld_as<uint4>(row + 16 * at);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        const uint4 v = x.v[m * n + at];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 w = __half22float2(as_half2((&raw.x)[i])), xf = __half22float2(as_half2((&v.x)[i]));
+          acc[m] = fmaf(w.y, xf.y, fmaf(w.x, xf.x, acc[m]));
+        }
+      }
+    } else {
+      const L8Half q = lane8_half<TY>(row + sb * gguf_iq::sb_bytes<TY>(), lane);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        uint4 v;
+        if constexpr (kIq4<TY>) {
+          const uint2* half = reinterpret_cast<const uint2*>(x.v + m * n + 32 * sb) + 8 * (lane >> 2) + (lane & 3);
+          const uint2 lo = half[0], hi = half[4];
+          v = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+          v = x.v[m * n + at];
+        }
+        const __half2 d2 = __hfma2(
+            q.w[3],
+            as_half2(v.w),
+            __hfma2(q.w[2], as_half2(v.z), __hfma2(q.w[1], as_half2(v.y), __hmul2(q.w[0], as_half2(v.x)))));
+        const float2 d = __half22float2(d2);
+        acc[m] = fmaf(q.f, d.x + d.y, acc[m]);
+        if constexpr (!kIq4<TY> && !gguf_iq::l8_no_c<TY>()) acc[m] = fmaf(q.c, x.sum8[m * n + at], acc[m]);
+      }
+    }
+  }
+  constexpr float whole = TY == kF16 ? 1.f / 16777216.f : 1.f;  // fp16 weights are not times 2^24
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+    acc[m] *= x.unit[m] * whole;
+}
+
 constexpr int kMaxSegs = 8;
 constexpr int kRowLoads = 4;  // 16-byte loads a lane makes for one row: 2 KB a warp
 
@@ -170,10 +369,8 @@ __global__ void __launch_bounds__(kWarps * 32) l8_multi_mv_kernel(
     next.load(s.w + (r - s.start) * s.rb, staged_bytes(s.type, K), lane);
   };
   if (r < segs.rows) fetch();
-  float* xs = reinterpret_cast<float*>(smem + kWarps * row_smem);
-  l8_stage<MT>(xs, x, M, K, ldx);
-  __syncthreads();
-  const int KP = l8x_pos(K / 8), nsb = K / 256;
+  const StagedX xs = staged_x(smem + kWarps * row_smem, MT, K);
+  l8_stage_half<MT>(xs, x, M, K, ldx);
   while (r < segs.rows) {
     const gguf_iq::SmemRow row = next.store(smem + warp * row_smem, lane);
     const uint8_t* direct = next.row;
@@ -182,14 +379,14 @@ __global__ void __launch_bounds__(kWarps * 32) l8_multi_mv_kernel(
     if (r < segs.rows) fetch();
     float acc[MT];
     switch (type) {
-#define L8_CASE(T)                              \
-  case T:                                       \
-    l8_row<T, MT>(row, xs, KP, nsb, lane, acc); \
+#define L8_CASE(T)                             \
+  case T:                                      \
+    l8_row_half<T, MT>(row, xs, K, lane, acc); \
     break;
       L8_CASE(12)
       L8_CASE(16) L8_CASE(17) L8_CASE(18) L8_CASE(19) L8_CASE(20) L8_CASE(21) L8_CASE(22) L8_CASE(23) L8_CASE(29)
 #undef L8_CASE
-          default : l8_row<kF16, MT>(direct, xs, KP, nsb, lane, acc);
+          default : l8_row_half<kF16, MT>(direct, xs, K, lane, acc);
     }
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
@@ -227,7 +424,7 @@ __global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(
     float clamp) {
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, stride = gridDim.x * kWarps;
-  const int p = blockIdx.y, e = ids[p], nsb = K / 256, bytes = nsb * gguf_iq::sb_bytes<TY>();
+  const int p = blockIdx.y, e = ids[p], bytes = K / 256 * gguf_iq::sb_bytes<TY>();
   int r = blockIdx.x * kWarps + warp;
   Y* out = y + (int64_t)p * N;
   if (e < 0) {
@@ -239,16 +436,15 @@ __global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(
   const float arg = weights ? weights[p] : clamp;
   RowFetch next;
   if (r < N) next.load(we + r * rb, bytes, lane);
-  float* xs = reinterpret_cast<float*>(smem + kWarps * row_smem);
-  l8_stage<1>(xs, x + (int64_t)(p / per_x) * K, 1, K, K);
-  __syncthreads();
+  const StagedX xs = staged_x(smem + kWarps * row_smem, 1, K);
+  l8_stage_half<1>(xs, x + (int64_t)(p / per_x) * K, 1, K, K);
   while (r < N) {
     const gguf_iq::SmemRow row = next.store(smem + warp * row_smem, lane);
     const int at = r;
     r += stride;
     if (r < N) next.load(we + r * rb, bytes, lane);
     float acc[1];
-    l8_row<TY, 1>(row, xs, l8x_pos(K / 8), nsb, lane, acc);
+    l8_row_half<TY, 1>(row, xs, K, lane, acc);
     const float v = warp_sum(acc[0]);
     if (lane == 0) put(out + at, v, arg);
   }
@@ -314,7 +510,7 @@ void gguf_l8_relu2_moe_run(
                           int k,
                           int64_t rb) {
     const int row_smem = (int)(rb + 15) / 16 * 16 + 16;
-    const size_t smem = (size_t)kWarps * row_smem + (size_t)l8x_pos(k / 8) * sizeof(float);
+    const size_t smem = (size_t)kWarps * row_smem + staged_x_bytes(1, k);
     CHECK_HOST(row_smem <= 512 * kRowLoads && smem <= 48 * 1024) << "gguf_l8_relu2_moe: rows too long";
     // Never more than `blocks`: a few blocks over a multiple of the SMs leave most of the card waiting for them.
     const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks / routes, (n + kWarps - 1) / kWarps));
@@ -375,7 +571,7 @@ inline void gguf_l8_multi_mv_run(
     segs.s[i] = s;
   }
   CHECK_HOST(row_smem <= 512 * kRowLoads) << "gguf_l8_multi_mv: row too long";
-  const size_t smem = (size_t)kWarps * row_smem + (size_t)M * l8x_pos(K / 8) * sizeof(float);
+  const size_t smem = (size_t)kWarps * row_smem + staged_x_bytes(M, K);
   CHECK_HOST(smem <= 48 * 1024) << "gguf_l8_multi_mv: x too large for smem";
   const auto st = LaunchKernel::resolve_device(device.unwrap());
   const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks, (segs.rows + kWarps - 1) / kWarps));

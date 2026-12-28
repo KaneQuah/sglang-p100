@@ -72,7 +72,7 @@ def gguf_l8_relu2_moe(
 ) -> torch.Tensor:
     """out [T, H] = sum over a token's routes of weight * W2[id] relu(c tanh(W1[id] x / c))^2.
 
-    Products and the sum are FP32; the activation is rounded to FP16 like ``clamped_relu2``.
+    Products are FP16, summed in FP32 after every fourth; the activation is rounded to FP16 like ``clamped_relu2``.
     A negative id adds nothing.
     """
     top_k = topk_ids.shape[1]
