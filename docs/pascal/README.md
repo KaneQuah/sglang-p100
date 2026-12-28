@@ -13,7 +13,8 @@ forces it).
 | Triton emits sm_70-only PTX: eviction hints, `.acq_rel` etc. on atomics / ld / st, `fence` | Triton stage hook rewrites PTX for cc < 70 (strip hints; relaxed op bracketed by `membar`). Folded into Triton's cache key | `python/sglang/srt/pascal/triton_ptx.py` |
 | torch Inductor refuses cc < 7 | `torch.compile` is a pass-through (eager); `SGLANG_PASCAL_TORCH_COMPILE=1` opts back in | `python/sglang/srt/pascal/__init__.py` |
 | JIT CUDA kernels: `__grid_constant__`, `tanh.approx` need sm_70 / sm_75 | dropped / `tanhf` below those archs | `kernels/jit/include/sgl_kernel/{utils,activation}.cuh` |
-| FlashInfer, HiCache device kernels | platform capabilities off on Pascal: triton attention, pytorch sampling | `srt/platforms/cuda.py`, shim |
+| FlashInfer | platform capability off on Pascal: triton attention, pytorch sampling | `srt/platforms/cuda.py` |
+| HiCache copy kernels use L1 eviction hints, which need sm_70 | `.cg` loads and stores below sm_70 | `kernels/jit/csrc/kvcacheio/hicache.cuh` |
 | JIT custom all-reduce (v2) needs NVLink and sm_70 memory-model PTX | sm_60 forms in `ptx.cuh` (volatile ld/st, scoped atom/red, `membar.sys`); enabled for 2 ranks with PCIe P2P, messages <= 64 KB (`SGLANG_PASCAL_CUSTOM_AR_MAX_KB`; 1 MB runs at ~2 GB/s, 4 MB hangs), larger ones stay on NCCL. 5-25 us vs NCCL 28-53 us; `SGLANG_PASCAL_CUSTOM_AR=0` turns it off | `distributed/device_communicators/custom_all_reduce_v2.py`, `include/sgl_kernel/distributed/ptx.cuh` |
 | Hyper-connection mix (rank 256, 8 MB fp16 weights, 80 calls/step) is 7 eager kernels, ~60-105 us | 2-kernel CUDA mix for <= 8 rows (split-K down + fused up/sigmoid/mean): 25 us at 1 row, 58 at 8; `SGLANG_PASCAL_HC_MIX=0` turns it off | `srt/pascal/hc_mix.py`, `kernels/jit/csrc/gemm/hc_mix_pascal.cuh` |
 | `sm75` gate in the model loader | admits Pascal (fp16 fallback below sm_80 already exists upstream) | `model_runner_components/load_model_utils.py` |
