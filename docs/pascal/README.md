@@ -113,8 +113,11 @@ At the lowest point 4 MiB of VRAM was free.
 
 **Limit the number of pictures.** All pictures of a request are prepared in RAM before its length is checked, so a
 request with far too many can use up the RAM: 72 pictures of 3000x2000 stopped a server that was capped at 21.5 GB.
-`--limit-mm-data-per-request '{"image": 16}'` refuses such a request before its pictures are loaded (from the code; not
-tried on the cards). A chat sends its earlier pictures again with each message, so they count too.
+`--limit-mm-data-per-request '{"image": 16}'` refuses such a request in 0.2 s, before its pictures are loaded. A chat sends
+its earlier pictures again with each message, so they count too. With the limit, 16 pictures of 3000x2000 in one message
+were all read correctly; the first word came after 59 s, and RAM use grew by about 2 GB. The limit is per request: several
+such requests at the same moment can still use up the RAM, so take a lower one, such as 8, if many chats send large
+pictures.
 
 Chats with a temperature above 0 write about 10% slower than at 0 when drafting. `min_p` is refused with drafting.
 
