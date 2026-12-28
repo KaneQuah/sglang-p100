@@ -221,7 +221,9 @@ class TestTokenSparseAttention(CustomTestCase):
     def test_extend_attends_to_the_prefix_and_earlier_chunks(self):
         ends = [length - 1 for length in self.lengths]
         rows = self._rows(self.cached, ends)
-        with patch(f"{_SDSA}._EXTEND_ROWS", 4):
+        # Room for the logits of a few rows, so that a request takes several chunks.
+        logit_bytes = 4 * 4 * self.q.shape[1] * max(ends)
+        with patch(f"{_SDSA}._EXTEND_LOGIT_BYTES", logit_bytes):
             out = self.attention.extend(
                 self.q[rows],
                 HEAD_DIM**-0.5,

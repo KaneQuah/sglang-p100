@@ -449,6 +449,50 @@ def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
         )
 
 
+def check_sparse_mqa_prompt(slots: int = 20480, topk: int = 2048) -> None:
+    """Prompt chunks past topk keys (TokenSparseMQA.extend): every 97th row against FP64."""
+    keys, values = (
+        torch.randn(slots, 1, 256, device="cuda", dtype=torch.float16) for _ in "kv"
+    )
+    index_keys = torch.randn(slots, 128, device="cuda", dtype=torch.float16)
+    r2t = torch.randperm(slots, device="cuda")[None, :16384].int()
+    mqa = TokenSparseMQA(r2t, topk, 16384)
+    scale = 256**-0.5
+    for total in (2500, 3072, 4096, 8192, 16384):
+        rows = 1024
+        q = torch.randn(rows, 8, 256, device="cuda", dtype=torch.float16)
+        index_q = torch.randn(rows, 4, 128, device="cuda", dtype=torch.float16)
+        index_w = torch.randn(rows, 4, device="cuda")
+        caches = (keys, values, index_keys)
+
+        def run():
+            return mqa.extend(q, scale, index_q, index_w, caches, [0], [total], [rows])
+
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        new = run()
+        peak = (torch.cuda.max_memory_allocated() - before) >> 20
+        off, size = 0.0, 0.0
+        for row in range(0, rows, 97):
+            slot = r2t[0, : total - rows + row + 1].long()
+            score = indexer_scores(
+                index_q[row : row + 1], index_w[row : row + 1], index_keys[slot]
+            )
+            best = score[0].topk(min(topk, len(slot))).indices
+            k, v = (c[slot[best], 0].double() for c in (keys, values))
+            want = (q[row].double() @ k.T * scale).softmax(-1) @ v
+            off += float((new[row].double() - want).square().sum())
+            size += float(want.square().sum())
+        error = (off / size) ** 0.5
+        assert new.isfinite().all() and error < 2e-3, (total, error)
+        print(
+            f"sparse mqa, {rows} prompt tokens of {total}: {queued_us([run], 3) / 1e3:.1f} ms, "
+            f"scratch {peak} MiB, off {error:.1e}",
+            flush=True,
+        )
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     check_experts()
@@ -458,5 +502,6 @@ if __name__ == "__main__":
     check_router()
     check_layer_norm()
     check_sparse_mqa()
+    check_sparse_mqa_prompt()
     check_mat_vecs()
     print("merged steps ok")
