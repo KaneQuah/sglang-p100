@@ -7,21 +7,22 @@ import torch
 
 from sglang.srt.pascal.sgl_kernel_shim import _q8r_cuda
 
-K = 2048
 MAX_ERROR = 7e-4  # rms over a row of x, all weights; fp16 output alone rounds to 2e-4
 MAX_WORST = 5e-3  # one value, in units of the outputs' rms; an outlier's row counts by its own rms
 
 
-def make_weight(rows: int) -> torch.Tensor:
-    w = torch.empty((rows, K + K // 16), dtype=torch.uint8, device="cuda")
+def make_weight(rows: int, K: int) -> torch.Tensor:
+    row_bytes = (K + K // 16 + 15) // 16 * 16
+    w = torch.zeros((rows, row_bytes), dtype=torch.uint8, device="cuda")
     w[:, :K].random_(0, 256)
     scale = torch.rand(rows, K // 32, device="cuda") * 4e-3 + 1e-3
-    w[:, K:] = scale.half().view(torch.uint8)
+    w[:, K : K + K // 16] = scale.half().view(torch.uint8)
     return w
 
 
 def exact(w: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    scale = w[:, K:].contiguous().view(torch.float16).double()
+    K = x.shape[1]
+    scale = w[:, K : K + K // 16].contiguous().view(torch.float16).double()
     dense = w[:, :K].view(torch.int8).double() * scale.repeat_interleave(32, 1)
     return x.double() @ dense.T
 
@@ -38,8 +39,8 @@ def us(fn, n: int = 200) -> float:
     return start.elapsed_time(end) * 1e3 / n
 
 
-def check(rows: tuple[int, ...], M: int, spike: float) -> None:
-    weights = [make_weight(r) for r in rows]
+def check(rows: tuple[int, ...], M: int, spike: float, K: int = 2048) -> None:
+    weights = [make_weight(r, K) for r in rows]
     x = torch.randn(M, K, device="cuda")
     x[:, 7] *= spike
     x = x.half()
@@ -62,7 +63,7 @@ def check(rows: tuple[int, ...], M: int, spike: float) -> None:
         if len(rows) == 1
         else (lambda: _q8r_cuda.gemv_multi(x, weights, rows))
     )
-    print(f"{rows} rows, {M} x, spike {spike:g}: error {error:.1e}, worst value {worst:.1e}, {t:.1f} us", flush=True)
+    print(f"{K} columns, {rows} rows, {M} x, spike {spike:g}: error {error:.1e}, worst value {worst:.1e}, {t:.1f} us", flush=True)
     assert error < MAX_ERROR and worst < MAX_WORST
 
 
@@ -72,4 +73,15 @@ if __name__ == "__main__":
         for M in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16):
             check(rows, M, 1.0)
         check(rows, 4, 500.0)
+    # Gemma 4: 26B down_proj on one of two cards, E4B, 26B; 5120 takes the general kernels
+    for K, rows in (
+        (1056, (2816,)),
+        (2560, (65536,)),
+        (2816, (65536,)),
+        (2816, (4096, 512, 512)),
+        (2816, (1056, 1056)),
+        (5120, (2560,)),
+    ):
+        for M in (1, 2, 3, 4, 8, 13, 16):
+            check(rows, M, 1.0, K)
     print("q8r gemv ok")

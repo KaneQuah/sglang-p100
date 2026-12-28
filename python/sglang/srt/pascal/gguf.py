@@ -23,9 +23,22 @@ def _is_embedding(layer: torch.nn.Module) -> bool:
     return isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead)
 
 
+def _repack_embedding(layer: torch.nn.Module) -> None:
+    """Q8_0 -> Q8_0R, for a model that uses the embedding as its LM head. Lookups read both layouts;
+    other types keep the file's. By chunks: a copy of a whole table may not fit."""
+    table = layer.qweight.data
+    if layer.qweight_type.weight_type != _k.Q8_0 or table.dim() != 2 or not table.is_cuda:
+        return
+    for s in range(0, table.shape[0], 16384):
+        chunk = table[s : s + 16384]
+        chunk.copy_(_k.repack_q8_0(chunk))
+    layer.qweight_type.weight_type = _k.Q8_0R
+
+
 def repack_linear_weights(layer: torch.nn.Module) -> None:
     if _is_embedding(layer):
-        return  # token lookups read whole rows with ggml_dequantize, which knows only the file's layouts
+        _repack_embedding(layer)
+        return
     qweight = layer.qweight
     qtype = layer.qweight_type
     offsets = getattr(qweight, "shard_offset_map", None)
@@ -45,7 +58,12 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
         qtype.weight_type = new[1]
         return
     if qtype.weight_type == _k.Q8_0 and qweight.dim() == 2:
-        qweight.data.copy_(_k.repack_q8_0(qweight.data))
+        packed = _k.repack_q8_0(qweight.data)
+        pad = -packed.shape[1] % 16
+        if pad:  # e.g. 1,056 columns: the mat-vec and long-prompt kernels want 16-byte aligned rows
+            qweight.data = torch.nn.functional.pad(packed, (0, pad))
+        else:
+            qweight.data.copy_(packed)
         qtype.weight_type = _k.Q8_0R
     elif (
         qtype.weight_type == _k.Q6_K
