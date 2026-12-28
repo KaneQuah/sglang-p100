@@ -1,8 +1,9 @@
 """HiCache copies between a P100 and pinned RAM: every byte checked, then GB/s by number of blocks.
 
-Usage: CUDA_VISIBLE_DEVICES=0 python test/manual/pascal_hicache_copy_test.py
+Usage: CUDA_VISIBLE_DEVICES=0 PAGE=64 python test/manual/pascal_hicache_copy_test.py (PAGE: tokens a page)
 """
 
+import os
 import time
 
 import torch
@@ -14,8 +15,8 @@ from sglang.kernels.ops.kvcache.hicache import (
 )
 
 LAYERS = 16
-PAGE = 64
-PAGES = 32
+PAGE = int(os.environ.get("PAGE", "64"))
+PAGES = 2048 // PAGE
 TOKENS = PAGE * PAGES
 QUOTAS = (1, 2, 4, 8, 16, 32)
 

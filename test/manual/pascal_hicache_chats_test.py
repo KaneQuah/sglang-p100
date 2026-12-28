@@ -1,6 +1,8 @@
-"""Long chats that take turns on a small card pool: is each one read again, or brought back from RAM or disk?
+"""Long chats that take turns on a small card pool: are their answers right after the history left the cards?
 
-Start a server with --max-total-tokens below the size of all chats together, then:
+Each document hides three codes (start, middle, end). "new" reads it, "card" asks again at once,
+"back" asks after the other chats pushed it out. Start a server with --max-total-tokens below the
+size of all chats together and --enable-cache-report, then:
   python test/manual/pascal_hicache_chats_test.py --save /tmp/replies.json
 Restart it with the same --hicache-storage-backend directory and compare with the saved replies:
   python test/manual/pascal_hicache_chats_test.py --compare /tmp/replies.json
@@ -9,97 +11,131 @@ Restart it with the same --hicache-storage-backend directory and compare with th
 import argparse
 import json
 import pathlib
+import random
 import time
 import urllib.request
 
 DOCS = (
     pathlib.Path(__file__).resolve().parents[2] / "docs" / "docs" / "advanced_features"
 )
+PLACES = ("start", "middle", "end")
+QUESTION = (
+    "Three notes in the document above give a secret code each. First list the three codes in the "
+    "order they appear, separated by commas. Then say in two sentences what the document is about."
+)
 
 
 def ask(url: str, prompt: str, new_tokens: int) -> dict:
     body = {
-        "text": prompt,
-        "sampling_params": {
-            "temperature": 0,
-            "max_new_tokens": new_tokens,
-            "ignore_eos": True,
-        },
-        "stream": True,
+        "model": "default",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": new_tokens,
+        "logprobs": True,
+        "return_cached_tokens_details": True,
     }
     request = urllib.request.Request(
-        f"{url}/generate",
-        json.dumps(body).encode(),
+        f"{url}/v1/chat/completions",
+        json.dumps(
+            body | {"stream": True, "stream_options": {"include_usage": True}}
+        ).encode(),
         {"Content-Type": "application/json"},
     )
-    start, first, last = time.perf_counter(), None, None
+    start, first, text, probs, usage, tiers = (
+        time.perf_counter(),
+        None,
+        "",
+        [],
+        {},
+        None,
+    )
     with urllib.request.urlopen(request, timeout=600) as response:
         for line in response:
             if not line.startswith(b"data: {"):
                 continue
-            last = json.loads(line[6:])
-            if "error" in last:
-                raise RuntimeError(last["error"])
-            first = first or time.perf_counter()
-    end, meta = time.perf_counter(), last["meta_info"]
+            chunk = json.loads(line[6:])
+            if "error" in chunk:
+                raise RuntimeError(chunk["error"])
+            usage = chunk.get("usage") or usage
+            tiers = (chunk.get("sglext") or {}).get("cached_tokens_details") or tiers
+            for choice in chunk.get("choices", ()):
+                piece = choice["delta"].get("content") or ""
+                if piece and first is None:
+                    first = time.perf_counter()
+                text += piece
+                probs += [
+                    t["logprob"]
+                    for t in (choice.get("logprobs") or {}).get("content") or ()
+                ]
     return {
-        "text": last["text"],
-        "prompt": meta["prompt_tokens"],
-        "cached": meta["cached_tokens"],
-        "details": meta.get("cached_tokens_details"),
-        "first_s": first - start,
-        "write_tok_s": (meta["completion_tokens"] - 1) / (end - first),
+        "text": text,
+        "prompt": usage.get("prompt_tokens"),
+        "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+        "tiers": tiers,
+        "first_s": (first or time.perf_counter()) - start,
+        "logprob": sum(probs) / len(probs) if probs else None,
     }
 
 
-def prompts(chats: int, characters: int) -> list[str]:
+def make_chats(count: int, characters: int) -> list[dict]:
     texts = [p.read_text() for p in sorted(DOCS.glob("*.mdx"))]
-    texts = [t for t in texts if len(t) >= characters][:chats]
-    if len(texts) < chats:
+    texts = [t[:characters] for t in texts if len(t) >= characters][:count]
+    if len(texts) < count:
         raise SystemExit(f"only {len(texts)} documents have {characters} characters")
-    return [f"{t[:characters]}\n\nSummary of the document above:" for t in texts]
+    chats = []
+    for i, text in enumerate(texts):
+        codes = [
+            f"{random.Random(f'{i} {place}').randrange(10**6):06d}" for place in PLACES
+        ]
+        half = len(text) // 2
+        notes = [
+            f"\n\nNote: the {place} code is {code}.\n\n"
+            for place, code in zip(PLACES, codes)
+        ]
+        document = notes[0] + text[:half] + notes[1] + text[half:] + notes[2]
+        chats.append({"prompt": f"Document {i}:{document}{QUESTION}", "codes": codes})
+    return chats
 
 
-def turn(url: str, name: str, chats: list[str], new_tokens: int) -> list[str]:
-    replies = []
-    for i, prompt in enumerate(chats):
-        r = ask(url, prompt, new_tokens)
-        replies.append(r["text"])
-        print(
-            f"{name}, chat {i}: {r['prompt']} tokens, {r['cached']} reused {r['details']}, "
-            f"first token {r['first_s']:.2f} s, writes {r['write_tok_s']:.1f} tok/s",
-            flush=True,
-        )
-    return replies
-
-
-def same(name: str, a: list[str], b: list[str]) -> None:
+def visit(url: str, name: str, i: int, chat: dict, new_tokens: int) -> str:
+    r = ask(url, chat["prompt"], new_tokens)
+    found = sum(code in r["text"] for code in chat["codes"])
+    logprob = "none" if r["logprob"] is None else f"{r['logprob']:.3f}"
     print(
-        f"{name}: {sum(x == y for x, y in zip(a, b))} of {len(a)} replies are the same"
+        f"{name}, chat {i}: {found} of 3 codes, {r['prompt']} tokens, {r['cached']} reused {r['tiers']}, "
+        f"first token {r['first_s']:.2f} s, mean logprob {logprob}\n    {r['text']!r}",
+        flush=True,
     )
+    return r["text"]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://127.0.0.1:30000")
     parser.add_argument("--chats", type=int, default=4)
-    parser.add_argument("--characters", type=int, default=20000)
-    parser.add_argument("--new-tokens", type=int, default=64)
+    parser.add_argument("--characters", type=int, default=16000)
+    parser.add_argument("--new-tokens", type=int, default=96)
     parser.add_argument("--save")
     parser.add_argument("--compare")
     args = parser.parse_args()
 
-    ask(args.url, "Warm up the kernels, please.", 8)
-    chats = prompts(args.chats, args.characters)
+    ask(args.url, "Say hello.", 8)
+    chats = make_chats(args.chats, args.characters)
+    replies = {}
     if args.compare:
-        saved = json.loads(pathlib.Path(args.compare).read_text())
-        same(
-            "after the restart",
-            saved,
-            turn(args.url, "restarted", chats, args.new_tokens),
-        )
+        replies = json.loads(pathlib.Path(args.compare).read_text())
+        names = ["restarted"]
     else:
-        new = turn(args.url, "new", chats, args.new_tokens)
-        same("second visit", new, turn(args.url, "again", chats, args.new_tokens))
-        if args.save:
-            pathlib.Path(args.save).write_text(json.dumps(new))
+        names = ["new", "back"]
+    for name in names:
+        replies[name] = []
+        for i, chat in enumerate(chats):
+            replies[name].append(visit(args.url, name, i, chat, args.new_tokens))
+            if name == "new":
+                again = visit(args.url, "card", i, chat, args.new_tokens)
+                replies.setdefault("card", []).append(again)
+    for name, texts in replies.items():
+        equal = sum(a == b for a, b in zip(replies["new"], texts))
+        print(f"{name}: {equal} of {len(texts)} replies are the same as when new")
+    if args.save:
+        pathlib.Path(args.save).write_text(json.dumps(replies))
