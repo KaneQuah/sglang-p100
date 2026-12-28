@@ -236,8 +236,8 @@ tower stay in pinned RAM and are copied to the cards one at a time while an imag
 VRAM. Pass `--mm-preprocessing-device cpu`. The tower is checked on a CPU against Mistral's reference encoder with small
 random weights (`test/registered/unit/models/test_nemochonk_vl.py`).
 
-With pictures, keep layers `14,15,17,19,22,24,29,30` in RAM: with six layers there, too little VRAM is left for a
-picture. Measured on two P100s with those eight layers, 128 slots and `--mem-fraction-static 0.97`, one chat at a time:
+With pictures, keep layers `14,15,17,19,22,24,29,30` in RAM: with six layers there, text alone already comes within
+about 90 MiB of the limit (not tried with pictures). Measured on two P100s with those eight layers, 128 slots and `--mem-fraction-static 0.97`, one chat at a time:
 
 | | 8k context | 16k context, `--max-total-tokens 24576` |
 |---|---|---|
