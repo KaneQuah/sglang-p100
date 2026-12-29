@@ -480,6 +480,17 @@ class GDPAttnBackend(MambaAttnBackendBase):
             num_householder=self.num_householder,
         )
 
+    def verify_scratch_rows(
+        self, forward_batch: ForwardBatch, batch: int
+    ) -> torch.Tensor:
+        """The scratch row of each of a verify step's first ``batch`` requests."""
+        return select_verify_intermediate_state_indices(
+            self.verify_intermediate_state_indices,
+            forward_batch.req_pool_indices,
+            self.forward_metadata.mamba_cache_indices[:batch] >= 0,
+            self.req_to_token_pool.size,
+        )[:batch]
+
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
         metadata = self.forward_metadata
         if metadata.retrieve_parent_token is not None:
@@ -488,12 +499,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         cache_indices = metadata.mamba_cache_indices
         num_draft_tokens = forward_batch.spec_info.draft_token_num
         batch = mixed_qkv.shape[0] // num_draft_tokens
-        scratch_rows = select_verify_intermediate_state_indices(
-            self.verify_intermediate_state_indices,
-            forward_batch.req_pool_indices,
-            cache_indices[:batch] >= 0,
-            self.req_to_token_pool.size,
-        )
+        scratch_rows = self.verify_scratch_rows(forward_batch, batch)
         mixed = causal_conv1d_update(
             mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
             layer_cache.conv[0],
@@ -502,11 +508,11 @@ class GDPAttnBackend(MambaAttnBackendBase):
             layer.activation,
             conv_state_indices=cache_indices[:batch],
             intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-            intermediate_state_indices=scratch_rows[:batch],
+            intermediate_state_indices=scratch_rows,
         )
         mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        return gdp_verify_flashinfer(
+        return self._verify(
             layer=layer,
             query=query,
             key=key,
@@ -522,6 +528,9 @@ class GDPAttnBackend(MambaAttnBackendBase):
 
     def _decode(self, **kwargs) -> torch.Tensor:
         return gdp_decode_flashinfer(**kwargs)
+
+    def _verify(self, **kwargs) -> torch.Tensor:
+        return gdp_verify_flashinfer(**kwargs)
 
     def _prefill(
         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens

@@ -149,8 +149,11 @@ def _gdp_weights(mixer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
 def gdp_step(
     mixer: torch.nn.Module, projected: torch.Tensor, forward_batch
 ) -> torch.Tensor | None:
-    """A decode step of a NemoChonk GDP mixer, from its merged projections to the input of ``o_proj``, or None."""
-    if not enabled(projected) or not forward_batch.forward_mode.is_decode():
+    """A decode or draft-verify step of a NemoChonk GDP mixer, from its merged projections to the input of
+    ``o_proj``, or None."""
+    mode = forward_batch.forward_mode
+    verify = mode.is_target_verify()
+    if not enabled(projected) or not (verify or mode.is_decode()):
         return None
     from sglang.kernels.ops.attention import gdp_step_pascal as gdp
     from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -164,17 +167,28 @@ def gdp_step(
         return None
     slots = backend.forward_metadata.mamba_cache_indices
     conv_weight, a_log, dt_bias, norm_weight = _gdp_weights(mixer)
-    out = gdp.gdp_step(
+    rows = projected.shape[0]
+    if verify:
+        rows //= forward_batch.spec_info.draft_token_num
+    args = (
         projected,
         conv,
         conv_weight,
         a_log,
         dt_bias,
         state,
-        slots[: projected.shape[0]].to(torch.int32),
+        slots[:rows].to(torch.int32),
         norm_weight,
         mixer.norm.eps,
     )
+    if verify:
+        scratch, windows = cache.intermediate_ssm, cache.intermediate_conv_window[0]
+        if not gdp.supports_verify(scratch, windows):
+            return None
+        return gdp.gdp_verify(
+            *args, scratch, windows, backend.verify_scratch_rows(forward_batch, rows)
+        )
+    out = gdp.gdp_step(*args)
     backend.track_mamba_state_decode(forward_batch, conv, state, slots, layer_id)
     return out
 

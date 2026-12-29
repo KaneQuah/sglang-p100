@@ -1,4 +1,4 @@
-"""A decode step of a Gated DeltaProduct layer (NemoChonk) on a P100: one CUDA JIT launch.
+"""A decode or draft-verify step of a Gated DeltaProduct layer (NemoChonk) on a P100: one CUDA JIT launch.
 
 Conv, decay, three Householder updates, read and gated RMSNorm. The other implementation of this contract is the
 chain of separate steps (causal_conv1d_update, fused_sigmoid_gating_delta_rule_update on three virtual tokens, the
@@ -26,7 +26,10 @@ def _module() -> Module:
     return load_jit(
         "gdp_step_pascal",
         cuda_files=["attention/gdp_step_pascal.cuh"],
-        cuda_wrappers=[("run", "gdp_step_pascal_run")],
+        cuda_wrappers=[
+            ("run", "gdp_step_pascal_run"),
+            ("verify", "gdp_verify_pascal_run"),
+        ],
     )
 
 
@@ -64,4 +67,42 @@ def gdp_step(
     _module().run(
         x, conv, conv_weight, a_log, dt_bias, state, slots, norm_weight, out, eps
     )
+    return out
+
+
+def supports_verify(scratch: torch.Tensor, windows: torch.Tensor) -> bool:
+    """Whether the kernel can write these scratch buffers, for inputs that ``supports`` takes."""
+    return (
+        scratch.dtype == torch.float32
+        and scratch.is_contiguous()
+        and windows.dtype == torch.float16
+        and windows.dim() == 4
+        and windows.stride(1) == windows.stride(3)
+    )
+
+
+def gdp_verify(
+    x: torch.Tensor,
+    conv: torch.Tensor,
+    conv_weight: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    scratch: torch.Tensor,
+    windows: torch.Tensor,
+    scratch_rows: torch.Tensor,
+) -> torch.Tensor:
+    """As ``gdp_step`` for T chained tokens of N slots, ``x`` [N * T, 772 * H], but the slots' states stay as they are.
+
+    The state after token t goes to ``scratch`` [rows, T, H, 64, 128] fp32 and the conv window to ``windows``
+    [rows, T, 704 * H, 3] fp16, both at ``[scratch_rows[n], t]``. The windows of a row overlap by all but one column.
+    """
+    out = x.new_empty(x.shape[0], norm_weight.shape[0])
+    _module().verify(
+        x, conv, conv_weight, a_log, dt_bias, state, slots, norm_weight, out,
+        scratch, windows, scratch_rows, eps,
+    )  # fmt: skip
     return out

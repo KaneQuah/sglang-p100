@@ -70,7 +70,7 @@ class TestGdpStep(CustomTestCase):
         linear = MagicMock(num_householder=3)
         linear.state_layer_cache.return_value = cache
         linear.forward_metadata.mamba_cache_indices = torch.tensor([2, 0, 1])
-        batch = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: decode))
+        batch = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: decode, is_target_verify=lambda: False))
         with (
             patch.object(merged_steps, "enabled", return_value=enabled),
             patch.object(gdp_step_pascal, "gdp_step", return_value="merged") as kernel,

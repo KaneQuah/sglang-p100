@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.sdsa_kv_pool import TokenSdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.pascal import merged_steps
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -75,14 +75,22 @@ class TokenSparseMQA:
     slot by slot through ``req_to_token``. The caller stores a batch's own keys and
     values first: a token is a causal key of its own row."""
 
-    def __init__(self, req_to_token: torch.Tensor, index_topk: int, max_context: int):
+    def __init__(
+        self,
+        req_to_token: torch.Tensor,
+        index_topk: int,
+        max_context: int,
+        tokens_per_request: int = 1,
+    ):
         self.req_to_token = req_to_token
         self.index_topk = index_topk
         # The longest context a captured decode graph has to cover.
         self.max_context = max_context
         # Counters of the merged decode kernels, zero between steps.
         self.tickets = torch.zeros(
-            req_to_token.shape[0], dtype=torch.int32, device=req_to_token.device
+            req_to_token.shape[0] * tokens_per_request,
+            dtype=torch.int32,
+            device=req_to_token.device,
         )
 
     def decode(
@@ -236,6 +244,7 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
             self.req_to_token,
             index_topk=config.hf_text_config.index_topk,
             max_context=min(self.req_to_token.shape[1], config.context_len),
+            tokens_per_request=get_spec().speculative_num_draft_tokens or 1,
         )
 
     def forward_decode(
@@ -285,7 +294,17 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
         **kwargs,
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_target_verify():
-            raise NotImplementedError("Triton SDSA does not support verify.")
+            return self._verify(
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                save_kv_cache,
+                sdsa_index_q,
+                sdsa_index_w,
+                sdsa_index_k,
+            )
         if int(forward_batch.seq_lens_cpu.max()) <= self.sparse.index_topk:
             if save_kv_cache:
                 self._store_index(layer, forward_batch, sdsa_index_k)
@@ -303,6 +322,29 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
             forward_batch.req_pool_indices.tolist(),
             forward_batch.seq_lens_cpu.tolist(),
             forward_batch.extend_seq_lens_cpu,
+        )
+        return out.flatten(1)
+
+    def _verify(
+        self, q, k, v, layer, forward_batch, save_kv_cache, index_q, index_w, index_k
+    ) -> torch.Tensor:
+        """Chained draft tokens, each a decode row over the keys up to its own."""
+        rows = q.shape[0]
+        if save_kv_cache:
+            self._store(layer, forward_batch, k, v, index_k)
+        # Positions are token indices (NoPE), so a token sees position + 1 keys.
+        seq_lens = forward_batch.positions[:rows] + 1
+        requests = forward_batch.req_pool_indices.repeat_interleave(
+            forward_batch.spec_info.draft_token_num, output_size=rows
+        )
+        out = self.sparse.decode(
+            q.view(rows, layer.tp_q_head_num, layer.head_dim),
+            layer.scaling,
+            index_q,
+            index_w,
+            self._caches(layer),
+            requests,
+            seq_lens,
         )
         return out.flatten(1)
 
