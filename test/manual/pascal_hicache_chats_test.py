@@ -62,7 +62,9 @@ def ask(url: str, prompt: str, new_tokens: int) -> dict:
             usage = chunk.get("usage") or usage
             tiers = (chunk.get("sglext") or {}).get("cached_tokens_details") or tiers
             for choice in chunk.get("choices", ()):
-                piece = choice["delta"].get("content") or ""
+                delta = choice["delta"]
+                # A thinking model's first words arrive as reasoning.
+                piece = delta.get("reasoning_content") or delta.get("content") or ""
                 if piece and first is None:
                     first = time.perf_counter()
                 text += piece

@@ -15,6 +15,7 @@ from sglang.kernels.ops.kvcache.hicache import (
     can_use_page_unified_load_back_jit_kernel,
     can_use_page_unified_write_back_jit_kernel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
     xpu_transfer_ops_take_row_stride,
@@ -214,6 +215,15 @@ def _host_memory_allocation_bytes(
     return plain, 0
 
 
+def _host_memory_reserve_bytes() -> int:
+    reserve_gb = envs.SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB.get()
+    if reserve_gb is None:
+        return HICACHE_HOST_MEMORY_RESERVE_BYTES
+    if reserve_gb < 0:
+        raise ValueError("SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB must not be negative.")
+    return int(reserve_gb * 1024**3)
+
+
 def host_memory_budget_plain_hugetlb(
     allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]] = None,
     device: Optional[Union[str, torch.device]] = None,
@@ -235,7 +245,7 @@ def host_memory_budget_plain_hugetlb(
     """
     plain = (
         available_host_memory_bytes(allow_cgroup_fallback=not auto_size)
-        - HICACHE_HOST_MEMORY_RESERVE_BYTES
+        - _host_memory_reserve_bytes()
     )
     pool = 0
     page_size, mode = page_size_and_mode or _hugetlb_page_size_and_mode(

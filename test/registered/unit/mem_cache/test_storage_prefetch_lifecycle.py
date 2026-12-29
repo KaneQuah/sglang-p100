@@ -788,6 +788,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         cache, _, req = _staged_fixture()
         cache.host_memory_mode = "cache"
         cache.buffer_pipeline = None
+        cache.prefetch_stop_policy = "best_effort"
         cache.cache_controller.prefetch_rate_limited = lambda: True
         tokens = array("q", range(10))
         cache.prefetch_from_storage(
@@ -802,6 +803,63 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         self.assertEqual(retries.pop_ready([head, req], 2, 8), [])
         self.assertEqual(retries.pop_ready([head, req], 2, 8), [])
         self.assertEqual(retries.pop_ready([head, req], 2, 8), [(req, 10)])
+
+    def test_wait_complete_holds_a_rate_limited_queue_head(self):
+        """The limiter opens as the transfers ahead finish, so the head waits for
+        it instead of computing a prefix that storage may hold."""
+        cache, _, req = _staged_fixture()
+        cache.host_memory_mode = "cache"
+        cache.buffer_pipeline = None
+        cache.prefetch_stop_policy = "wait_complete"
+        cache.cache_controller.prefetch_rate_limited = lambda: True
+        cache._is_pp_ticketed = Mock(return_value=False)
+        tokens = array("q", range(10))
+        cache.prefetch_from_storage(
+            req.cache_request_handle,
+            0,
+            tokens[2:],
+            matched_prefix_tokens=tokens[:2],
+            storage_hit_end=10,
+        )
+        retries = cache.storage_prefetch_retries
+        retries._capacity_available = lambda: limiter_open
+        limiter_open = False
+        other = SimpleNamespace(rid="other", storage_prefetch_retry_attempts=0)
+        retries.wait_capacity(other.rid)
+        queue = [req, other]
+        for _ in range(3):
+            self.assertEqual(retries.pop_ready(queue, 1, 8), [])
+            self.assertFalse(cache.check_prefetch_progress(req.cache_request_handle))
+        limiter_open = True
+        # One re-issue a pass: the first may close the limiter for the second.
+        self.assertEqual(retries.pop_ready(queue, 1, 8), [(req, 10)])
+        self.assertTrue(cache.check_prefetch_progress(req.cache_request_handle))
+        self.assertTrue(retries.awaits_capacity(other.rid))
+        # A spent budget releases the hold even while the limiter is closed.
+        other.storage_prefetch_retry_attempts = 8
+        limiter_open = False
+        self.assertEqual(retries.pop_ready(queue, 1, 8), [])
+        self.assertFalse(retries.awaits_capacity(other.rid))
+
+    def test_prefetch_demotes_idle_device_prefixes_for_host_room(self):
+        """Write-through keeps the host copy of a prefix that is on the device, so
+        host room for a storage hit can need a device eviction first."""
+        for write_back, free, device_evictions in (
+            (False, 2, 1),
+            (False, 8, 0),
+            (True, 2, 0),
+        ):
+            with self.subTest(write_back=write_back, free=free):
+                cache, _, _ = _staged_fixture()
+                cache.tree_core.is_write_back = write_back
+                cache.cache_controller.mem_pool_host.available_size = lambda: free
+                cache.evict_host = Mock(return_value=0)
+                cache.evict = Mock()
+                cache._evict_host_for_prefetch(8)
+                self.assertEqual(cache.evict.call_count, device_evictions)
+                if device_evictions:
+                    self.assertEqual(cache.evict.call_args.args[0].num_tokens, 6)
+                    self.assertEqual(cache.evict_host.call_args.args, (6,))
 
     def test_staged_hold_drops_after_bounded_admission_deferrals(self):
         """A hold that cannot be materialized after max_staged_admission_defers

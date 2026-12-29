@@ -663,6 +663,17 @@ class TestHostMemoryBudget(CustomTestCase):
                 )
                 self.assertEqual(budget, expected)
 
+    def test_reserve_can_be_lowered(self):
+        gib = 1024**3
+        with envs.SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB.override(1.5):
+            budget = self._budget_for(
+                self._hugetlb_allocator(0), "cuda", available=8 * gib, ranks=2
+            )
+        self.assertEqual(budget, int(6.5 * gib) // 2)
+        with envs.SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB.override(-1.0):
+            with self.assertRaises(ValueError):
+                base._host_memory_reserve_bytes()
+
     def test_plain_budget_page_alignment(self):
         mib = 1024**2
         reserve = base.HICACHE_HOST_MEMORY_RESERVE_BYTES

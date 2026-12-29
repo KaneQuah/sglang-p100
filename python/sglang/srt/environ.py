@@ -996,6 +996,9 @@ class Envs:
     # ===================================================================
     # HiCache storage backends and mmap allocation
     # ===================================================================
+    # Host RAM in GiB that HiCache pool sizing leaves free for the OS and other
+    # processes; None keeps the built-in 10.
+    SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB = EnvFloat(None)
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
