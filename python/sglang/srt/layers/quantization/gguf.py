@@ -227,11 +227,11 @@ def _pascal_neo() -> bool:
     return neo.enabled()
 
 
-def _pascal_split_repack(w: torch.Tensor, qt: int):
-    """Q8_0 -> Q8_0R and K = 2048 Q6_K -> Q6R for a split group (as repack_linear_weights)."""
+def _pascal_split_repack(w: torch.Tensor, qt: int, wide: bool):
+    """Q8_0 -> Q8_0R and Q6_K -> Q6R for a split group (as repack_linear_weights)."""
     from sglang.srt.pascal.gguf import repack_matrix
 
-    return repack_matrix(w, qt)
+    return repack_matrix(w, qt, wide)
 
 
 def fused_mul_mat_gguf(
@@ -669,7 +669,7 @@ class GGUFLinearMethod(LinearMethodBase):
             if is_pascal():
                 from sglang.srt.pascal.gguf import repack_linear_weights
 
-                repack_linear_weights(layer)
+                repack_linear_weights(layer, wide=self.params_dtype == torch.float16)
 
     def _create_padded_weight_param(self, layer: torch.nn.Module):
         """Create padded weight parameter for GGUF MergedLinear layer."""
@@ -710,7 +710,7 @@ class GGUFLinearMethod(LinearMethodBase):
                     w = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
                     w = w.to(qweight.device).contiguous()
                     if _pascal_split_repack is not None:
-                        w, qt = _pascal_split_repack(w, qt)
+                        w, qt = _pascal_split_repack(w, qt, self.params_dtype == torch.float16)
                     groups.append((w, qt))
                 qweight.data_container.clear()
                 layer._gguf_split = groups
