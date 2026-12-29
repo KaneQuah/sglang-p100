@@ -56,6 +56,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import clamped_relu2, shard_gdp_rows
 from sglang.srt.pascal import merged_steps
+from sglang.srt.pascal.host_experts import begin_experts
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -581,16 +582,23 @@ class NemoChonkMoE(nn.Module):
         )
         self.tp_size = get_parallel().tp_size
 
-    def forward(
-        self, x: torch.Tensor, routed_input: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The shared and the routed output; their sum is the block's."""
+    def route(self, routed_input: torch.Tensor):
+        """The experts of ``routed_input``. Those in RAM start on their way to the card,
+        so call this before the mixer, which then runs beside the copies."""
         router_logits = merged_steps.router_logits(routed_input, self.gate)
         if router_logits is None:
             router_logits = torch.matmul(routed_input.float(), self.gate.t())
         topk_output = self.topk(routed_input, router_logits)
-        routed = self.experts(self.latent_down(routed_input)[0], topk_output)
+        begin_experts(self.experts, topk_output)
+        return topk_output
+
+    def forward(
+        self, x: torch.Tensor, routed_input: torch.Tensor, topk_output
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The shared and the routed output; their sum is the block's."""
+        # The shared expert first: experts from RAM may still be on their way.
         shared = self.shared_expert(x)
+        routed = self.experts(self.latent_down(routed_input)[0], topk_output)
         if self.tp_size > 1:
             # One all-reduce sums both partial outputs.
             both = torch.cat([routed, shared], dim=-1)
@@ -654,6 +662,7 @@ class NemoChonkLayer(nn.Module):
         streams, (x, *routed) = write_and_read(
             streams, pending, self.mixer_residual, *routed_read
         )
+        routed += [self.mlp.route(r) for r in routed]
         pending = self.mixer_residual, (self.mixer(x, forward_batch),)
         if self.ffn_type != "none":
             streams, (x,) = write_and_read(streams, pending, self.ffn_residual)

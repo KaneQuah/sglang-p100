@@ -52,7 +52,7 @@ def _decide(
         run_w[i] = topk_weights[i] if e >= 0 else 0.0
 
 
-def _gather(hosts, gpus, row_bytes, src, dst, count):
+def _gather(hosts, gpus, row_bytes, src, dst, count, blocks):
     for host, gpu, size in zip(hosts.tolist(), gpus.tolist(), row_bytes.tolist()):
         for i in range(int(count)):
             ctypes.memmove(gpu + int(dst[i]) * size, host + int(src[i]) * size, size)
@@ -73,9 +73,11 @@ class TestExpertSlots(CustomTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _step(self, ids):
+    def _step(self, ids, begin=False):
         ids = torch.tensor(ids)
         weights = torch.rand(ids.shape)
+        if begin:
+            self.slots.begin(weights, ids)
         up, down, slot_weights, slot_ids = self.slots.resident(weights, ids)
         routed = ids >= 0
         torch.testing.assert_close(up[slot_ids[routed]], self.up[ids[routed]])
@@ -93,6 +95,15 @@ class TestExpertSlots(CustomTestCase):
                 EXPERTS, generator=torch.Generator().manual_seed(seed)
             )
             self._step([order[:TOP_K].tolist()])
+
+    def test_copies_begun_early_serve_the_same_routes(self):
+        self.assertEqual(self._step([[3, 9, 1]], begin=True), 3)
+        self.assertEqual(int(self.slots._step), 1)
+        # Begun for other routes, or for a batch too large for the slots
+        self.slots.begin(torch.rand(1, TOP_K), torch.tensor([[4, 5, 6]]))
+        self.assertEqual(self._step([[7, 8, 1]]), 2)
+        self.slots.begin(torch.rand(3, TOP_K), torch.zeros(3, TOP_K))
+        self.assertIsNone(self.slots._begun)
 
     def test_only_batches_that_fit_use_the_slots(self):
         self.assertTrue(self.slots.holds(torch.zeros(2, TOP_K)))
