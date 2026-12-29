@@ -1,6 +1,6 @@
 """The small steps of an Inkling 2 layer on a P100, merged: CUDA JIT kernels.
 
-``inkling2_mix`` makes the inputs of a layer's projections and experts, ``inkling2_heads`` turns the projections into
+``inkling2_mix`` and ``inkling2_control`` make the inputs of a layer's projections and experts, ``inkling2_heads`` turns the projections into
 what attention reads. The other implementation of each is the chain of PyTorch operations in
 srt/models/inkling2_gguf.py, which takes any shape; the kernels of kernels/jit/csrc/inkling2 beside this one compute
 in BF16 or need newer cards.
@@ -35,13 +35,15 @@ class ConvState(NamedTuple):
 
 
 @cache_once
-def _module(hidden: int) -> Module:
+def _module(hidden: int, rank: int) -> Module:
     return load_jit(
         "inkling2_step_pascal",
         str(hidden),
+        str(rank),
         cuda_files=["inkling2/step_pascal.cuh"],
         cuda_wrappers=[
             ("mix", f"inkling2_mix_run<{hidden}>"),
+            ("control", f"inkling2_control_run<{hidden}, {rank}>"),
             ("heads", f"inkling2_heads_run<{_HEAD_DIM}, {_REL_DIM}>"),
             ("router", f"inkling2_router_run<{hidden}>"),
         ],
@@ -74,14 +76,16 @@ def _meeting(device: torch.device, hidden: int) -> torch.Tensor:
         # Its zeros would come with a replay, not now.
         raise RuntimeError("inkling2_mix must run once before a CUDA graph is captured")
     # meeting_size in step_pascal.cuh
-    size = 8 + hidden // 128 * 128
+    size = 8 + hidden // 128 * 32
     return torch.zeros(MAX_TOKENS, size, dtype=torch.int64, device=device)
 
 
 class Mixed(NamedTuple):
     x: torch.Tensor
-    out: Optional[torch.Tensor]
-    messages: Optional[torch.Tensor]  # in a loop: [T, 4, D]
+    out: Optional[torch.Tensor]  # normalized inputs [T, Q, D] fp16, without a loop
+    messages: Optional[torch.Tensor]  # with one: [T, 4, D]
+    mixes: Optional[torch.Tensor]  # [T, C, D]
+    pairs: Optional[torch.Tensor]  # [T, C, 2 D] fp16
 
 
 def inkling2_mix(
@@ -90,6 +94,7 @@ def inkling2_mix(
     finished: int,
     queries: Optional[torch.Tensor],
     *,
+    rank: int,
     mix_eps: float,
     delta: Optional[torch.Tensor] = None,
     conv_weight: Optional[torch.Tensor] = None,
@@ -98,7 +103,7 @@ def inkling2_mix(
     add: bool = True,
     norm: Optional[torch.Tensor] = None,
     norm_eps: float = 0.0,
-    controllers: Optional[torch.Tensor] = None,
+    controllers: int = 0,
     bank: Optional[torch.Tensor] = None,
     message_queries: Optional[torch.Tensor] = None,
     messages: Optional[torch.Tensor] = None,
@@ -107,25 +112,22 @@ def inkling2_mix(
 
     With ``delta`` [T, D] fp16, x becomes conv(delta), plus x if ``add``; the windows move on. ``states``
     [T, MAX_STATES, D] fp32 holds ``finished`` normalized blocks; the normalized x is written behind them. A mix is
-    the attention of a query [Q, D] over these rows, or x itself without queries.
-
-    Without ``controllers``, ``out`` [T, Q, D] fp16 is the mixes normalized with the weights ``norm`` [Q, D], or None
-    without these. In a loop, ``out`` [T, C, D] fp32 is the mixes after their 3 or 1 controllers (of attention or the
-    experts), which overwrite them with ``messages``, made from ``bank`` [T, 2, D] and ``message_queries`` [4, D] in a
-    layer's first call. ``controllers`` is an int64 table [3, C] on the CPU: the addresses of the contiguous fp16
-    matrices down [64, 2 D], gain and forget [D, 64]; keep them alive.
+    the attention of a query [Q, D] over these rows, or x itself without queries. Without ``controllers`` the mixes
+    are normalized with the weights ``norm`` [Q, D], or not returned without these. With 3 or 1 of them (attention or experts), their inputs are
+    made instead, from ``messages``, or from ``bank`` [T, 2, D] and ``message_queries`` [4, D] in a layer's first call.
     """
     tokens, hidden = x.shape
     x_new = x if delta is None else torch.empty_like(x)
-    out, loop = None, controllers is not None
-    if loop:
+    out = mixes = pairs = None
+    if controllers:
         if messages is None:
             messages = x.new_empty(tokens, _INPUTS, hidden)
-        out = x.new_empty(tokens, controllers.shape[1], hidden)
+        mixes = x.new_empty(tokens, controllers, hidden)
+        pairs = x.new_empty(tokens, controllers, 2 * hidden, dtype=torch.float16)
     elif norm is not None:
         out = x.new_empty(tokens, norm.shape[0], hidden, dtype=torch.float16)
     slots, live, track_mask, track_slots = conv_state or (None,) * 4
-    _module(hidden).mix(
+    _module(hidden, rank).mix(
         x,
         delta,
         conv_weight,
@@ -140,21 +142,34 @@ def inkling2_mix(
         finished,
         queries,
         norm,
-        None if loop else out,
+        out,
         bank,
         message_queries,
         messages,
-        controllers,
-        out if loop else None,
+        mixes,
+        pairs,
         _meeting(x.device, hidden),
         mix_eps,
         norm_eps,
     )
-    return Mixed(x_new, out, messages)
+    return Mixed(x_new, out, messages, mixes, pairs)
+
+
+def inkling2_control(mixed: Mixed, table: torch.Tensor, rank: int) -> torch.Tensor:
+    """The mixes [T, C, D] fp32 after their controllers. ``table`` [3, C] int64 on the device: the addresses of the
+    contiguous fp16 matrices down [rank, 2 D], gain and forget [D, rank]; keep them alive."""
+    tokens, controllers, hidden = mixed.mixes.shape
+    scratch = mixed.mixes.new_empty(tokens, controllers, rank)
+    out = torch.empty_like(mixed.mixes)
+    _module(hidden, rank).control(
+        mixed.pairs, mixed.mixes, mixed.messages, table, scratch, out
+    )
+    return out
 
 
 def inkling2_heads(
     hidden: int,
+    rank: int,
     query: torch.Tensor,
     rel: torch.Tensor,
     key: torch.Tensor,
@@ -181,7 +196,7 @@ def inkling2_heads(
         part.new_empty(tokens, part.shape[1]) for part in (query, key, value)
     )
     bias = rel_table.new_empty(tokens, rel_scale.shape[0], extent)
-    _module(hidden).heads(
+    _module(hidden, rank).heads(
         query,
         rel,
         key,
@@ -238,11 +253,12 @@ def inkling2_dense(
 def inkling2_router(
     x: torch.Tensor,
     gate: torch.Tensor,
+    rank: int,
     norm: Optional[torch.Tensor] = None,
     eps: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """(x [T, D] fp16, logits [T, E] fp32) of ``gate`` [E, D] fp32; an fp32 ``x`` is RMS-normalized first."""
     logits = gate.new_empty(x.shape[0], gate.shape[0])
     out = None if norm is None else torch.empty_like(x, dtype=torch.float16)
-    _module(gate.shape[1]).router(x, norm, gate, logits, out, eps)
+    _module(gate.shape[1], rank).router(x, norm, gate, logits, out, eps)
     return x if out is None else out, logits

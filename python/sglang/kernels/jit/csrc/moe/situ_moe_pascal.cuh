@@ -292,19 +292,27 @@ __global__ void __launch_bounds__(kDownWarps * 32) down_nvfp4_kernel(
   Routes<TOPK>& routes = *reinterpret_cast<Routes<TOPK>*>(smem);
   const Staged xs = staged(smem + (sizeof(Routes<TOPK>) + 15) / 16 * 16, TOPK * G);
   const int lane = threadIdx.x & 31, warps = blockDim.x >> 5, stride = gridDim.x * warps, t = blockIdx.y;
+  if (threadIdx.x < TOPK) {
+    const int e = ids[t * TOPK + threadIdx.x];
+    routes.rows[threadIdx.x] = w + (int64_t)max(e, 0) * N * RB;
+    routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[t * TOPK + threadIdx.x] * scales[e] * kScaleUnit;
+  }
+  __syncthreads();
   int n = blockIdx.x * warps + (threadIdx.x >> 5);
   const uint8_t* row[TOPK];
   const uint8_t* rest_row[STRIPS + 1];
   float unit[TOPK], rest_unit[STRIPS + 1];
 #pragma unroll
   for (int k = 0; k < TOPK; ++k) {
-    row[k] = w + ((int64_t)max(__ldcg(ids + t * TOPK + k), 0) * N + n) * RB;
+    row[k] = routes.rows[k] + (int64_t)n * RB;
+    unit[k] = routes.unit[k];
   }
   // Strip i of the rest: group 32 FULL + at % REST of expert at / REST
 #pragma unroll
   for (int i = 0; i < STRIPS; ++i) {
     const int at = 32 * i + lane, k = min(at / max(REST, 1), TOPK - 1);
-    rest_row[i] = w + ((int64_t)max(__ldcg(ids + t * TOPK + k), 0) * N + n) * RB;
+    rest_row[i] = routes.rows[k] + (int64_t)n * RB;
+    rest_unit[i] = at < TOPK * REST ? routes.unit[k] : 0.f;
   }
   struct Rows {
     uint2 q[TOPK * FULL + STRIPS];
@@ -325,21 +333,8 @@ __global__ void __launch_bounds__(kDownWarps * 32) down_nvfp4_kernel(
       next.scale[TOPK * FULL + i] = __ldcg(rest_row[i] + 8 * G + g);
     }
   };
-  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I, [&]() {
-    if (n < N) fetch();
-    if (threadIdx.x < TOPK) {
-      const int r = t * TOPK + threadIdx.x, e = ids[r];
-      routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[r] * scales[e] * kScaleUnit;
-    }
-  });
-#pragma unroll
-  for (int k = 0; k < TOPK; ++k)
-    unit[k] = routes.unit[k];
-#pragma unroll
-  for (int i = 0; i < STRIPS; ++i) {
-    const int at = 32 * i + lane;
-    rest_unit[i] = at < TOPK * REST ? routes.unit[min(at / max(REST, 1), TOPK - 1)] : 0.f;
-  }
+  if (n < N) fetch();
+  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I, []() {});
   while (n < N) {
     const Rows now = next;
     const int to = n;

@@ -76,15 +76,10 @@ def test_mix(tokens: int, finished: int, queries: int, controllers: int) -> None
     query = randn(queries, D) if queries else None
     norm = randn(max(queries, 1), D)
     bank, message_queries = randn(tokens, 2, D), randn(4, D)
-    down = [half(RANK, 2 * D, scale=0.02) for _ in range(controllers)]
-    gain, forget = (
-        [half(D, RANK, scale=0.1) for _ in range(controllers)] for _ in range(2)
-    )
-    kwargs = dict(norm=norm)
+    kwargs = {} if controllers else dict(norm=norm)
     if controllers:
-        table = [[w.data_ptr() for w in weights] for weights in (down, gain, forget)]
         kwargs = dict(
-            controllers=torch.tensor(table), bank=bank, message_queries=message_queries
+            controllers=controllers, bank=bank, message_queries=message_queries
         )
     want, windows = convolve(delta, weight, cache, state)
     want += x
@@ -95,6 +90,7 @@ def test_mix(tokens: int, finished: int, queries: int, controllers: int) -> None
             states,
             finished,
             query,
+            rank=RANK,
             mix_eps=MIX_EPS,
             norm_eps=EPS,
             delta=delta,
@@ -119,12 +115,20 @@ def test_mix(tokens: int, finished: int, queries: int, controllers: int) -> None
     check(name, mixed.messages, messages)
     messages = messages[:, :3] if controllers == 3 else messages[:, 3:]
     mixes = mixes.expand(tokens, controllers, D)
+    down = [half(RANK, 2 * D, scale=0.02) for _ in range(controllers)]
+    gain, forget = (
+        [half(D, RANK, scale=0.1) for _ in range(controllers)] for _ in range(2)
+    )
+    table = [[w.data_ptr() for w in weights] for weights in (down, gain, forget)]
+    table = torch.tensor(table, device="cuda")
+    got = step.inkling2_control(mixed, table, RANK)
     pairs = torch.cat([rms_normalize(mixes, MIX_EPS), rms_normalize(messages, MIX_EPS)], -1)  # fmt: skip
     for c in range(controllers):
         hidden = pairs[:, c] @ down[c].float().t()
         g, f = ((hidden @ w[c].float().t()).tanh() for w in (gain, forget))
-        check(name, mixed.out[:, c], mixes[:, c] - f * mixes[:, c] + g * messages[:, c])
+        check(name, got[:, c], mixes[:, c] - f * mixes[:, c] + g * messages[:, c])
     timed(name, run)
+    timed("  its controllers", lambda: step.inkling2_control(mixed, table, RANK))
 
 
 def test_heads(tokens: int, dynamic: bool) -> None:
@@ -145,6 +149,7 @@ def test_heads(tokens: int, dynamic: bool) -> None:
     def run():
         return step.inkling2_heads(
             D,
+            RANK,
             q,
             rel,
             k,
@@ -202,7 +207,7 @@ def test_router(tokens: int, normalize: bool) -> None:
     x = x if normalize else x.half()
 
     def run():
-        return step.inkling2_router(x, gate, norm, EPS)
+        return step.inkling2_router(x, gate, RANK, norm, EPS)
 
     out, logits = run()
     check(name, out, want)

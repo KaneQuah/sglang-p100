@@ -1,7 +1,7 @@
 """A decode step of Inkling 2 with the small operations of a layer merged into a few launches.
 
 A token makes 48 layer visits. With one launch an operation, a visit takes about 60 of them at some 10 us each,
-more than the weights take to read. Here it takes 13. ``run`` computes what
+more than the weights take to read. Here it takes 13, or 17 with loop controllers. ``run`` computes what
 ``Inkling2GGUFModel.forward`` does; prompts and larger batches stay on the separate operations.
 """
 
@@ -82,7 +82,7 @@ def _controller_table(loop: LayerLoop, names: tuple[str, ...]) -> torch.Tensor:
         if any(w.dtype != torch.float16 or not w.is_contiguous() for w in weights):
             raise ValueError(f"unexpected layout of a loop controller's {matrix}")
         rows.append([w.data_ptr() for w in weights])
-    return torch.tensor(rows, dtype=torch.int64)
+    return torch.tensor(rows, dtype=torch.int64, device=loop.message_query.device)
 
 
 def logits(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
@@ -134,6 +134,7 @@ class _Step:
     def __init__(self, model, tau: torch.Tensor, forward_batch: ForwardBatch):
         self.model = model
         self.config = model.config
+        self.rank = model.config.loop_config["gate_rank"] if model.config.loop_core_layers else 64  # fmt: skip
         self.tau = tau
         self.forward_batch = forward_batch
         self.conv_state: Optional[step.ConvState] = None
@@ -173,6 +174,7 @@ class _Step:
             states,
             finished,
             queries,
+            rank=self.rank,
             mix_eps=_MIX_EPS,
             norm_eps=self.config.rms_norm_eps,
             **pending,
@@ -195,6 +197,7 @@ class _Step:
         ]
         q, k, v, bias = step.inkling2_heads(
             self.config.hidden_size,
+            self.rank,
             q,
             rel,
             k,
@@ -226,18 +229,20 @@ class _Step:
             queries = queries.view(-1, x.shape[1])
         if bank is None:
             mixed = self.mix(x, states, finished, queries, norm=tables.norms)
+            inputs = mixed.out
         else:
             mixed = self.mix(
                 x,
                 states,
                 finished,
                 queries,
-                controllers=tables.controllers,
+                controllers=3,
                 bank=bank,
                 message_queries=loop.message_query,
             )
+            inputs = step.inkling2_control(mixed, tables.controllers, self.rank)
         before = mixed.x
-        self._attention(layer, tables, mixed.out, bank is not None, pass_idx)
+        self._attention(layer, tables, inputs, bank is not None, pass_idx)
 
         finished += layer.starts_block
         kwargs = dict(add=not layer.starts_block)
@@ -246,19 +251,24 @@ class _Step:
             mixed = self.mix(
                 before, states, finished, queries, norm=norm.weight[None], **kwargs
             )
-            expert_in, logits = step.inkling2_router(mixed.out[:, 0], layer.mlp.gate)
+            expert_in, logits = step.inkling2_router(
+                mixed.out[:, 0], layer.mlp.gate, self.rank
+            )
         else:
             mixed = self.mix(
                 before,
                 states,
                 finished,
                 queries,
-                controllers=tables.expert_controller,
+                controllers=1,
                 messages=mixed.messages,
                 **kwargs,
             )
+            expert_in = step.inkling2_control(
+                mixed, tables.expert_controller, self.rank
+            )
             expert_in, logits = step.inkling2_router(
-                mixed.out[:, 0], layer.mlp.gate, norm.weight, norm.eps
+                expert_in[:, 0], layer.mlp.gate, self.rank, norm.weight, norm.eps
             )
         out = layer.mlp.experts_of(expert_in, logits)
         self._leave_pending(out, layer.mlp_conv, layer.cache_layers[pass_idx])
