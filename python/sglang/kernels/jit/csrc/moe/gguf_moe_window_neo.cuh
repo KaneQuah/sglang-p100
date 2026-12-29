@@ -377,8 +377,10 @@ __global__ void __launch_bounds__(256) in_kernel(const In p) {
 // One block, a warp a row: softmax top-8 of its 256 logits (route_kernel's picks and weights, renormalized).
 // Then Neo's k_kw_tiles: order[pos] = pair (t * 8 + k), sorted by expert; tiles {expert, first pos, pairs}.
 // Rows from *ntok on are padding: no pairs, weights 0.
+// PICKS (gguf_moe_stream_pascal.cuh): no tiles; order[t * 8 + k] is pick k of row t, and a padding row gets sg -1.
+template <bool PICKS>
 __global__ void route_kernel(const float* __restrict__ lg, const int* __restrict__ ntok, int T, float* __restrict__ wt, int* __restrict__ order,
-                             GTile* __restrict__ tiles, int* __restrict__ ntiles) {
+                             GTile* __restrict__ tiles, int* __restrict__ ntiles, float* __restrict__ sg) {
   __shared__ int id[kMaxPairs], first[kMaxPairs];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, p = threadIdx.x;
   const int tn = ntok ? min(T, *ntok) : T, np = tn * kTopk;
@@ -428,6 +430,11 @@ __global__ void route_kernel(const float* __restrict__ lg, const int* __restrict
     wt[warp * kTopk + lane] = 0.f;
   }
   __syncthreads();
+  if constexpr (PICKS) {
+    if (p < T * kTopk) order[p] = p < np ? id[p] : 0;
+    if (p >= tn && p < T) sg[p] = -1.f;
+    return;
+  }
   int at = 0;
   bool head = false;
   int same = 0, rank = 0;
@@ -548,7 +555,7 @@ inline void gguf_moe_window_run(tvm::ffi::TensorView x, tvm::ffi::TensorView rw,
   int *order = I + Scr::order, *ntiles = I + Scr::ntiles;
   const int nb = (int)blocks;
   in_kernel<<<dim3((int)blocks_in, (T + 3) / 4), 256, 0, st>>>(p);
-  route_kernel<<<1, max(T, 4) * 32, 0, st>>>(F + Scr::lg, nt, T, F + Scr::wt, order, tiles, ntiles);
+  route_kernel<false><<<1, max(T, 4) * 32, 0, st>>>(F + Scr::lg, nt, T, F + Scr::wt, order, tiles, ntiles, nullptr);
   if (type1 == 12) gu_kernel<Q4K><<<nb, KW_GW * 32, 0, st>>>(W1, X, order, tiles, ntiles, F + Scr::h);
   else gu_kernel<Q5K><<<nb, KW_GW * 32, 0, st>>>(W1, X, order, tiles, ntiles, F + Scr::h);
   if (type2 == 12) dn_kernel<Q4K><<<nb, KW_NW * 32, 0, st>>>(W2, F + Scr::h, order, tiles, ntiles, F + Scr::yp);

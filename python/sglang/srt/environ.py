@@ -968,6 +968,9 @@ class Envs:
     # Pascal: run a decode step's small operations as merged kernels, and GGUF mat-vecs with
     # the next row fetched ahead (pascal/merged_steps.py). False restores the separate ones.
     SGLANG_PASCAL_MERGED_STEPS = EnvBool(True)
+    # Pascal: most rows of a decode or verify step whose MoE block runs in the streamed
+    # kernel, up to 8; 0 turns it off (pascal/moe_window.py).
+    SGLANG_PASCAL_MOE_STREAM_ROWS = EnvInt(8)
     # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
     # torch ones (kernels/ops/attention/qsa_select_blocks.py).
     SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
