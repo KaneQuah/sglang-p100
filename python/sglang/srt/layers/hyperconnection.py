@@ -304,7 +304,7 @@ class GatedResidual(nn.Module):
         ):
             from sglang.srt.pascal.hc_mix import fused_ok, pack_fused
 
-            if fused_ok(self.hc_count, self.hidden_size, down.device):
+            if fused_ok(self.hc_count, self.hidden_size, down.shape[0], down.device):
                 inject = (
                     self.block_inject_weight.weight.data
                     if self.block_inject_weight is not None
