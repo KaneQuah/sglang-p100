@@ -23,9 +23,34 @@ def apply_nemochonk_launch_defaults(server_args: Any) -> None:
     if cfg.attention_backend is None:
         # The token-sparse MQA
         defaults["attention_backend"] = "triton"
+    if cfg.speculative_algorithm in ("NEXTN", "EAGLE"):
+        defaults.update(_mtp_defaults(cfg))
     if defaults:
         declare_resolution(server_args, "nemochonk_launch_defaults", **defaults)
         logger.info("NemoChonk launch defaults: %s", defaults)
+
+
+def _mtp_defaults(cfg: Any) -> dict:
+    """One draft token a step: the merged kernels take a verify step of two tokens."""
+    if cfg.speculative_draft_model_path is None:
+        raise ValueError(
+            "NemoChonk's MTP head is a GGUF of its own: pass it as "
+            "--speculative-draft-model-path."
+        )
+    defaults = {}
+    if cfg.speculative_moe_runner_backend is None:
+        defaults["speculative_moe_runner_backend"] = "triton"
+    if (
+        cfg.speculative_num_steps is None
+        and cfg.speculative_eagle_topk is None
+        and cfg.speculative_num_draft_tokens is None
+    ):
+        defaults.update(
+            speculative_num_steps=1,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=2,
+        )
+    return defaults
 
 
 def disable_nemochonk_prefill_cuda_graph(server_args: Any) -> None:

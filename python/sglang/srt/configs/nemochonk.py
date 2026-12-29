@@ -27,6 +27,7 @@ they are plain weights here.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from typing import Any, List, Optional
 
@@ -45,6 +46,7 @@ from sglang.srt.environ import envs
 MODEL_TYPE = "nemochonk"
 ARCH = "NemoChonkForCausalLM"
 VISION_ARCH = "NemoChonkForConditionalGeneration"
+MTP_ARCH = "NemoChonkForCausalLMMTP"
 _IMAGE_TOKEN = "[IMG]"
 _GGUF_ARCH = "nemochonk"
 
@@ -249,6 +251,15 @@ def config_kwargs_from_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def mtp_draft_config(config: NemoChonkConfig) -> NemoChonkConfig:
+    """The config of the draft built from the block after the trunk's layers. A copy: the
+    target may share ``config``."""
+    config = copy.deepcopy(config)
+    config.architectures = [MTP_ARCH]
+    config.num_nextn_predict_layers = 1
+    return config
+
+
 class NemoChonkLayout(NemotronShortcutLayout):
     """Nemotron Shortcut's state shapes over NemoChonk's layer types."""
 
@@ -280,7 +291,7 @@ register_linear_attn_model(
         backend_class_name=(
             "sglang.srt.layers.attention.linear.gdp_triton_backend.TritonGDPAttnBackend"
         ),
-        arch_names=[ARCH, VISION_ARCH],
+        arch_names=[ARCH, VISION_ARCH, MTP_ARCH],
         uses_mamba_radix_cache=True,
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,

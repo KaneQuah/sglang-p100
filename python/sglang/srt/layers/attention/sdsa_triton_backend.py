@@ -214,6 +214,10 @@ class TokenSparseMQA:
 
 
 def create_triton_sdsa_backend(runner: ModelRunner, full_attn_backend):
+    from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+
+    if sdsa_index_head_dim(runner.model_config.hf_config) is None:
+        return full_attn_backend  # the MTP draft's attention is dense
     if not isinstance(full_attn_backend, TritonAttnBackend):
         raise ValueError(
             "NemoChonk's sparse attention needs --attention-backend triton "

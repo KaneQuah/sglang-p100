@@ -163,7 +163,7 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     MTP draft's attention is dense, so its KV pool has no index cache."""
     if not isinstance(hf_config, PretrainedConfig):
         return None
-    if (hf_config.architectures or [None])[0] == MTP_ARCH:
+    if (hf_config.architectures or [None])[0] in (MTP_ARCH, "NemoChonkForCausalLMMTP"):
         return None
     text_config = hf_config.get_text_config()
     if (

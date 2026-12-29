@@ -56,6 +56,19 @@ def repack_iq3s(w: torch.Tensor) -> torch.Tensor:
     return v.index_select(-1, idx).reshape(E, N, 112 * nsb).contiguous()
 
 
+MXFP4 = 39  # ggml's type
+MXFP4R = 139  # MXFP4 rows with aligned nibbles for the lane-8 kernels (repack_mxfp4)
+
+
+def repack_mxfp4(w: torch.Tensor) -> torch.Tensor:
+    """MXFP4 rows [..., 17 * 8 n] -> the same values as type 139: per 256 columns the exponent
+    bytes of the 8 blocks, then their 16 nibble bytes each."""
+    blocks = w.view(*w.shape[:-1], -1, 8, 17)
+    # The kernels build 2^(e - 128) as an fp32's exponent, which e = 0 (2^-128) does not fit.
+    exponents = blocks[..., 0].clamp_min(1)
+    return torch.cat([exponents, blocks[..., 1:].flatten(-2)], dim=-1).flatten(-2)
+
+
 def repack_q6k_down(w: torch.Tensor) -> torch.Tensor:
     """Q6_K expert rows of nsb (1 or 2) super-blocks [E, N, 210 nsb] -> Q6R [E, N, q6r_row_bytes(nsb)]:
     [ql|qh sb0 (192)][ql|qh sb1][scales sb0 (16)][scales sb1][d sb0][d sb1][pad] (432 / 224 B)."""
