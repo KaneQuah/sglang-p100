@@ -1711,6 +1711,9 @@ class Qwen4ExpPLELayer(nn.Module):
                 conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
+        if batch.query_start_loc is not None and batch.lengths.shape[0] > 1:
+            return self._packed_short_conv(x, forward_batch, batch, conv_state)
+
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
         padded_seq = x.new_zeros(
             (batch.lengths.shape[0], batch.tokens_per_seq, self.conv_channels)
@@ -1804,6 +1807,59 @@ class Qwen4ExpPLELayer(nn.Module):
 
         del conv_input
         output = conv_output[batch.req_indices, batch.token_offsets]
+        del conv_output
+        return F.silu(output, inplace=True)
+
+    def _packed_short_conv(
+        self,
+        x: torch.Tensor,
+        forward_batch: ForwardBatch,
+        batch: _PLEBatch,
+        conv_state: torch.Tensor,
+    ) -> torch.Tensor:
+        """The convolution of a prompt chunk with several requests, laid end to end as
+        ``[state 0 | tokens 0 | state 1 | tokens 1 | ...]``.
+
+        One padded row a request would take requests x longest request: a long prompt read
+        together with three short ones needs four times the memory of its own tokens."""
+        width = self.short_conv_state_len
+        requests, tokens = batch.lengths.shape[0], x.shape[0]
+        rows = torch.arange(requests, device=x.device)
+        starts = batch.query_start_loc[:requests] + rows * width
+
+        def _columns(offsets: torch.Tensor) -> torch.Tensor:
+            """The ``width`` columns from ``offsets`` on in each request's part."""
+            columns = torch.arange(width, device=x.device)
+            return ((starts + offsets).unsqueeze(1) + columns).flatten()
+
+        def _state_at(offsets: torch.Tensor) -> torch.Tensor:
+            state = conv_input.index_select(1, _columns(offsets))
+            return state.view(self.conv_channels, requests, width).transpose(0, 1).to(
+                conv_state.dtype
+            )
+
+        # Where each token's output lands: the convolution drops the first ``width`` columns.
+        targets = torch.arange(tokens, device=x.device) + batch.req_indices * width
+        conv_input = x.new_empty((self.conv_channels, tokens + requests * width))
+        conv_input[:, targets + width] = x.transpose(0, 1)
+        state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
+        conv_input[:, _columns(torch.zeros_like(rows))] = state.transpose(0, 1).flatten(1)
+        conv_output = F.conv1d(
+            conv_input.unsqueeze(0),
+            self.conv1d.weight.to(dtype=x.dtype),
+            bias=None,
+            dilation=self.short_conv_dilation,
+            groups=self.conv_channels,
+        ).squeeze(0)
+
+        conv_state[batch.state_indices] = _state_at(batch.lengths)
+        track = _ple_track_targets(forward_batch, batch)
+        if track is not None:
+            track_indices, track_offsets = track
+            conv_state[track_indices] = _state_at(track_offsets)
+
+        del conv_input
+        output = conv_output.transpose(0, 1).index_select(0, targets)
         del conv_output
         return F.silu(output, inplace=True)
 
