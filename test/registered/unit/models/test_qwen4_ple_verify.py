@@ -3,7 +3,7 @@ forward leaves no prefetch pending."""
 
 import unittest
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -191,6 +191,69 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                     untouched = [1, 2, 3, 5] if pp_spec else [3, 4, 5, 6]
                     self.assertTrue(scratch[untouched].eq(-99).all())
                     torch.testing.assert_close(case.ngram.context, before)
+
+
+class TestQwen4PromptShortConv(CustomTestCase):
+    def test_a_chunk_of_several_requests_matches_the_padded_rows_without_their_memory(self):
+        channels, kernel, dilation = 8, 4, 3
+        history = (kernel - 1) * dilation
+        layer = SimpleNamespace(
+            layer_id=0,
+            conv_channels=channels,
+            short_conv_dilation=dilation,
+            short_conv_state_len=history,
+            conv1d=SimpleNamespace(weight=torch.randn(channels, 1, kernel)),
+        )
+        layer._packed_short_conv = MethodType(
+            qwen4_exp.Qwen4ExpPLELayer._packed_short_conv, layer
+        )
+        # One long prompt with short ones, one shorter than the history, and an unused row.
+        lengths = [200, 5, 40, 0]
+        rows, tokens = len(lengths), sum(lengths)
+        starts = torch.tensor([0, *lengths]).cumsum(0)
+        req_indices = torch.repeat_interleave(torch.arange(rows), torch.tensor(lengths))
+        batch = SimpleNamespace(
+            mode=ForwardMode.EXTEND,
+            use_decode_fast_path=False,
+            lengths=torch.tensor(lengths),
+            tokens_per_seq=max(lengths),
+            req_indices=req_indices,
+            token_offsets=torch.arange(tokens) - starts[req_indices],
+            state_indices=torch.tensor([3, 1, 5, 0]),
+        )
+        track = torch.tensor([2, 4, 6, 0]), torch.tensor([128, 0, 32, 0])
+        x, before = torch.randn(tokens, channels), torch.randn(7, channels, history)
+        results = []
+        for packed in (False, True):
+            batch.query_start_loc = starts if packed else None
+            state, sizes = before.clone(), []
+            router = SimpleNamespace(
+                read=lambda *_: SimpleNamespace(
+                    view=SimpleNamespace(layer_cache=lambda _: state), view_layer_id=0
+                )
+            )
+            conv1d = torch.nn.functional.conv1d
+
+            def _conv1d(value, *args, **kwargs):
+                sizes.append(value.numel())
+                return conv1d(value, *args, **kwargs)
+
+            with (
+                patch.object(
+                    qwen4_exp,
+                    "get_token_to_kv_pool",
+                    return_value=SimpleNamespace(layer_router=router),
+                ),
+                patch.object(qwen4_exp, "_ple_track_targets", return_value=track),
+                patch.object(qwen4_exp.F, "conv1d", _conv1d),
+            ):
+                output = qwen4_exp.Qwen4ExpPLELayer._short_conv(layer, x, None, batch)
+            results.append((output, state[1:], sizes))
+        (padded, padded_state, padded_size), (packed, packed_state, packed_size) = results
+        torch.testing.assert_close(packed, padded)
+        torch.testing.assert_close(packed_state, padded_state)
+        self.assertEqual(packed_size, [channels * (tokens + rows * history)])
+        self.assertEqual(padded_size, [channels * rows * (max(lengths) + history)])
 
 
 class _FailingLayer:
