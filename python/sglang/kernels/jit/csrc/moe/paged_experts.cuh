@@ -45,6 +45,7 @@ constexpr int kDecideThreads = 256;
 __global__ void paged_experts_decide_kernel(
     const int32_t* topk,   // [T] routed expert ids of the step (negative: padding)
     const float* weights,  // [T] their router weights
+    const int32_t* expert_row,  // [E] row of each expert in the host store; null: row = expert
     int T,
     int E,
     int K,
@@ -86,7 +87,7 @@ __global__ void paged_experts_decide_kernel(
     const int e = s_topk[i];
     if (e < 0 || e >= E) continue;
     const int s = s_expert_slot[e];
-    if (s >= 0) s_lastuse[s] = now;
+    if (s >= 0 && s_lastuse[s] != INT_MAX) s_lastuse[s] = now;  // INT_MAX: a slot for good
   }
   __syncthreads();
 
@@ -132,7 +133,7 @@ __global__ void paged_experts_decide_kernel(
         s_slot_expert[victim] = e;
         s_expert_slot[e] = victim;
         s_lastuse[victim] = now;
-        src[n] = e;
+        src[n] = expert_row != nullptr ? expert_row[e] : e;
         dst[n] = victim;
       }
       ++n;
@@ -555,7 +556,8 @@ void paged_experts_decide(
     tvm::ffi::TensorView dst,
     tvm::ffi::TensorView count,
     tvm::ffi::TensorView run_ids,
-    tvm::ffi::TensorView run_w) {
+    tvm::ffi::TensorView run_w,
+    tvm::ffi::TensorView expert_row) {
   using namespace sglang::host;
   using sglang::kDLGPU;
 
@@ -573,6 +575,8 @@ void paged_experts_decide(
   TensorMatcher({T}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(topk).verify(run_ids);
   TensorMatcher({T}).with_dtype<float>().with_device<kDLGPU>(device_).verify(weights).verify(run_w);
   TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(step).verify(count);
+  const bool rows = expert_row.size(0) > 0;
+  if (rows) TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_row);
   RuntimeCheck(T.unwrap() <= K.unwrap(), "paged_experts_decide needs at most K routed entries, got ", T.unwrap());
 
   // The kernel stages expert_slot[E], slot_expert[K], slot_lastuse[K], topk[T], miss[T], step[1], count[1].
@@ -590,6 +594,7 @@ void paged_experts_decide(
       paged_experts_decide_kernel,
       static_cast<const int32_t*>(topk.data_ptr()),
       static_cast<const float*>(weights.data_ptr()),
+      rows ? static_cast<const int32_t*>(expert_row.data_ptr()) : nullptr,
       static_cast<int>(T.unwrap()),
       static_cast<int>(E.unwrap()),
       static_cast<int>(K.unwrap()),

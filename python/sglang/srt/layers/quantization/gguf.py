@@ -1054,6 +1054,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         if in_host_memory and slots is not None and slots.can_run_in_pieces():
             in_host_memory = False
             output = slots.run_in_pieces(run, topk_ids).to(x.dtype)
+        elif in_host_memory and w1.numel() == 0:  # split_layer: no tensor has every expert
+            raise RuntimeError(
+                f"{topk_ids.numel()} routes in a captured graph need as many "
+                "SGLANG_PASCAL_EXPERT_SLOTS (or a lower --cuda-graph-max-bs-decode)"
+            )
         else:
             output = run(w1, w2, topk_ids)
         if staged is not None:

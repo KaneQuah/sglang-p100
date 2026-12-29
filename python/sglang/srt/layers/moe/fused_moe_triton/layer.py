@@ -2195,7 +2195,7 @@ class FusedMoE(torch.nn.Module):
 
         Blocks collected one by one and stacked at the end cost twice their size, and the heap kept
         what they had taken: a host that holds experts in RAM (SGLANG_PASCAL_HOST_EXPERTS) ran out."""
-        from sglang.srt.pascal.host_experts import is_host_layer
+        from sglang.srt.pascal.host_experts import is_host_layer, split_layer
 
         parts = 2 if shard_id != "w2" and self.moe_runner_config.is_gated else 1
         rows = block.shape[0]
@@ -2215,7 +2215,10 @@ class FusedMoE(torch.nn.Module):
         del param.expert_stack, param.expert_blocks
         # SGLANG_PASCAL_HOST_EXPERTS layers stay on the host; finalize_host_module moves them to
         # pinned RAM, so they never stage through the GPU as a whole model.
-        if not is_host_layer(self.layer_id):
+        split = split_layer(self, "w2_qweight" if shard_id == "w2" else "w13_qweight", stack)
+        if split is not None:
+            stack = split
+        elif not is_host_layer(self.layer_id):
             stack = stack.to(torch.cuda.current_device())
         param.materialize((0,), dtype=stack.dtype, device=stack.device)
         param.data = stack

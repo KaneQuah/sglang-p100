@@ -13,12 +13,16 @@ through the GPU as a whole, so a model larger than the card loads.
 SGLANG_PASCAL_HOST_EXPERTS: MoE layer ids, e.g. "0-9" or "0-4,20,30-39".
 A bare number N means layers 0..N-1. Empty or unset turns this off.
 SGLANG_PASCAL_EXPERT_SLOTS: experts each of those layers keeps in VRAM (ExpertSlots).
+SGLANG_PASCAL_EXPERT_PLAN: instead of whole layers, the most used experts of every layer stay
+in VRAM and only the others live in RAM (``split_layer``; the file comes from expert_plan.py).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from collections.abc import Sequence
 from functools import lru_cache
 
 import torch
@@ -58,6 +62,22 @@ def is_host_layer(layer_id) -> bool:
     return layer_id is not None and int(layer_id) in host_layers()
 
 
+@lru_cache(maxsize=1)
+def expert_plan() -> dict[int, list[int]]:
+    """SGLANG_PASCAL_EXPERT_PLAN: layer -> the experts that stay in VRAM."""
+    path = envs.SGLANG_PASCAL_EXPERT_PLAN.get()
+    if not path:
+        return {}
+    if host_layers() or envs.SGLANG_PASCAL_EXPERT_SLOTS.get() < 2:
+        raise ValueError(
+            "SGLANG_PASCAL_EXPERT_PLAN needs SGLANG_PASCAL_EXPERT_SLOTS and excludes "
+            "SGLANG_PASCAL_HOST_EXPERTS"
+        )
+    with open(path) as f:
+        plan = json.load(f)["layers"]
+    return {int(layer): sorted(set(experts)) for layer, experts in plan.items()}
+
+
 class _CudaView:
     """__cuda_array_interface__ over a mapped host pointer (torch.as_tensor aliases it)."""
 
@@ -81,27 +101,31 @@ _TYPESTR = {
 def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     """Copy ``t`` (CPU or CUDA) into pinned host memory and return a contiguous CUDA
     tensor aliasing it. The pinned buffer is kept alive on the returned tensor."""
-    global _hosted_bytes
     t = t.contiguous()
     # Exact size: torch's pinned allocator rounds up to a power of two, which cost
     # several GB of RAM over the expert layers.
     host = pinned_host(t.shape, t.dtype)
     host.copy_(t)
+    return _map_host(host, layer_id)
+
+
+def _map_host(host: torch.Tensor, layer_id=None) -> torch.Tensor:
+    global _hosted_bytes
     dev = torch.device("cuda", torch.cuda.current_device())
     view = torch.as_tensor(
-        _CudaView(host.data_ptr(), t.shape, _TYPESTR[t.dtype]), device=dev
+        _CudaView(host.data_ptr(), host.shape, _TYPESTR[host.dtype]), device=dev
     )
     assert view.data_ptr() == host.data_ptr(), (
         "pinned memory is not device-mapped (no UVA?)"
     )
     _backings.append(host)
-    _hosted_bytes += t.numel() * t.element_size()
+    _hosted_bytes += host.numel() * host.element_size()
     if layer_id is not None:
         logger.info(
             "Pascal host experts: layer %s %s %.0f MB in pinned RAM (total %.2f GB)",
             layer_id,
-            tuple(t.shape),
-            t.numel() * t.element_size() / 2**20,
+            tuple(host.shape),
+            host.numel() * host.element_size() / 2**20,
             _hosted_bytes / 2**30,
         )
     return view
@@ -109,6 +133,9 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
 
 # Blocks of a copy that runs beside compute: one that fills its SM, so no other waits with it.
 _BESIDE_COMPUTE_BLOCKS = 1
+
+
+_FOR_GOOD = 2**31 - 1  # last use of a slot that keeps its expert
 
 
 def _route_key(topk_ids: torch.Tensor):
@@ -128,6 +155,10 @@ class ExpertSlots:
     (``run_in_pieces``): the kernels' own reads of mapped memory are small and slow,
     and a prompt chunk may read an expert many times, so each expert is copied once.
     ``pinned``: the CPU tensors behind ``hosts``, the source of those copies.
+
+    ``fixed``: experts that never leave VRAM (``split_layer``). They hold the first slots,
+    ``tables`` (which has room for ``num_slots`` more) comes with them filled in, and ``hosts``
+    has the other experts only, in ascending order.
     """
 
     def __init__(
@@ -135,11 +166,14 @@ class ExpertSlots:
         hosts: list[torch.Tensor],
         num_slots: int,
         pinned: list[torch.Tensor] | None = None,
+        fixed: Sequence[int] = (),
+        tables: list[torch.Tensor] | None = None,
     ):
-        num_experts = hosts[0].shape[0]
+        self.num_fixed = len(fixed)
+        num_experts = hosts[0].shape[0] + self.num_fixed
         device = hosts[0].device
-        self.num_slots = min(num_slots, num_experts)
-        self.tables = [
+        self.num_slots = min(self.num_fixed + num_slots, num_experts)
+        self.tables = tables or [
             torch.empty((self.num_slots, *h.shape[1:]), dtype=h.dtype, device=device)
             for h in hosts
         ]
@@ -166,6 +200,18 @@ class ExpertSlots:
         self._slot_expert = state(self.num_slots, -1)
         self._expert_slot = state(num_experts, -1)
         self._slot_last_use = state(self.num_slots, 0)
+        self._row = list(range(num_experts))  # of each expert in ``hosts``
+        self._expert_row = None
+        if fixed:
+            self._slot_expert[: self.num_fixed] = torch.tensor(fixed, dtype=torch.int32)
+            for slot, expert in enumerate(fixed):
+                self._expert_slot[expert] = slot
+            self._slot_last_use[: self.num_fixed] = _FOR_GOOD
+            self._row = [-1] * num_experts
+            for row, expert in enumerate(sorted(set(range(num_experts)) - set(fixed))):
+                self._row[expert] = row
+            self._expert_row = torch.tensor(self._row, dtype=torch.int32, device=device)
+        self._fixed_expert_slot = self._expert_slot.clone()
         self._src = state(self.num_slots, 0)
         self._dst = state(self.num_slots, 0)
         self._count = state(1, 0)
@@ -173,7 +219,9 @@ class ExpertSlots:
 
     def holds(self, topk_ids: torch.Tensor) -> bool:
         """Whether every routed expert of the batch is sure to get a slot."""
-        return 0 < topk_ids.numel() <= self.num_slots
+        num_experts = self._expert_slot.numel()
+        free = self.num_slots - (0 if self.num_slots == num_experts else self.num_fixed)
+        return 0 < topk_ids.numel() <= free
 
     def begin(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> None:
         """Start copying a small batch's missing experts beside the kernels that follow;
@@ -224,6 +272,7 @@ class ExpertSlots:
             self._count,
             slot_ids,
             slot_weights,
+            self._expert_row,
         )
         shape = topk_ids.shape
         return slot_weights.view(shape), slot_ids.view(shape)
@@ -243,7 +292,7 @@ class ExpertSlots:
 
     def can_run_in_pieces(self) -> bool:
         """The plan is made on the CPU, which a captured graph cannot replay."""
-        return self.num_slots >= 2 and not (
+        return self.num_slots - self.num_fixed >= 2 and not (
             self._step.is_cuda and torch.cuda.is_current_stream_capturing()
         )
 
@@ -260,7 +309,7 @@ class ExpertSlots:
         counts = torch.bincount(ids.flatten() + 1, minlength=num_experts + 1)[1:]
         state = torch.cat([counts, self._slot_expert.to(counts.dtype)]).tolist()
         held = state[num_experts:]
-        resident, pieces = plan_pieces(state[:num_experts], held)
+        resident, pieces = plan_pieces(state[:num_experts], held, self.num_fixed)
 
         lookup = torch.full((1 + len(pieces), num_experts), -1, dtype=torch.int32)
         for piece, slots in enumerate([resident, *pieces]):
@@ -282,8 +331,8 @@ class ExpertSlots:
         total = compute(0) if resident or not pieces else None
         if pieces:
             # Empty until all pieces are in: if one fails, no slot names a wrong expert.
-            self._slot_expert.fill_(-1)
-            self._expert_slot.fill_(-1)
+            self._slot_expert[self.num_fixed :] = -1
+            self._expert_slot.copy_(self._fixed_expert_slot)
         # Per half, the last kernel that reads it: up to here, any earlier one.
         read = [streams.computed()] * 2
         for piece, slots in enumerate(pieces):
@@ -299,13 +348,16 @@ class ExpertSlots:
         """RAM -> slots, one copy for each run of experts that are neighbours in both."""
         start = 0
         for end in range(1, len(slots) + 1):
-            slot, expert = slots[start]
+            slot, row = slots[start][0], self._row[slots[start][1]]
             count = end - start
-            if end < len(slots) and slots[end] == (slot + count, expert + count):
+            if end < len(slots) and (slots[end][0], self._row[slots[end][1]]) == (
+                slot + count,
+                row + count,
+            ):
                 continue
             for table, source in zip(self.tables, self._pinned):
                 table[slot : slot + count].copy_(
-                    source[expert : expert + count], non_blocking=True
+                    source[row : row + count], non_blocking=True
                 )
             start = end
 
@@ -331,21 +383,24 @@ class ExpertSlots:
 Slots = list[tuple[int, int]]  # (slot, expert)
 
 
-def plan_pieces(counts: list[int], held: list[int]) -> tuple[Slots, list[Slots]]:
+def plan_pieces(
+    counts: list[int], held: list[int], num_fixed: int = 0
+) -> tuple[Slots, list[Slots]]:
     """How a batch with ``counts`` routes per expert runs through slots that hold
     experts ``held`` (-1: empty): the held experts it uses, then the pieces to copy in.
 
-    Pieces fill the lower and the upper half of the slots in turn. The most used
+    Pieces fill the lower and the upper half of the slots after the first ``num_fixed`` in
+    turn. The most used
     experts come last, so that they are what the slots hold afterwards."""
     resident = [(slot, e) for slot, e in enumerate(held) if e >= 0 and counts[e]]
-    half = len(held) // 2
+    half = (len(held) - num_fixed) // 2
     known = set(held)
     missing = [e for e, count in enumerate(counts) if count and e not in known]
     popular = set(sorted(missing, key=lambda e: counts[e])[-2 * half :])
     order = [e for e in missing if e not in popular] + sorted(popular)
     pieces = []
     for piece, start in enumerate(range(0, len(order), half)):
-        first = piece % 2 * half
+        first = num_fixed + piece % 2 * half
         pieces.append(
             [(first + i, e) for i, e in enumerate(order[start : start + half])]
         )
@@ -393,12 +448,56 @@ def begin_experts(module, topk_output) -> None:
         slots.begin(topk_output[0], topk_output[1])
 
 
+def split_layer(module, name: str, stack: torch.Tensor) -> torch.Tensor | None:
+    """For a layer of SGLANG_PASCAL_EXPERT_PLAN: put the planned experts of ``stack`` (the
+    layer's packed tensor ``name`` on the CPU) into VRAM and the others into pinned RAM, at
+    once, since all layers together do not fit in RAM. Returns the empty tensor that stands in
+    for the parameter, or None for other layers. ``finalize_host_module`` makes the slots."""
+    plan = expert_plan()
+    fixed = plan.get(int(module.layer_id)) if module.layer_id is not None else None
+    if fixed is None:
+        return None
+    num_experts = stack.shape[0]
+    if fixed and not 0 <= fixed[0] <= fixed[-1] < num_experts:
+        raise ValueError(
+            f"expert plan: layer {module.layer_id} has {num_experts} experts"
+        )
+    others = sorted(set(range(num_experts)) - set(fixed))
+    free = min(envs.SGLANG_PASCAL_EXPERT_SLOTS.get(), len(others))
+    device = torch.device("cuda", torch.cuda.current_device())
+    table = torch.empty(
+        (len(fixed) + free, *stack.shape[1:]), dtype=stack.dtype, device=device
+    )
+    if fixed:
+        table[: len(fixed)] = stack[fixed].to(device)
+    host = pinned_host((len(others), *stack.shape[1:]), stack.dtype)
+    torch.index_select(stack, 0, torch.tensor(others, dtype=torch.long), out=host)
+    view = _map_host(host, layer_id=f"{module.layer_id} {name}")
+    if not hasattr(module, "_pascal_split"):
+        module._pascal_split = {}
+    module._pascal_split[name] = (table, host, view)
+    module._pascal_host_experts = True
+    return torch.empty(0, dtype=stack.dtype, device=device)
+
+
 def finalize_host_module(module) -> None:
     """Move a SGLANG_PASCAL_HOST_EXPERTS layer's packed GGUF expert tensors to pinned RAM.
 
     Call after the loader's post-load staging context: those tensors were stacked on
     the host while loading, processed (repacks) on a one-layer GPU copy, and handed
     back on the CPU; this maps them for the kernels."""
+    split = getattr(module, "_pascal_split", None)
+    if split is not None:
+        del module._pascal_split
+        tables, pinned, views = zip(*(split[n] for n in ("w13_qweight", "w2_qweight")))
+        module._pascal_expert_slots = ExpertSlots(
+            list(views),
+            envs.SGLANG_PASCAL_EXPERT_SLOTS.get(),
+            pinned=list(pinned),
+            fixed=expert_plan()[int(module.layer_id)],
+            tables=list(tables),
+        )
+        return
     if not host_layers() or not is_host_layer(getattr(module, "layer_id", None)):
         return
     hosts = []

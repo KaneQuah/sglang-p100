@@ -966,6 +966,10 @@ class Envs:
     # Pascal: VRAM slots per SGLANG_PASCAL_HOST_EXPERTS layer for the experts it used
     # last; 0 reads every routed expert from system RAM (pascal/host_experts.py).
     SGLANG_PASCAL_EXPERT_SLOTS = EnvInt(0)
+    # Pascal: a file that names, for each MoE layer, the experts that stay in VRAM; the layer's
+    # other experts live in system RAM and share its SGLANG_PASCAL_EXPERT_SLOTS (required).
+    # Written by ``python -m sglang.srt.pascal.expert_plan``. Not with SGLANG_PASCAL_HOST_EXPERTS.
+    SGLANG_PASCAL_EXPERT_PLAN = EnvStr("")
     # Pascal: run a decode step's small operations as merged kernels, and GGUF mat-vecs with
     # the next row fetched ahead (pascal/merged_steps.py). False restores the separate ones.
     SGLANG_PASCAL_MERGED_STEPS = EnvBool(True)
