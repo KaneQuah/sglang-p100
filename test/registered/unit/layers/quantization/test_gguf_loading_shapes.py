@@ -78,14 +78,18 @@ class TestGgufSplitShards(CustomTestCase):
         return layer, shards, calls
 
     def test_different_widths_are_not_copied_every_step(self):
-        for types in ({0: Q5_K, 1: Q6_K}, {0: IQ3_S, 1: Q6_K}):
-            with self.subTest(types=types):
-                _, shards, calls = self._run(types)
-                self.assertEqual([t for _, t in calls], list(types.values()) * 2)
-                for (weight, _), i in zip(calls, (0, 1, 0, 1)):
-                    self.assertTrue(torch.equal(weight, shards[i]))
-                self.assertIs(calls[0][0], calls[2][0])
-                self.assertIs(calls[1][0], calls[3][0])
+        types = {0: Q5_K, 1: Q6_K}
+        _, shards, calls = self._run(types)
+        self.assertEqual([t for _, t in calls], [Q5_K, Q6_K] * 2)
+        for (weight, _), i in zip(calls, (0, 1, 0, 1)):
+            self.assertTrue(torch.equal(weight, shards[i]))
+        self.assertIs(calls[0][0], calls[2][0])
+        self.assertIs(calls[1][0], calls[3][0])
+
+    def test_iq_types_keep_the_padded_tensor(self):
+        layer, shards, calls = self._run({0: IQ3_S, 1: Q6_K})
+        self.assertFalse(hasattr(layer, "_gguf_split"))
+        self.assertTrue(torch.equal(calls[0][0], shards[0]))
 
     def test_neighbours_of_one_type_stay_one_matmul(self):
         _, shards, calls = self._run({"q": Q6_K, "k": Q6_K, "v": Q5_K})

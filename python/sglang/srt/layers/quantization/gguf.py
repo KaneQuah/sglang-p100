@@ -685,16 +685,13 @@ class GGUFLinearMethod(LinearMethodBase):
                 (len(dtype) > 1 or len(widths) > 1)
                 and _is_pascal_gguf()
                 and os.environ.get("SGLANG_PASCAL_GGUF_SPLIT_MIXED", "1") != "0"
-                # Mixed with floats, K-quant / Q8_0 shards only: the IQ lane-8 mat-vec over 4096 rows is slower than
+                # K-quant / Q8_0 shards only: the IQ lane-8 mat-vec over 4096 rows is slower than
                 # the fp16 merge (IQ4_XS q at M=1 58 vs 41 us; Q4_K-Q6_K 28-34 us)
-                and (
-                    len(dtype) == 1
-                    or all(
-                        t in UNQUANTIZED_TYPES
-                        or t in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K, WeightType.Q8_0)
-                        or (t == WeightType.IQ4_XS and _pascal_neo())
-                        for t in layer.qweight_type.shard_weight_type.values()
-                    )
+                and all(
+                    t in UNQUANTIZED_TYPES
+                    or t in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K, WeightType.Q8_0)
+                    or (t == WeightType.IQ4_XS and _pascal_neo())
+                    for t in layer.qweight_type.shard_weight_type.values()
                 )
             ):
                 # Pascal: e.g. an IQ4_XS q_proj merged with BF16 (loaded as fp16) k/v keeps the

@@ -213,14 +213,14 @@ Run on 2x P100 16GB (commit 0f8beec1 plus the RAM fix that followed it, 8k conte
 
 | Model | Write, 1 chat | Write, 4 chats total | Read, about 3,700 tokens | Peak memory a card | Right answers |
 |---|---|---|---|---|---|
-| Ornith 1.5 35B Q5_K_M | 107 tok/s | 224.8 tok/s | 1,361 tok/s | 14,943 MiB | 5 of 5 |
+| Ornith 1.5 35B Q5_K_M, later run | 129 tok/s | 224.8 tok/s (earlier run) | 1,361 tok/s | 14,943 MiB | 5 of 5 |
 | GPT-OSS 20B F16, `--dtype float32` | 71.4 tok/s | 135.9 tok/s | 751 tok/s | 16,057 MiB | 5 of 5 |
 | Qwen3.8 27B UD-Q6_K, later run | 18.0 tok/s | 32.0 tok/s | 222 tok/s | 15,217 MiB | 5 of 5 |
 | Muse Glimmer 1.5 30B Q6_K, later run | 15.3 tok/s | 32.9 tok/s | 203 tok/s | 15,337 MiB | 5 of 5 |
 
 The later runs had the change that keeps merged parts of different quant types apart; before it Qwen3.8 27B wrote
-14.0 tok/s, or 28.3 tok/s with 4 chats. All four also found a fact in a prompt of about 6,700 tokens. The host-memory settings above were on. GPT-OSS needs
-`--mem-fraction-static 0.92`: at 0.85 its KV pool is smaller than the 8k context. The others ran with 0.90, and
+14.0 tok/s (28.3 with 4 chats) and Ornith 107. All four also found a
+fact in a prompt of about 6,700 tokens. The host-memory settings above were on. GPT-OSS needs `--mem-fraction-static 0.92`: at 0.85 its KV pool is smaller than the 8k context. The others ran with 0.90, and
 Ornith and Qwen3.8 with `--max-mamba-cache-size 20`. The fast Q6_K mat-vec takes 2,048-wide inputs only; Qwen3.8 27B
 is 5,120 wide and Muse Glimmer 6,656, so both write slowly for their size.
 
