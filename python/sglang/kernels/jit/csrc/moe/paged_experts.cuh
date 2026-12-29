@@ -366,13 +366,13 @@ __global__ void paged_experts_gather_kernel(
 
 // The same copy for one block that takes all registers of its SM: a block that waits for host memory
 // stalls the blocks that share its SM, and a kernel beside the copy ends with its slowest block.
-// kNarrowDepth loads held at once by kNarrowThreads threads (68 registers) fill the registers. One
+// kNarrowDepth loads held at once by kNarrowThreads threads (68 registers, allotted in eights) fill the registers. One
 // SM has little time per load, so there is no division: dividing for every load, as the kernel above
 // does, copied at 1.6 GB/s instead of 2.8 (P100, x4).
 // Two P100s, 4 MiB beside a 199 us mat-vec stand-in: it took 443 us with such a copy (308 at x8),
 // 1,675 us (836) with 32 blocks of 256 threads.
 constexpr int kNarrowDepth = 12;
-constexpr int kNarrowThreads = 960;
+constexpr int kNarrowThreads = 896;
 
 __global__ void paged_experts_gather_narrow_kernel(
     const int64_t* hosts,
