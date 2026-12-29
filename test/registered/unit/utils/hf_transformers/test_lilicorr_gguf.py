@@ -4,7 +4,7 @@ import unittest
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import gguf
 import numpy as np
@@ -30,6 +30,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_loader.loader import LiLiCorrGGUFModelLoader, get_model_loader
 from sglang.srt.models.lilicorr import LiLiCorrHead
 from sglang.srt.speculative.lilicorr_utils import LiLiCorrConfig
+from sglang.srt.utils import gguf_reader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -89,15 +90,26 @@ class TestLiLiCorrGGUF(CustomTestCase):
     @contextmanager
     def track_readers(self):
         refs = []
-        reader_class = gguf.GGUFReader
+        opened = MagicMock()
 
-        def track_reader(*args, **kwargs):
-            reader = reader_class(*args, **kwargs)
-            refs.append(weakref.ref(reader))
-            return reader
+        def tracked(reader_class):
+            def create(*args, **kwargs):
+                opened()
+                reader = reader_class(*args, **kwargs)
+                refs.append(weakref.ref(reader))
+                return reader
 
-        with patch("gguf.GGUFReader", side_effect=track_reader) as reader:
-            yield reader, refs
+            return create
+
+        with (
+            patch("gguf.GGUFReader", side_effect=tracked(gguf.GGUFReader)),
+            patch.object(
+                gguf_reader,
+                "FastGGUFReader",
+                side_effect=tracked(gguf_reader.FastGGUFReader),
+            ),
+        ):
+            yield opened, refs
 
     def test_config_probes_and_weight_loading_release_readers(self):
         """Config caching must avoid reparsing without keeping readers alive."""

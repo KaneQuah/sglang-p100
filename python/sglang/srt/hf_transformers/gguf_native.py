@@ -70,9 +70,9 @@ def _read_gguf_metadata(gguf_path):
 
 @lru_cache(maxsize=4)
 def _cached_gguf_metadata(path, identity):
-    from gguf import GGUFReader
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    reader = GGUFReader(path)
+    reader = FastGGUFReader(path)
     field = reader.fields.get("general.architecture")
     arch = None if field is None else field.contents()
     if not isinstance(arch, str):
@@ -111,10 +111,10 @@ def check_gguf_config_readable(gguf_path: str) -> None:
     drops rope scaling (Gemma 3 4B and larger; Llama 3.1 and later store it as a
     ``rope_freqs`` tensor), after which the model runs but answers badly.
     """
-    from gguf import GGUFReader
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
     arch = read_gguf_architecture(gguf_path)
-    reader = GGUFReader(gguf_path)
+    reader = FastGGUFReader(gguf_path)
 
     def value(key):
         field = reader.fields.get(f"{arch}.{key}")
@@ -193,9 +193,9 @@ def build_gguf_generation_config(gguf_path: str):
 
 @lru_cache(maxsize=4)
 def _read_gguf_generation_config(gguf_path: str):
-    from gguf import GGUFReader
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    reader = GGUFReader(gguf_path, mode="r")
+    reader = FastGGUFReader(gguf_path, mode="r")
     keys = (
         "tokenizer.ggml.eos_token_id",
         "tokenizer.ggml.eot_token_id",
@@ -235,11 +235,11 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     """
     import json
 
-    from gguf import GGUFReader
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
     from tokenizers import Tokenizer
     from transformers import PreTrainedTokenizerFast
 
-    reader = GGUFReader(gguf_path, mode="r")
+    reader = FastGGUFReader(gguf_path, mode="r")
     meta = {key: field.contents() for key, field in reader.fields.items()}
 
     tokens = list(meta["tokenizer.ggml.tokens"])

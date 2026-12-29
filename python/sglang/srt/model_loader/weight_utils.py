@@ -1775,11 +1775,11 @@ def multi_thread_pt_weights_iterator(
 def get_gguf_extra_tensor_names(
     gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
 ) -> List[str]:
-    import gguf
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
     exact_gguf_keys = {
-        t.name for f in _gguf_split_files(gguf_file) for t in gguf.GGUFReader(f).tensors
+        t.name for f in _gguf_split_files(gguf_file) for t in FastGGUFReader(f).tensors
     }
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
@@ -1819,7 +1819,9 @@ def gguf_quant_weights_iterator(
 
     import gguf
 
-    tensors = [t for f in _gguf_split_files(gguf_file) for t in gguf.GGUFReader(f).tensors]
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
+
+    tensors = [t for f in _gguf_split_files(gguf_file) for t in FastGGUFReader(f).tensors]
 
     # MoE expert weight name patterns
     MOE_WEIGHT_PATTERNS = {

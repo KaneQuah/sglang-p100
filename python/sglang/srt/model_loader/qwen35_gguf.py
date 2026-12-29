@@ -242,9 +242,9 @@ def qwen35_gguf_weights(
 
 def build_qwen35_text_config(gguf_path: str) -> dict:
     """HF ``qwen3_5_text`` config dict from GGUF metadata (for a sidecar config.json)."""
-    import gguf
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    r = gguf.GGUFReader(gguf_path)
+    r = FastGGUFReader(gguf_path)
     arch = bytes(r.fields["general.architecture"].parts[-1]).decode()
     if arch != "qwen35":
         raise ValueError(f"{gguf_path}: arch {arch!r}, expected 'qwen35'")
