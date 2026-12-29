@@ -208,6 +208,18 @@ token after 5.5 s and a peak of 14,733 MiB. Not run: video, longer contexts with
 On commit 9735eff8 (26B A4B in float16 with the `q8_gemm_half` row check added), all four also found a fact in a
 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
 
+Run on 2x P100 16GB (commit 0f8beec1 plus the RAM fix that followed it, 8k context, 256 tokens out):
+
+| Model | Write, 1 chat | Write, 4 chats total | Read, about 3,700 tokens | Peak memory a card | Right answers |
+|---|---|---|---|---|---|
+| Ornith 1.5 35B Q5_K_M | 107 tok/s | 224.8 tok/s | 1,361 tok/s | 14,943 MiB | 5 of 5 |
+| GPT-OSS 20B F16, `--dtype float32` | 71.4 tok/s | 135.9 tok/s | 751 tok/s | 16,057 MiB | 5 of 5 |
+| Qwen3.8 27B UD-Q6_K | 14.0 tok/s | 28.3 tok/s | 222 tok/s | 15,283 MiB | 5 of 5 |
+
+All three also found a fact in a prompt of about 6,700 tokens. The host-memory settings above were on. GPT-OSS needs
+`--mem-fraction-static 0.92`: at 0.85 its KV pool is smaller than the 8k context. The other two ran with 0.90 and
+`--max-mamba-cache-size 20`. The fast Q6_K mat-vec takes 2,048-wide inputs only, and Qwen3.8 27B is 5,120 wide.
+
 Run on 2x P100 16GB (commit cdc6e20f, fp16, `--tp 2`, 8k context, about 1,000 tokens in and 256 out, prompt
 cache cleared, mean of 3 runs):
 

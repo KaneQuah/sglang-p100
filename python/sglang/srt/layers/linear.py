@@ -216,6 +216,15 @@ def adjust_shard_offsets(shard_offsets, loaded_weight, dim):
     return shard_offsets
 
 
+def _own_shard(
+    weight: torch.Tensor, dim: int, start: int, length: int
+) -> torch.Tensor:
+    """This rank's part of a GGUF tensor that is kept until the layer is complete.
+    A copy, since a view would keep the other ranks' parts in host RAM too."""
+    shard = weight.narrow(dim, start, length)
+    return shard if length == weight.shape[dim] else shard.clone()
+
+
 class LinearBase(torch.nn.Module):
     """Base linear layer.
 
@@ -745,7 +754,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             shard_size = loaded_weight.size(output_dim) // tp_size
             start_idx = tp_rank * shard_size
 
-            loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+            loaded_weight = _own_shard(loaded_weight, output_dim, start_idx, shard_size)
 
             param.shard_id.append(loaded_shard_id)
             param.shard_id_map[loaded_shard_id] = len(param.data_container)
@@ -1370,7 +1379,7 @@ class QKVParallelLinear(ColumnParallelLinear):
             shard_size = loaded_weight.size(output_dim) // shard_tp_size
             start_idx = shard_tp_rank * shard_size
 
-            loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+            loaded_weight = _own_shard(loaded_weight, output_dim, start_idx, shard_size)
 
             param.shard_id.append(loaded_shard_id)
             param.shard_id_map[loaded_shard_id] = len(param.data_container)

@@ -9,8 +9,12 @@ from unittest.mock import patch
 
 import gguf
 import numpy as np
+import torch
 from gguf import GGMLQuantizationType
 from sglang.srt.hf_transformers.config import get_config
+from sglang.srt.layers.linear import MergedColumnParallelLinear
+from sglang.srt.layers.quantization.gguf import GGUFUninitializedParameter
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader import qwen35_gguf
 from sglang.srt.model_loader.qwen35_gguf import (
     build_qwen35_name_map,
@@ -139,6 +143,28 @@ class TestQwen35Gguf(CustomTestCase):
         np.testing.assert_allclose(
             loaded[f"{name}.qweight"].float().numpy(), original, rtol=1e-3, atol=1e-6
         )
+
+    def test_a_rank_keeps_only_its_part_in_ram(self):
+        """Ranks that keep views of whole tensors run a 32 GB host out of RAM."""
+        layer = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.tp_group = SimpleNamespace(rank_in_group=1, world_size=2)
+        param = GGUFUninitializedParameter(requires_grad=False)
+        set_weight_attrs(
+            param,
+            {
+                "is_gguf_weight": True,
+                "output_dim": 0,
+                "data_container": [],
+                "shard_id": [],
+                "shard_id_map": {},
+            },
+        )
+        whole = torch.arange(64, dtype=torch.uint8).reshape(8, 8)
+        layer.weight_loader(param, whole, 0)
+        (part,) = param.data_container
+        self.assertEqual(part.tolist(), whole[4:].tolist())
+        self.assertEqual(part.untyped_storage().nbytes(), 32)
 
     def test_original_config_selects_the_text_model(self):
         """The config.json of the release describes a model with vision; the .gguf
