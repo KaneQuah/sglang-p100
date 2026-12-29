@@ -108,8 +108,8 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_triton=True,
         graph_capture=True,
         piecewise_graph=True,
-        # Pascal (sm_60/61): no FlashInfer, no sgl_kernel HiCache kernels.
-        hicache_device_kernels=not _is_pascal(),
+        hicache_device_kernels=True,
         supports_pynccl=True,
+        # Pascal (sm_60/61): no FlashInfer.
         supports_flashinfer=not _is_pascal(),
     )

@@ -9,7 +9,7 @@ PLACEHOLDERS: frozenset[str] = frozenset(
     {
         # W8A8 int8 GEMM (cutlass). Pascal has no int8 tensor cores.
         "int8_scaled_mm",
-        # HiCache host<->device KV transfer kernels (hierarchical cache off).
+        # HiCache copies: Pascal has only the JIT kernels, for rows that are a multiple of 128 bytes.
         "kvcacheio.transfer_kv_all_layer",
         "kvcacheio.transfer_kv_all_layer_direct_lf_pf",
         "kvcacheio.transfer_kv_all_layer_lf_pf",

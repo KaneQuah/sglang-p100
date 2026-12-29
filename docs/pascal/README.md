@@ -13,7 +13,8 @@ forces it).
 | Triton emits sm_70-only PTX: eviction hints, `.acq_rel` etc. on atomics / ld / st, `fence` | Triton stage hook rewrites PTX for cc < 70 (strip hints; relaxed op bracketed by `membar`). Folded into Triton's cache key | `python/sglang/srt/pascal/triton_ptx.py` |
 | torch Inductor refuses cc < 7 | `torch.compile` is a pass-through (eager); `SGLANG_PASCAL_TORCH_COMPILE=1` opts back in | `python/sglang/srt/pascal/__init__.py` |
 | JIT CUDA kernels: `__grid_constant__`, `tanh.approx` need sm_70 / sm_75 | dropped / `tanhf` below those archs | `kernels/jit/include/sgl_kernel/{utils,activation}.cuh` |
-| FlashInfer, HiCache device kernels | platform capabilities off on Pascal: triton attention, pytorch sampling | `srt/platforms/cuda.py`, shim |
+| FlashInfer | platform capability off on Pascal: triton attention, pytorch sampling | `srt/platforms/cuda.py` |
+| HiCache copy kernels use L1 eviction hints, which need sm_70 | `.cg` loads and stores below sm_70 | `kernels/jit/csrc/kvcacheio/hicache.cuh` |
 | JIT custom all-reduce (v2) needs NVLink and sm_70 memory-model PTX | sm_60 forms in `ptx.cuh` (volatile ld/st, scoped atom/red, `membar.sys`); enabled for 2 ranks with PCIe P2P, messages <= 64 KB (`SGLANG_PASCAL_CUSTOM_AR_MAX_KB`; 1 MB runs at ~2 GB/s, 4 MB hangs), larger ones stay on NCCL. 5-25 us vs NCCL 28-53 us; `SGLANG_PASCAL_CUSTOM_AR=0` turns it off | `distributed/device_communicators/custom_all_reduce_v2.py`, `include/sgl_kernel/distributed/ptx.cuh` |
 | Hyper-connection mix (rank 256, 8 MB fp16 weights, 80 calls/step) is 7 eager kernels, ~60-105 us | 2-kernel CUDA mix for <= 8 rows (split-K down + fused up/sigmoid/mean): 25 us at 1 row, 58 at 8; `SGLANG_PASCAL_HC_MIX=0` turns it off | `srt/pascal/hc_mix.py`, `kernels/jit/csrc/gemm/hc_mix_pascal.cuh` |
 | `sm75` gate in the model loader | admits Pascal (fp16 fallback below sm_80 already exists upstream) | `model_runner_components/load_model_utils.py` |
@@ -277,7 +278,7 @@ Notes:
 - `--chunked-prefill-size 2048` with 96 slots and 0.96 read 8-11% faster and wrote 2-8% slower.
 - The GDP layers' convolution windows are stored in fp16 on Pascal. With `SGLANG_MAMBA_CONV_DTYPE=bfloat16` the merged
   GDP step does not run.
-- No MTP drafting, HiCache or PD disaggregation.
+- No MTP drafting or PD disaggregation; HiCache is not tested with this model.
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
 needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
@@ -314,6 +315,55 @@ Several pictures at once with the 8k settings, all answers right. Separate chats
 
 With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
 context: the server refuses the request with a clear error and goes on.
+
+## Chat history in RAM and on disk (HiCache)
+
+HiCache keeps the KV of idle chats and shared prompts in RAM and, with a storage backend, on disk, so the cards need
+room only for the chats that are being read or written. Add to the launch command:
+
+```bash
+export SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=<folder> SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE=20G
+... --page-size 64 --max-total-tokens 10000 \
+  --enable-hierarchical-cache --hicache-size 3 --hicache-write-policy write_through \
+  --hicache-storage-backend file --hicache-storage-prefetch-policy wait_complete
+```
+
+- `--max-total-tokens` is the KV pool on the cards. It must hold at least one whole chat.
+- `--hicache-size` is GB of RAM **a card**. HiCache leaves 10 GiB of RAM free and refuses to start if the pools do not
+  fit. A memory limit on the server (`systemd-run -p MemoryMax=`) counts too.
+- The disk limit is also per card. Write `20G`: `20GB` is not understood and turns the limit off.
+- Use `--page-size 64`. Page size 1 writes one file a token and pool.
+- KV rows must be a multiple of 128 bytes a card.
+
+Gemma 4 26B A4B UD-Q4_K_XL on 2x P100 16GB (commit 7761af8d, fp16, `--tp 2`, the settings above, four chats of
+4,458 to 7,181 tokens taking turns, three codes hidden in each, `test/manual/pascal_hicache_chats_test.py`):
+
+| Visit | First token (mean) | Codes found |
+|---|---|---|
+| New | 9.8 s | 12 of 12 |
+| Still on the cards | 0.28 s | 12 of 12 |
+| Back from RAM | 0.34 s | 12 of 12 |
+| From disk after a restart (files may have been in Linux's cache) | 0.75 s | 12 of 12 |
+
+Replies from RAM and disk were the same, letter for letter, as with the history still on the cards. Writing takes
+the same time with and without HiCache (53.6 tok/s with one chat, measured at page size 1). The four chats took
+2.1 GB on disk, about 100 KB a token. Not tested: a full disk limit, other models.
+
+Several chats at once (commit b295a03f, `--max-total-tokens 20000`, eight chats of 3,830 to 7,181 tokens, four sent at a
+time with `--at-once 4`, one run):
+
+| Round | All eight chats took | First token (mean, slowest) | Codes found |
+|---|---|---|---|
+| New | 80 s | 24.6 s, 43.0 s | 24 of 24 |
+| Back, from RAM and disk | 9.6 s | 1.1 s, 3.7 s | 24 of 24 |
+| Back again | 22 s | 6.6 s, 16.4 s | 24 of 24 |
+| After a restart, from disk | 19 s | 5.7 s, 12.8 s | 24 of 24 |
+
+In each of the last two rounds one of the eight chats was read again from the start although its KV was saved, and the
+chats next to it waited too. After the restart the likely cause is a limit in SGLang: loads from disk may ask for at most
+half of the RAM pool at a time (here 16,320 of 32,640 tokens), and a chat refused there is read again once it is first in
+the queue. A larger `--hicache-size` raises the limit (not tested). The cause in the round before is not known. Some replies were worded differently from the first round (2, 4 and 1 of 8); the same load was
+not run without HiCache.
 
 ## Neo kernels (optional, faster)
 
