@@ -656,7 +656,7 @@ Args check(
       TensorMatcher({E, rows, (int64_t)row_bytes<kNvfp4>((int)columns)})
           .with_dtype<uint8_t>()
           .with_device(device)
-          .ensure_alignment(16)
+          .ensure_alignment(row_bytes<kNvfp4>((int)columns) % 16 == 0 ? 16 : 8)  // of rows too
           .verify(w);
   };
   weights(w1, TY1, 2 * I, K);
