@@ -239,9 +239,10 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     """
     import json
 
-    from sglang.srt.utils.gguf_reader import FastGGUFReader
     from tokenizers import Tokenizer
     from transformers import PreTrainedTokenizerFast
+
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
     reader = FastGGUFReader(gguf_path, mode="r")
     meta = {key: field.contents() for key, field in reader.fields.items()}

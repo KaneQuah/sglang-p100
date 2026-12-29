@@ -37,7 +37,7 @@ from sglang.kernels.ops.attention.inkling2_attn import (
 )
 from sglang.kernels.ops.mamba.inkling2_sconv import short_convolution
 from sglang.kernels.ops.mamba.inkling_sconv_triton import update_sconv_cache
-from sglang.kernels.ops.moe.situ_moe_pascal import NVFP4, F16, situ_moe
+from sglang.kernels.ops.moe.situ_moe_pascal import F16, NVFP4, situ_moe
 from sglang.srt.configs.inkling2_gguf import Inkling2GGUFConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.linear import (
@@ -56,7 +56,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.inkling2_gguf import LOOP_INPUTS
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.inkling_common.sconv import SconvType
+from sglang.srt.models.inkling_common.sconv import (
+    SconvType,
+)
 from sglang.srt.models.inkling_common.sconv import (
     ShortConvolution as InklingShortConvolution,
 )

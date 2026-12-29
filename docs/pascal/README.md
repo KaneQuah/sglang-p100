@@ -361,6 +361,36 @@ Several pictures at once with the 8k settings, all answers right. Separate chats
 With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
 context: the server refuses the request with a clear error and goes on.
 
+### Inkling 2 Mini
+
+unsloth's `Inkling-2-Mini-UD-Q8_K_XL.gguf` (22.9 GB; NVFP4 and BF16 inside, no Q8) on 2 cards, text only. It needs
+`pip install tml-renderers`, which writes the chat prompts.
+
+```bash
+NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 python -m sglang.launch_server \
+  --model-path Inkling-2-Mini-UD-Q8_K_XL.gguf --load-format gguf --quantization gguf --dtype float16 \
+  --tp 2 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.90 \
+  --max-running-requests 4 --cuda-graph-max-bs-decode 4 --chunked-prefill-size 1024 \
+  --max-mamba-cache-size 20 --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
+```
+
+- The file's BF16 matrices are kept in FP16, its NVFP4 experts as they are; residuals, mixes and norms run in FP32.
+- The 12 core layers run three times, so a token makes 48 layer visits, each with its own KV and convolution state.
+- Up to 8 chats at once write through merged kernels (`srt/pascal/inkling2_step.py`);
+  `SGLANG_PASCAL_MERGED_STEPS=0` runs the separate operations.
+- Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
+  because the file's merges do. Chats do not.
+
+Run on 2x P100 16GB (commit 8b794490, the command above, 256 tokens out):
+
+| Write, 1 chat | Write, 4 chats total | Read, 3,689 tokens | Peak memory a card | Right answers |
+|---|---|---|---|---|
+| 78.1 tok/s | 144.5 tok/s | about 700 tok/s | 15,207 MiB | 5 of 5 |
+
+The log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
+(`test/manual/inkling2_gguf_reference.py`, about 8 minutes on the CPU). A fact in the long prompt was found in 3 of 3
+runs. Not run: an accuracy benchmark, contexts above 8k, pictures, drafting.
+
 ## Chat history in RAM and on disk (HiCache)
 
 HiCache keeps the KV of idle chats and shared prompts in RAM and, with a storage backend, on disk, so the cards need
