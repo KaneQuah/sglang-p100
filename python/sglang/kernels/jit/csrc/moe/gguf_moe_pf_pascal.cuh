@@ -62,21 +62,23 @@ inline void gguf_moe_pf_run(
   const int T = (int)T_s.unwrap(), K = (int)K_s.unwrap(), topk = (int)TK_s.unwrap(), E = (int)E_s.unwrap();
   const int I = (int)I_s.unwrap(), N = (int)N_s.unwrap(), S = (int)S_s.unwrap(), BT = (int)bt;
   CHECK_HOST(S == T * topk && R1_s.unwrap() == 2 * I) << "gguf_moe_pf: shapes";
-  CHECK_HOST(K % 256 == 0 && I % 256 == 0 && I % 128 == 0 && N % BN == 0) << "gguf_moe_pf: K, I % 256, N % 256";
+  // Q8_0, IQ4_NL and Q2_0 down rows may end inside a super-block, after a whole block of theirs
+  const int i_block = type2 == 8 || type2 == 20 ? 32 : type2 == 42 ? 64 : 256;
+  CHECK_HOST(K % 256 == 0 && I % i_block == 0 && N % BN == 0) << "gguf_moe_pf: K, I, N % 256";
   CHECK_HOST(BT == 32 || BT == 64) << "gguf_moe_pf: bt 32 or 64";
   CHECK_HOST(MT_s.unwrap() >= (S + BT - 1) / BT + E) << "gguf_moe_pf: tiles scratch too small";
   auto bytes = [](int64_t ty) -> int64_t {
     switch (ty) {
       case 12: return 144; case 13: return 176; case 14: return 210;
 #define SB(T) case T: return gguf_iq::sb_bytes<T>();
-      SB(8) SB(20) SB(16) SB(17) SB(18) SB(19) SB(21) SB(121) SB(22) SB(23) SB(29)
+      SB(8) SB(20) SB(16) SB(17) SB(18) SB(19) SB(21) SB(121) SB(22) SB(23) SB(29) SB(42)
 #undef SB
       default: return 0;
     }
   };
   // Q6R (114): 210 bytes a super-block, row rounded up to 16 (432 for I = 512, 224 for I = 256)
-  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 256 * bytes(type2);
-  CHECK_HOST(bytes(type1) && b2) << "gguf_moe_pf: unsupported expert type";
+  const int64_t b2 = type2 == 114 ? (210 * (I / 256) + 15) / 16 * 16 : I / 32 * bytes(type2) / 8;
+  CHECK_HOST(bytes(type1) && type1 != 42 && b2) << "gguf_moe_pf: unsupported expert type";
   CHECK_HOST(B1_s.unwrap() == K / 256 * bytes(type1) && B2_s.unwrap() == b2 && (type2 != 114 || I == 512 || I == 256))
       << "gguf_moe_pf: packed row size";
   if (T == 0) return;
@@ -97,7 +99,7 @@ inline void gguf_moe_pf_run(
   const long eb1 = (long)R1_s.unwrap() * rb1, eb2 = (long)N * rb2;
   prep_kernel<<<1, 1024, 3 * E * sizeof(int), st>>>(ID, S, E, BT, L, P, TL, NT);
   const int maxT = (S + BT - 1) / BT + E;
-  const dim3 g1(maxT, I / 128), g2(maxT, N / BN);
+  const dim3 g1(maxT, (I + 127) / 128), g2(maxT, N / BN);
   switch (type1) {
 #define G1(T) case T: launch_gemm<T, 0, __half>(BT, h16, g1, st, X, K, W1, eb1, rb1, L, TL, NT, WT, H, I, K, I, topk); break;
     G1(12) G1(13) G1(14) G1(8) G1(20) G1(16) G1(17) G1(18) G1(19) G1(21) G1(121) G1(22) G1(23) G1(29)
@@ -105,7 +107,7 @@ inline void gguf_moe_pf_run(
   }
   switch (type2) {
 #define G2(T) case T: launch_gemm<T, 1, float>(BT, h16, g2, st, H, I, W2, eb2, rb2, L, TL, NT, WT, Y, N, I, I, topk); break;
-    G2(12) G2(13) G2(114) G2(8) G2(20) G2(16) G2(17) G2(18) G2(19) G2(21) G2(121) G2(22) G2(23) G2(29)
+    G2(12) G2(13) G2(114) G2(8) G2(20) G2(16) G2(17) G2(18) G2(19) G2(21) G2(121) G2(22) G2(23) G2(29) G2(42)
 #undef G2
   }
   sum_kernel<<<T, 256, 0, st>>>(Y, P, O, N, topk);

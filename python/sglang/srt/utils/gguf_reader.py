@@ -11,6 +11,8 @@ import struct
 import numpy as np
 from gguf import GGUFReader, GGUFValueType
 
+from sglang.srt.utils import gguf_types  # noqa: F401  (types gguf does not know)
+
 _LEN = struct.Struct("<Q")
 
 

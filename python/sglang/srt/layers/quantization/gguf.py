@@ -32,7 +32,13 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import (
+    gguf_types,  # noqa: F401  (adds types to gguf's tables)
+    is_cuda,
+    is_hip,
+    is_musa,
+    is_npu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -444,6 +450,13 @@ def fused_moe_gguf(
             # fp32-dequant expert mat-vecs, SiLU and the weighted sum fused (2 launches)
             return moe_gguf(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
+            )
+        from sglang.kernels.ops.moe import gguf_l8_silu_moe as silu_moe
+
+        if silu_moe.supports(x, w1, w2, qweight_type, qweight_type2):
+            # other widths (Qwen3.8 Flash Next: 2560 -> 640), and Q2_0 down
+            return silu_moe.gguf_l8_silu_moe(
+                x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
             )
     if _is_pascal_gguf() and x.shape[0] > 64 and activation == "silu":
         from sglang.srt.pascal.moe_gguf import moe_gguf_prefill, moe_pf_supported
