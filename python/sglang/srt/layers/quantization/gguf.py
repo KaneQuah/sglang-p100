@@ -662,7 +662,11 @@ class GGUFLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         qweight_type = layer.qweight_type.weight_type
-        if not (qweight_type in UNQUANTIZED_TYPES or qweight_type in DEQUANT_TYPES):
+        if not (
+            qweight_type in UNQUANTIZED_TYPES
+            or qweight_type in DEQUANT_TYPES
+            or (qweight_type == gguf_types.Q2_0 and _is_pascal_gguf())
+        ):
             qweight_type = WeightType(qweight_type)
             raise ValueError(
                 f"Unsupported GGUF quantization type {qweight_type} in layer {layer}."
