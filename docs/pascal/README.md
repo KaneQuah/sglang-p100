@@ -240,16 +240,23 @@ prefill CUDA graph, which took 2 to 6 minutes of each start and 1.1 to 1.3 GB pe
 
 On a P100 the experts of a step of 1 to 8 tokens run in one launch that asks for each row of weights before the
 one in hand is used up (`pascal/moe_window.py`; the kernel is [404 Engine](https://github.com/junkgpulab/404-engine)'s,
-MIT). `SGLANG_PASCAL_MOE_STREAM_ROWS=0` brings the older kernels back. On 2x P100 16GB (commit 377fc4c3, UD-Q4_K_XL,
-`SGLANG_SPEC_LOOKUP_WIDTH=8 SGLANG_SPEC_LOOKUP_MTP_STEPS=3`, one start each, 3 to 8 tokens a step only):
+MIT). `SGLANG_PASCAL_MOE_STREAM_ROWS=0` brings the older kernels back. On 2x P100 16GB (UD-Q4_K_XL,
+`SGLANG_SPEC_LOOKUP_WIDTH=8 SGLANG_SPEC_LOOKUP_MTP_STEPS=3`, one start each; the 4 / 8 token, error and four-chat rows
+are from commit 377fc4c3, which streamed only steps of 3 to 8 tokens, the others from 0baaef24):
 
 | | Older kernels | Streamed |
 |---|---|---|
-| One MoE block, 4 / 8 tokens (one card, three layers) | 117-134 / 168-204 us | 81-87 / 129-146 us |
-| Largest error against fp32 | 6.0e-4 to 9.2e-4 | 2.0e-4 to 2.2e-4 |
-| Writing step, one chat, prose and code | 19.7-19.9 ms | 18.3-18.7 ms |
-| File edit, one chat | 280-281 tok/s | 308 tok/s |
+| One MoE block, 1 / 2 tokens (layers 0, 16, 24) | 71-73 / 86-99 us | 48-50 / 60-66 us |
+| One MoE block, 4 / 8 tokens (same layers) | 117-134 / 168-204 us | 81-87 / 129-146 us |
+| Largest error against fp32 | 6.0e-4 to 1.8e-3 | 2.0e-4 to 2.2e-4 |
+| Writing step, one chat, prose and code | 19.7-20.0 ms | 18.4-18.6 ms |
+| Prose / code, one chat (median of 6) | 102-109 / 161-177 tok/s | 111-115 / 178-185 tok/s |
+| File edit, one chat (median of 6) | 280 tok/s | 306 tok/s |
 | Four chats, total | 223 tok/s | 250 tok/s |
+
+GSM8K with the streamed kernel: 99 of the first 100 (sgl-eval 0.1.3, 4 at a time, temperature 0.7, top_p 0.8, top_k 20,
+thinking off); the same 100 were not run on the older kernels. A prompt repeated at temperature 0 can still give another
+text now and then, with either set of kernels: the drafter's choice between copied and drafted tokens differed first.
 
 MTP drafting (the GGUF's `blk.40` NextN layer) adds:
 
