@@ -469,7 +469,7 @@ def split_layer(module, name: str, stack: torch.Tensor) -> torch.Tensor | None:
         (len(fixed) + free, *stack.shape[1:]), dtype=stack.dtype, device=device
     )
     if fixed:
-        table[: len(fixed)] = stack[fixed].to(device)
+        table[: len(fixed)].copy_(stack[fixed])  # no second copy in VRAM on the way
     host = pinned_host((len(others), *stack.shape[1:]), stack.dtype)
     torch.index_select(stack, 0, torch.tensor(others, dtype=torch.long), out=host)
     view = _map_host(host, layer_id=f"{module.layer_id} {name}")

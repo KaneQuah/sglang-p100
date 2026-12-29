@@ -57,8 +57,12 @@ NCCL_P2P_LEVEL=PHB python -m sglang.launch_server \
   --model-path model-00001-of-00002.gguf --tokenizer-path <dir with tokenizer + config.json> \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1 \
   --language-model-only --ple-offload-embedding --mem-fraction-static 0.90 \
-  --chunked-prefill-size 4096 --max-mamba-cache-size 40 --cuda-graph-max-bs-decode 16
+  --chunked-prefill-size 4096 --max-mamba-cache-size 40 --cuda-graph-max-bs-decode 16 \
+  --context-length 131072 --disable-prefill-cuda-graph
 ```
+
+Without `--context-length` the KV cache is sized for the model's 1,048,576 tokens and takes 12.2 GiB of RAM a card.
+Capturing prefill graphs ran out of VRAM with this setup.
 
 `--ep-size 1` splits every expert across the cards (gate/up rows and down columns: each card's half of a
 down row is one super-block), so both cards do the same work for every token. `--ep-size 2` (128 whole
@@ -411,13 +415,13 @@ experts of every layer stay in VRAM, and the others (18.7 GiB) in RAM. Which one
 #    SGLANG_PASCAL_HOST_EXPERTS="0,2,4,28,29,30,32,34,35,37,38,39,42,43,44,46,47"
 python -m sglang.srt.pascal.expert_plan record --out use.npy
 # 2. write the plan: 12,160 MiB of experts and slots a card
-python -m sglang.srt.pascal.expert_plan plan --model Qwen3.8-Flash-Next-IQ3_XXS-00001-of-00002.gguf \
+python -m sglang.srt.pascal.expert_plan plan --model Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --use use.npy --cards 2 --slots 32 --vram-mb 12160 --out plan.json
 # 3. serve
 SGLANG_PASCAL_EXPERT_PLAN=plan.json SGLANG_PASCAL_EXPERT_SLOTS=32 SGLANG_PASCAL_HX_STAGE=0 \
 SGLANG_QWEN4_GGUF_HOST_EMBED=1 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 \
 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072 python -m sglang.launch_server \
-  --model-path Qwen3.8-Flash-Next-IQ3_XXS-00001-of-00002.gguf \
+  --model-path Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --max-total-tokens 9216 \
   --chunked-prefill-size 1024 --max-running-requests 1 --max-mamba-cache-size 5 --cuda-graph-max-bs-decode 1 \
   --disable-prefill-cuda-graph --ple-offload-embedding --mem-fraction-static 0.98
@@ -427,6 +431,8 @@ MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072 python -m sglang.laun
   the server a memory limit of its own (`systemd-run --user --scope -p MemoryMax=26G`), so that running out stops only the server.
 - Each layer has 32 places in VRAM for the RAM experts it used last. Fewer places take less RAM: a
   simulation gave 29 missing experts a token with 32 and 42 with 16, against 109 with 19 whole layers in RAM.
+- Which experts are popular depends on the text, so record texts like the ones you will use (`PROMPTS` in
+  `srt/pascal/expert_plan.py`).
 - The hyper-connection weights (BF16 in the file) are kept as Q8_0, and the token table stays in RAM in the file's format.
 - KV in RAM (`SGLANG_PASCAL_KV_HOST`) has no VRAM cache for this model.
 
