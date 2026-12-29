@@ -678,8 +678,11 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
+            widths = {data.shape[1] for data in data_container}
             if (
-                len(dtype) > 1
+                # Quantized shards of different widths would share one padded tensor, and
+                # apply() would copy each of them out of it on every step.
+                (len(dtype) > 1 or len(widths) > 1)
                 and _is_pascal_gguf()
                 and os.environ.get("SGLANG_PASCAL_GGUF_SPLIT_MIXED", "1") != "0"
                 # K-quant / Q8_0 shards only: the IQ lane-8 mat-vec over 4096 rows is slower than

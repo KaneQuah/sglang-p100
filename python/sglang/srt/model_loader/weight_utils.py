@@ -1809,6 +1809,15 @@ def _gguf_split_files(gguf_file: str) -> List[str]:
     return files
 
 
+def _gguf_tensor_data(tensor) -> np.ndarray:
+    """Data of a GGUF tensor without the 1s of files that store all tensors as 4-D."""
+    data = tensor.data
+    if data.ndim == 4:
+        while data.ndim > 1 and data.shape[0] == 1:
+            data = data[0]
+    return data
+
+
 def gguf_quant_weights_iterator(
     gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
@@ -1854,7 +1863,7 @@ def gguf_quant_weights_iterator(
 
                 if hf_weight_name and weight_type.name != "F32":
                     # Yield weight type for each expert
-                    weight = tensor.data
+                    weight = _gguf_tensor_data(tensor)
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
                         hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.qweight_type"
@@ -1869,7 +1878,7 @@ def gguf_quant_weights_iterator(
 
     # Second pass: yield actual weights
     for tensor in tensors:
-        weight = tensor.data
+        weight = _gguf_tensor_data(tensor)
         weight_type = tensor.tensor_type
         tensor_name = tensor.name
 
