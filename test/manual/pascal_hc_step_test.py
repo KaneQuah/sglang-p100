@@ -86,14 +86,20 @@ def separate(y, res, inj, ly, kind):
     return x, mixed, new_inj, _q8r_cuda.gemv_multi(mixed, [w for w, _ in segs], [r for _, r in segs]) if segs else []
 
 
-def per_call(f, n=10):
+def per_call(f, n=20):
+    """us a call on the card, replayed from a CUDA graph as the server runs it."""
     for i in range(LAYERS):
         f(i)
     torch.cuda.synchronize()
-    t = time.perf_counter()
-    for _ in range(n):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
         for i in range(LAYERS):
             f(i)
+    graph.replay()
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    for _ in range(n):
+        graph.replay()
     torch.cuda.synchronize()
     return (time.perf_counter() - t) / n / LAYERS * 1e6
 
