@@ -649,7 +649,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_prefetch_hit_remaining_by_reqid: dict[
             CacheRequestHandle, int
         ] = {}
-        self.storage_prefetch_retries = StoragePrefetchRetries()
+        self.storage_prefetch_retries = StoragePrefetchRetries(
+            lambda: not self.cache_controller.prefetch_rate_limited()
+        )
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
         # Requested KV tokens of each cache-mode storage write in
         # ongoing_backup: the ack drain settles every write at a rank-agreed
@@ -2314,6 +2316,17 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_eviction_result(result)
         return result.tracker.get(component_type, 0)
 
+    def _evict_host_for_prefetch(self, num_tokens: int) -> int:
+        """Make host room for a storage hit. Under write-through a prefix that is
+        still on the device keeps its host copy, so idle device prefixes are
+        demoted when the host-only ones do not give enough."""
+        evicted = self.evict_host(num_tokens)
+        missing = num_tokens - self.cache_controller.mem_pool_host.available_size()
+        if missing > 0 and not self.is_write_back:
+            self.evict(EvictParams(num_tokens=missing))
+            evicted += self.evict_host(missing)
+        return evicted
+
     # ---- Decode retraction ----
 
     def supports_retraction_backup(self) -> bool:
@@ -3408,8 +3421,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         if not buffer_mode and self.cache_controller.prefetch_rate_limited():
             stats["declined_rate_limited"] += 1
-            # Paced: the limiter clears as transfers finish, not on the next pass.
-            self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+            if (
+                self.prefetch_stop_policy == "wait_complete"
+                and self.cache_controller.pp_prefetch_command_group is None
+            ):
+                self.storage_prefetch_retries.wait_capacity(req_id, storage_hit_end)
+            else:
+                # Paced: the limiter clears as transfers finish, not on the next pass.
+                self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
             return
 
         # Buffer mode holds no tree state during the fetch: buffers are
@@ -3760,7 +3779,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return self._check_pp_prefetch_progress(request)
 
         if request not in self.ongoing_prefetch:
-            return True
+            return not self.storage_prefetch_retries.awaits_capacity(request.rid)
 
         operation = self.ongoing_prefetch[request].operation
 
@@ -4555,7 +4574,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 hit_tokens,
                 allow_partial=allow_partial,
                 min_tokens=self.prefetch_threshold if allow_partial else hit_tokens,
-                evict_host=self.evict_host,
+                evict_host=self._evict_host_for_prefetch,
                 start_owner=(
                     rotation_base + operation.storage_start // self.page_size
                     if rotation_base is not None

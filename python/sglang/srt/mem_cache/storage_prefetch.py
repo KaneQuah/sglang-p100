@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
 
@@ -17,6 +17,7 @@ class _StoragePrefetchRetry:
     immediate: bool
     storage_hit_end: Optional[int] = None
     due_step: Optional[int] = None
+    awaits_capacity: bool = False
 
 
 class StoragePrefetchRetries:
@@ -24,7 +25,8 @@ class StoragePrefetchRetries:
     step deadlines keep TP ranks in lockstep, retries follow queue order, and a
     request past its re-issue budget is admitted with what the device holds."""
 
-    def __init__(self):
+    def __init__(self, capacity_available: Callable[[], bool] = lambda: True):
+        self._capacity_available = capacity_available
         self._pending: dict[str, _StoragePrefetchRetry] = {}
         self._step = 0
 
@@ -34,6 +36,17 @@ class StoragePrefetchRetries:
     def refetch(self, req_id: str, storage_hit_end: Optional[int] = None) -> None:
         self._pending[req_id] = _StoragePrefetchRetry(True, storage_hit_end)
 
+    def wait_capacity(self, req_id: str, storage_hit_end: Optional[int] = None) -> None:
+        """Hold the request until the prefetch limiter opens: unlike a miss, its
+        prefix may well be stored, and the transfers ahead of it will finish."""
+        self._pending[req_id] = _StoragePrefetchRetry(
+            False, storage_hit_end, awaits_capacity=True
+        )
+
+    def awaits_capacity(self, req_id: str) -> bool:
+        retry = self._pending.get(req_id)
+        return retry is not None and retry.awaits_capacity
+
     def cancel(self, req_id: str) -> None:
         self._pending.pop(req_id, None)
 
@@ -41,7 +54,10 @@ class StoragePrefetchRetries:
         self._pending.clear()
 
     def pop_ready(
-        self, waiting_queue: list[Req], interval: int, max_attempts: int
+        self,
+        waiting_queue: list[Req],
+        interval: int,
+        max_attempts: int,
     ) -> list[tuple[Req, Optional[int]]]:
         self._step += 1
         if not waiting_queue or not self._pending:
@@ -49,7 +65,11 @@ class StoragePrefetchRetries:
         # A speculative miss must never delay the queue head.
         head_id = waiting_queue[0].rid
         head_retry = self._pending.get(head_id)
-        if head_retry is not None and not head_retry.immediate:
+        if (
+            head_retry is not None
+            and not head_retry.immediate
+            and not head_retry.awaits_capacity
+        ):
             self.cancel(head_id)
         if not any(
             retry.due_step is None or retry.due_step <= self._step
@@ -57,6 +77,7 @@ class StoragePrefetchRetries:
         ):
             return []
 
+        capacity_available = self._capacity_available()
         ready = []
         for req in waiting_queue:
             retry = self._pending.get(req.rid)
@@ -65,7 +86,13 @@ class StoragePrefetchRetries:
             if req.storage_prefetch_retry_attempts >= max_attempts:
                 self.cancel(req.rid)
                 continue
-            if not retry.immediate:
+            if retry.awaits_capacity:
+                # One a pass: its span may close the limiter again, and a refused
+                # re-issue would spend the budget of the requests behind it.
+                if not capacity_available:
+                    continue
+                capacity_available = False
+            elif not retry.immediate:
                 if interval <= 0:
                     self.cancel(req.rid)
                     continue
