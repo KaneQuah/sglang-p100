@@ -475,7 +475,7 @@ class TestAgainstReference(_TinyFile):
                 _to_fp32(model)
             batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
             hidden = model.model(input_ids, torch.arange(len(input_ids)), batch)
-        logits = hidden.float() @ model.lm_head.qweight.float().T
+        logits = model.logits_processor._compute_lm_head(hidden, model.lm_head)
         logits = CAP * (logits / CAP).tanh()
         expected = _Reference(self.path)(input_ids)
         self.assertGreater(expected.std().item(), 1.0)

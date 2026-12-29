@@ -97,7 +97,8 @@ def logits(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.
     ):
         return None
     table = step.inkling2_dense_table([(weight.data, 0)])
-    return step.inkling2_dense(hidden_states.contiguous()[:, None], table)
+    out = step.inkling2_dense(hidden_states.contiguous()[:, None], table)
+    return out.contiguous()
 
 
 class _LayerTables:

@@ -693,7 +693,7 @@ class _PaddedVocabLogits(LogitsProcessor):
         self, hidden_states, lm_head, embedding_bias=None, *, out=None
     ):
         if embedding_bias is None and not self.use_fp32_lm_head:
-            logits = inkling2_step.logits(hidden_states, lm_head.weight)
+            logits = inkling2_step.logits(hidden_states, lm_head.qweight)
             if logits is not None:
                 return logits
         return super()._compute_lm_head(hidden_states, lm_head, embedding_bias, out=out)

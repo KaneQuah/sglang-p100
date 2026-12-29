@@ -180,8 +180,9 @@ def test_heads(tokens: int, dynamic: bool) -> None:
     timed(name, run)
 
 
-def test_dense(tokens: int, inputs: int, columns: int, normalize: bool) -> None:
-    rows = [1536, 1536, 192, 512, 512, 12] if inputs == 3 else [D]
+def test_dense(
+    tokens: int, inputs: int, columns: int, normalize: bool, rows: list[int]
+) -> None:
     name = f"dense, {tokens} tokens, {inputs} inputs, {sum(rows)} x {columns}"
     matrices = [(half(n, columns, scale=0.02), i % inputs) for i, n in enumerate(rows)]
     table = step.inkling2_dense_table(matrices)
@@ -222,8 +223,9 @@ def main() -> None:
         for flag in (False, True):
             test_heads(tokens, flag)
             test_router(tokens, flag)
-        test_dense(tokens, 3, D, True)
-        test_dense(tokens, 1, 1536, False)
+        test_dense(tokens, 3, D, True, [1536, 1536, 192, 512, 512, 12])
+        test_dense(tokens, 1, 1536, False, [D])
+        test_dense(tokens, 1, D, False, [100_512])  # a card's half of the output layer
 
 
 if __name__ == "__main__":
