@@ -1919,8 +1919,12 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
-) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | MHATokenToKOnlyPoolHost:
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
+        if config.buffer_info.compress_ratio == 1:
+            return _build_key_row_host_pool(
+                config=config, root_host_pool=root_host_pool
+            )
         return _build_qsa_indexer_host_pool(
             config=config, root_host_pool=root_host_pool
         )
@@ -1953,6 +1957,26 @@ def _build_sidecar_host_pool(
     return host
 
 
+def _build_key_row_host_pool(
+    *, config: HostPoolConfig, root_host_pool: Any
+) -> MHATokenToKOnlyPoolHost:
+    """One index key a token (SDSA), addressed like the KV it belongs to."""
+    if any(host != device for device, host in config.device_to_host_layer.items()):
+        raise ValueError(
+            f"{config.pool_name}: key-row host requires every device layer, got "
+            f"device_to_host_layer={config.device_to_host_layer}"
+        )
+    return MHATokenToKOnlyPoolHost(
+        buffer_info=config.buffer_info,
+        anchor_host=root_host_pool,
+        layout=root_host_pool.layout,
+        pin_memory=root_host_pool.pin_memory,
+        device=root_host_pool.device,
+        allocator_type=_get_allocator_type(),
+        io_backend=root_host_pool.io_backend,
+    )
+
+
 def _build_qsa_indexer_host_pool(
     *, config: HostPoolConfig, root_host_pool: Any
 ) -> QSAIndexerPoolHost:
@@ -1981,7 +2005,7 @@ def _build_qsa_indexer_host_pool(
 
 
 def _kv_budget_index_bytes(config: HostPoolGroupConfig) -> int:
-    # Compressed key rows share the KV host budget. DSA indexers sit on top of it.
+    # Key rows share the KV host budget. DSA indexers sit on top of it.
     return sum(
         buffer.nbytes
         for sidecar in config.sidecars
