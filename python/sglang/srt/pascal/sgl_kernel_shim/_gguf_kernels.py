@@ -23,7 +23,7 @@ IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M = 16, 17, 18, 19, 2
 # bytes per row as Q8_0, so row slicing still works). Contiguous int8 runs load
 # coalesced; see repack_q8_0.
 Q8_0R = 1008
-# Internal: Q6_K rows of K = 2048 with the scales and d moved to the row tail
+# Internal: Q6_K rows of K >= 2048 with the scales and d moved to the row tail
 # ([ql|qh x 8][scales x 8][d x 8], same 1680 bytes) for 16-byte loads; see
 # sglang.srt.pascal.moe_gguf.repack_q6k_dense. Read by q6r_mv (M <= 16).
 Q6R_DENSE = 1014
@@ -139,6 +139,21 @@ def _dequant_tile(w_ptr, row_base, k, mask, lut_ptr, QTYPE: tl.constexpr, NCOLS=
         q = (low | (((qh >> (2 * quarter)) & 3) << 4)) - 32
         sc = _i8(w_ptr + blk + 192 + 8 * h + l // 16 + 2 * quarter, mask)
         val = _f16(w_ptr + blk + 208, mask) * sc * q.to(tl.float32)
+    elif QTYPE == 1014:  # Q6R: per 256 columns ql[128] | qh[64], then all scales int8[16], then all d f16
+        sb = k // 256
+        blk = row_base + sb * 192
+        i = k % 256
+        h = i // 128
+        r = i % 128
+        quarter = r // 32
+        l = r % 32
+        ql = _u8(w_ptr + blk + 64 * h + l + 32 * (quarter % 2), mask)
+        low = tl.where(quarter < 2, ql & 15, ql >> 4)
+        qh = _u8(w_ptr + blk + 128 + 32 * h + l, mask)
+        q = (low | (((qh >> (2 * quarter)) & 3) << 4)) - 32
+        nsb = NCOLS // 256
+        sc = _i8(w_ptr + row_base + 192 * nsb + 16 * sb + 8 * h + l // 16 + 2 * quarter, mask)
+        val = _f16(w_ptr + row_base + 208 * nsb + 2 * sb, mask) * sc * q.to(tl.float32)
     elif QTYPE == 2 or QTYPE == 3 or QTYPE == 6 or QTYPE == 7:
         # Q4_0 d|qs[16]; Q4_1 d|m|qs; Q5_0 d|qh u32|qs; Q5_1 d|m|qh|qs (blocks of 32)
         if QTYPE == 2:
@@ -403,10 +418,6 @@ def _check(weight: torch.Tensor, quant_type: int, n_cols: int):
 
 def dequantize(weight: torch.Tensor, quant_type: int, M: int, N: int, dtype: torch.dtype) -> torch.Tensor:
     _check(weight, quant_type, N)
-    if quant_type == Q6R_DENSE:
-        from sglang.srt.pascal.moe_gguf import unpack_q6r_dense
-
-        weight, quant_type = unpack_q6r_dense(weight[:M]), Q6_K
     out = torch.empty((M, N), dtype=dtype, device=weight.device)
     if M == 0 or N == 0:
         return out
@@ -441,7 +452,13 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     _check(weight, quant_type, N)
     if x.stride(-1) != 1:
         x = x.contiguous()
-    if quant_type == Q6R_DENSE and 0 < M <= 16 and x.dtype == torch.float16:
+    if N > 2048 and 0 < M <= (16 if quant_type == Q6R_DENSE else _KQ_MAX_M) and quant_type in (Q4_K, Q5_K, Q6R_DENSE):
+        from sglang.kernels.ops.gemm import gguf_kq_wide_mv as wide
+
+        kind = wide.Q6R if quant_type == Q6R_DENSE else quant_type
+        if wide.supports(x, weight, kind):
+            return wide.gguf_kq_wide_mv(x, weight, kind, rows)
+    if quant_type == Q6R_DENSE and N == 2048 and 0 < M <= 16 and x.dtype == torch.float16:
         from sglang.srt.pascal.moe_gguf import q6r_mv
 
         return q6r_mv(x, weight, rows)

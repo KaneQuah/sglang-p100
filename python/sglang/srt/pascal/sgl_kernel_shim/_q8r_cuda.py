@@ -490,6 +490,10 @@ bool q8r_mvg(torch::Tensor x, std::vector<torch::Tensor> ws, std::vector<torch::
     case 2560: run(std::integral_constant<int, 2560>{}); return true;  // Gemma 4 E4B
     case 2816: run(std::integral_constant<int, 2816>{}); return true;  // Gemma 4 26B
     case 4096: run(std::integral_constant<int, 4096>{}); return true;
+    // Few rows (the 96-row gates of Qwen3.8 27B): q8r_gemv's blocks of 16 rows would leave most SMs idle.
+    // With many rows its blocks share x between rows, here each row reads it again.
+    case 5120: if (M > 2 || total > 512) return false; run(std::integral_constant<int, 5120>{}); return true;
+    case 6656: if (M > 2 || total > 512) return false; run(std::integral_constant<int, 6656>{}); return true;
     default: return false;
   }
 }
