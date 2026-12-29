@@ -37,6 +37,7 @@ from sglang.srt.model_loader.weight_utils import (  # noqa: E402
 )
 from sglang.srt.models import inkling2_gguf  # noqa: E402
 from sglang.srt.models.inkling2_gguf import Inkling2GGUFForCausalLM  # noqa: E402
+from sglang.srt.pascal import host_exchange  # noqa: E402
 from sglang.srt.runtime_context import get_parallel  # noqa: E402
 
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
@@ -391,7 +392,7 @@ def _gate_sink(output, gate, lse, sinks, *, output_dtype):
     return (out.flatten(1) * gate.sigmoid()).to(output_dtype)
 
 
-def _short_convolution(conv, x, forward_batch, state_layer, taps=None):
+def _short_convolution(conv, x, forward_batch, state_layer, taps=None, rows=None):
     """The kernel's contract: static taps [D, W] oldest first; with input-dependent
     ones, static [W, D] newest first."""
     width = conv.kernel_size[0]
@@ -407,7 +408,7 @@ def _short_convolution(conv, x, forward_batch, state_layer, taps=None):
             weight = weight + conv.static_w[lag].float()
         out += weight * padded[width - 1 - lag : padded.shape[0] - lag]
     scale = (width * (1 if taps is None else 2) + 1) ** -0.5
-    return (out * scale).to(x.dtype)
+    return (out * scale).to(x.dtype)[rows or slice(None)]
 
 
 def _tau(positions, n_floor, alpha):
@@ -451,6 +452,30 @@ class _TinyFile(CustomTestCase):
             yield model
 
 
+class _OtherCardIdle:
+    """A host exchange whose other card adds nothing. Rows that have not been asked for
+    are NaN: a span must not depend on what arrives after it."""
+
+    def __init__(self):
+        self.taken = 0
+
+    def reserve(self, *, rows, width, dtype):
+        return [torch.full((n, width), float("nan"), dtype=dtype) for n in rows]
+
+    def send(self, x):
+        pass
+
+    def receive(self, parts):
+        def arriving(part):
+            def get():
+                self.taken += 1
+                return part.zero_()
+
+            return SimpleNamespace(get=get)
+
+        return [arriving(part) for part in parts]
+
+
 def _to_fp32(model):
     for module in model.modules():
         if hasattr(module, "out_dtype"):
@@ -461,7 +486,7 @@ def _to_fp32(model):
 
 
 class TestAgainstReference(_TinyFile):
-    def _error(self, fp32: bool) -> float:
+    def _error(self, fp32: bool, spans=None) -> float:
         input_ids = torch.tensor([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8])
         with (
             self._loaded() as model,
@@ -471,10 +496,23 @@ class TestAgainstReference(_TinyFile):
             patch.object(inkling2_gguf, "gate_sink", _gate_sink),
             torch.no_grad(),
         ):
+            if spans is not None:
+                exchange = _OtherCardIdle()
+                for patched in (
+                    patch.object(inkling2_gguf, "_spans", lambda *_: spans),
+                    patch.object(
+                        host_exchange, "get_host_exchange", lambda _: exchange
+                    ),
+                ):
+                    self.enterContext(patched)
             if fp32:
                 _to_fp32(model)
             batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
             hidden = model.model(input_ids, torch.arange(len(input_ids)), batch)
+        if spans is not None:
+            # attention and experts of each visit
+            visits = LAYERS + (PASSES - 1) * (END - START)
+            self.assertEqual(exchange.taken, 2 * len(spans) * visits)
         logits = model.logits_processor._compute_lm_head(hidden, model.lm_head)
         logits = CAP * (logits / CAP).tanh()
         expected = _Reference(self.path)(input_ids)
@@ -484,6 +522,10 @@ class TestAgainstReference(_TinyFile):
     def test_logits_match_llama_cpp_graph(self):
         # Without FP16 rounding, which grows over the 16 layer visits.
         self.assertLess(self._error(fp32=True), 2e-4)
+
+    def test_spans_of_a_prompt_match_too(self):
+        spans = [slice(0, 5), slice(5, 7), slice(7, 12)]
+        self.assertLess(self._error(fp32=True, spans=spans), 2e-4)
 
     def test_fp16_stays_close(self):
         self.assertLess(self._error(fp32=False), 0.05)

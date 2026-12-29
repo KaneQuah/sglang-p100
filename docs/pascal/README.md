@@ -380,7 +380,8 @@ NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASC
 - Up to 8 chats at once write through merged kernels (`srt/pascal/inkling2_step.py`);
   `SGLANG_PASCAL_MERGED_STEPS=0` runs the separate operations.
 - With `SGLANG_PASCAL_PREFILL_OVERLAP=1` the cards swap a prompt chunk's outputs through host memory on their copy
-  engines instead of NCCL (`sum_over_cards` in `srt/pascal/host_exchange.py`).
+  engines instead of NCCL (`srt/pascal/host_exchange.py`), and a chunk of 1,024 rows or more is computed in two halves:
+  one is worked on while the other crosses the link.
 - Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
   because the file's merges do. Chats do not.
 

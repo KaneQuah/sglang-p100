@@ -23,8 +23,9 @@ size. The router, the depth mixes and the loop controllers are replicated.
 
 from __future__ import annotations
 
+import dataclasses
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Optional
 
 import torch
@@ -69,7 +70,7 @@ from sglang.srt.models.inkling_common.sconv import (
 )
 from sglang.srt.models.nemochonk import RMSNorm32, route_score_space
 from sglang.srt.pascal import inkling2_step, merged_steps
-from sglang.srt.pascal.host_exchange import sum_over_cards
+from sglang.srt.pascal.host_exchange import SpanSums, sum_over_cards
 from sglang.srt.runtime_context import get_parallel
 
 # A sharded expert row must stay a whole number of 64-column NVFP4 blocks.
@@ -110,6 +111,64 @@ def _linear(cls, prefix: str, name: str, quant_config, *size: int, **kwargs):
 
 
 # ---------------------------------------------------------------------------
+# Spans of a step's rows
+# ---------------------------------------------------------------------------
+
+# A prompt chunk is computed in two spans of rows, so that the cards work on one
+# while the outputs of the other cross the slower card's link. Shorter ones leave
+# the experts too few tokens each.
+_MIN_SPAN = 512
+
+
+def _spans(x: torch.Tensor, forward_batch: ForwardBatch) -> list[slice]:
+    rows = x.shape[0]
+    half = -(-rows // 256) * 128
+    if (
+        rows < 2 * _MIN_SPAN
+        or not forward_batch.forward_mode.is_extend()
+        or not SpanSums.takes(
+            nbytes=rows * x.shape[1] * 2, tp_group=get_parallel().tp_group
+        )
+    ):
+        return [slice(0, rows)]
+    return [slice(0, half), slice(half, rows)]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Span:
+    """The residual stream of some of the step's rows."""
+
+    rows: slice
+    x: torch.Tensor  # [T, D] FP32
+    # The normalized outputs of the finished residual blocks
+    blocks: list[torch.Tensor] = dataclasses.field(default_factory=list)
+    # [T, n, D]: the same of the previous pass of the loop
+    bank: Optional[torch.Tensor] = None
+
+
+class _Output:
+    """An output that both cards add to, span by span."""
+
+    def __init__(self, spans: list[slice], tp_group):
+        self._group, self._whole = tp_group, None
+        self._sums = None
+        if len(spans) > 1:
+            self._sums = SpanSums(tp_group, [s.stop - s.start for s in spans])
+
+    def add(self, out: torch.Tensor) -> None:
+        if self._sums is not None:
+            self._sums.add(out)
+        elif self._group.world_size > 1:
+            self._whole = sum_over_cards(out, self._group)
+        else:
+            self._whole = out
+
+    def through(self, span: int) -> torch.Tensor:
+        """All rows, finished up to the end of ``span``."""
+        return self._whole if self._sums is None else self._sums.through(span)
+
+
+# ---------------------------------------------------------------------------
 # Short convolutions
 # ---------------------------------------------------------------------------
 
@@ -138,7 +197,10 @@ class ShortConv(InklingShortConvolution):
         forward_batch: ForwardBatch,
         state_layer: int,
         taps: Optional[torch.Tensor] = None,
+        rows: Optional[slice] = None,
     ) -> torch.Tensor:
+        """``rows``: only these outputs of a prompt, for an ``x`` that is not finished
+        behind them. The last ones also move the state on."""
         self.layer_id = state_layer
         mode = forward_batch.forward_mode
         decode = mode.is_decode()
@@ -146,21 +208,30 @@ class ShortConv(InklingShortConvolution):
             raise NotImplementedError("Inkling 2 from a GGUF cannot verify drafts.")
         meta = self._conv_state(forward_batch)
         cache = self._sconv_cache()
-        if not decode:
+        finished = not decode and (rows is None or rows.stop == x.shape[0])
+        if finished:
             self._prepare_extend_sconv_cache(
                 forward_batch, cache, x, meta.track_conv_indices
             )
+        part, metadata = x, meta.precomputed
+        if rows is not None and rows != slice(0, x.shape[0]):
+            # With the sequence starts counted from the first of these rows, the
+            # kernel finds the rows before them in front of ``part``.
+            part = x[rows]
+            metadata = dict(
+                metadata, cu=metadata["cu"] - rows.start, si=metadata["si"][rows]
+            )
         out = short_convolution(
-            x,
+            part,
             self.static_w if self.dynamic else self._weight_2d(),
             cache,
-            meta.precomputed,
+            metadata,
             dynamic_weights=taps,
             decode=decode,
             track_mask=forward_batch.mamba_track_mask if decode else None,
             track_indices=meta.track_cache_indices if decode else None,
         )
-        if not decode:
+        if finished:
             update_sconv_cache(
                 x=x,
                 sconv_cache=cache,
@@ -190,7 +261,7 @@ class Inkling2Attention(nn.Module):
         hidden, head_dim = config.hidden_size, config.head_dim
         heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
         taps = config.sconv_kernel_size
-        tp_size = self.tp_size = get_parallel().attn_tp_size
+        tp_size = get_parallel().attn_tp_size
         self.tp_rank = get_parallel().attn_tp_rank
         self.head_dim = head_dim
         self.d_rel = config.d_rel
@@ -288,30 +359,35 @@ class Inkling2Attention(nn.Module):
         sizes = [linear.qweight.shape[0] for linear in linears]
         return [part.contiguous() for part in merged.split(sizes, dim=1)]
 
-    def _key_value(self, group, conv, x, forward_batch, state_layer) -> torch.Tensor:
-        projected, *taps = self._project(group, x)
+    def _key_value(self, projections, conv, forward_batch, state_layer):
+        projected, *taps = projections
         if taps:
             taps = [taps[0].view(-1, self.num_kv_heads, self.taps)]
         out = conv(projected, forward_batch, state_layer, *taps)
         return out.float().view(-1, self.num_kv_heads, self.head_dim)
 
+    def project(self, inputs: tuple[torch.Tensor, ...]) -> list[list[torch.Tensor]]:
+        """What ``forward`` takes, from the inputs of query, key and value."""
+        return [self._project(group, x) for group, x in zip(self.groups, inputs)]
+
     def forward(
         self,
-        inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        projected: list[list[list[torch.Tensor]]],
+        spans: list[slice],
         forward_batch: ForwardBatch,
         tau: torch.Tensor,
         pass_idx: int,
-    ) -> torch.Tensor:
+    ) -> _Output:
+        """``projected``: from ``project``, for each span."""
         attn = self.attn[pass_idx]
-        q_in, k_in, v_in = inputs
-        dtype = q_in.dtype
-        q, gate, rel, sinks = self._project(self.groups[0], q_in)
-        k = self._key_value(
-            self.groups[1], self.k_conv, k_in, forward_batch, attn.layer_id
+        query, key, value = (
+            [torch.cat(part) if len(part) > 1 else part[0] for part in zip(*group)]
+            for group in zip(*projected)
         )
-        v = self._key_value(
-            self.groups[2], self.v_conv, v_in, forward_batch, attn.layer_id
-        )
+        q, gate, rel, sinks = query
+        dtype = q.dtype
+        k = self._key_value(key, self.k_conv, forward_batch, attn.layer_id)
+        v = self._key_value(value, self.v_conv, forward_batch, attn.layer_id)
         q = q.float().view(-1, self.num_heads, self.head_dim) * self.q_clip
         rel = rel.float().view(-1, self.num_heads, self.d_rel) * self.rel_clip
         q = l2_clip(q, self.qk_clip)
@@ -328,10 +404,10 @@ class Inkling2Attention(nn.Module):
             # Only the backend's decode kernel applies the gate and the sink.
             out, lse = attn(*qkv, forward_batch, rel_bias=bias, return_lse=True)
             out = gate_sink(out.flatten(1), gate, lse, sinks, output_dtype=dtype)
-        out = self.o_proj(out, skip_all_reduce=True)[0]
-        if self.tp_size > 1:
-            out = sum_over_cards(out, get_parallel().attn_tp_group)
-        return out
+        output = _Output(spans, get_parallel().attn_tp_group)
+        for rows in spans:
+            output.add(self.o_proj(out[rows], skip_all_reduce=True)[0])
+        return output
 
 
 # ---------------------------------------------------------------------------
@@ -429,15 +505,20 @@ class Inkling2MoE(nn.Module):
             persistent=False,
         )
         self.experts = Inkling2Experts(config)
-        self.tp_size = get_parallel().tp_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """This card's share of the output."""
         logits = merged_steps.router_logits(x, self.gate)
         if logits is None:
             logits = torch.matmul(x.float(), self.gate.t())
-        return self.experts_of(x, logits)
+        return self.share_of(x, logits)
 
     def experts_of(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        out = self.share_of(x, logits)
+        tp_group = get_parallel().tp_group
+        return sum_over_cards(out, tp_group) if tp_group.world_size > 1 else out
+
+    def share_of(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
         weights, ids = route_score_space(
             hidden_states=x,
             gating_output=logits,
@@ -446,10 +527,7 @@ class Inkling2MoE(nn.Module):
             bias=self.score_bias,
             scale=self.route_scale,
         )
-        out = self.experts(x, weights, ids)
-        if self.tp_size > 1:
-            out = sum_over_cards(out, get_parallel().tp_group)
-        return out
+        return self.experts(x, weights, ids)
 
 
 # ---------------------------------------------------------------------------
@@ -561,37 +639,50 @@ class Inkling2Layer(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,
-        blocks: list[torch.Tensor],
+        stream: Iterable[_Span],
+        spans: list[slice],
         forward_batch: ForwardBatch,
         tau: torch.Tensor,
         pass_idx: int = 0,
-        bank: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """x [T, D] FP32. blocks: the normalized outputs of the finished residual
-        blocks. bank [T, n, D]: the same of the previous pass of the loop."""
+    ) -> Iterator[_Span]:
+        """The residual stream after this layer. A span of it is finished when the
+        next layer takes it, which starts on the first while the last arrives."""
         state_layer = self.cache_layers[pass_idx]
-        x_norm = rms_normalize(x, _MIX_EPS)
-        messages = None
-        if bank is not None:
-            messages = depth_mix(bank, self.loop.message_query)
-        states = torch.stack([*blocks, x_norm], dim=1)
-        inputs = self._attention_inputs(x, states, messages)
-        out = self.attn(inputs, forward_batch, tau, pass_idx)
-        out = self.attn_conv(out, forward_batch, state_layer).float()
-        if self.starts_block:
-            blocks = [*blocks, x_norm]
-            x = out
-        else:
-            x = x + out
+        entered, projected = [], []
+        for span in stream:
+            x_norm, messages = rms_normalize(span.x, _MIX_EPS), None
+            if self.loop is not None and span.bank is not None:
+                messages = depth_mix(span.bank, self.loop.message_query)
+            states = torch.stack([*span.blocks, x_norm], dim=1)
+            inputs = self._attention_inputs(span.x, states, messages)
+            projected.append(self.attn.project(inputs))
+            entered.append((span, x_norm, messages))
+        attended = self.attn(projected, spans, forward_batch, tau, pass_idx)
 
-        states = torch.stack([*blocks, rms_normalize(x, _MIX_EPS)], dim=1)
-        mlp_in = depth_mix(states, self.mlp_res_query[None])[:, 0]
-        if messages is not None:
-            mlp_in = self.loop.ffn(mlp_in, messages[:, 3])
-        out = self.mlp(self.mlp_norm(mlp_in))
-        out = self.mlp_conv(out, forward_batch, state_layer)
-        return x + out, blocks
+        output, between = _Output(spans, get_parallel().tp_group), []
+        for i, (span, x_norm, messages) in enumerate(entered):
+            out = self.attn_conv(
+                attended.through(i), forward_batch, state_layer, rows=span.rows
+            ).float()
+            if self.starts_block:
+                span = dataclasses.replace(span, blocks=[*span.blocks, x_norm], x=out)
+            else:
+                span = dataclasses.replace(span, x=span.x + out)
+            states = [*span.blocks, rms_normalize(span.x, _MIX_EPS)]
+            states = torch.stack(states, dim=1)
+            mlp_in = depth_mix(states, self.mlp_res_query[None])[:, 0]
+            if messages is not None:
+                mlp_in = self.loop.ffn(mlp_in, messages[:, 3])
+            output.add(self.mlp(self.mlp_norm(mlp_in)))
+            between.append(span)
+        return self._finish(between, output, forward_batch, state_layer)
+
+    def _finish(self, between, output, forward_batch, state_layer):
+        for i, span in enumerate(between):
+            out = self.mlp_conv(
+                output.through(i), forward_batch, state_layer, rows=span.rows
+            )
+            yield dataclasses.replace(span, x=span.x + out)
 
 
 class Inkling2GGUFModel(nn.Module):
@@ -645,25 +736,35 @@ class Inkling2GGUFModel(nn.Module):
         if inkling2_step.applies(self, x, forward_batch):
             return inkling2_step.run(self, x, tau.view(-1), forward_batch)
         core = self.config.loop_core_layers
-        blocks: list[torch.Tensor] = []
+        spans = _spans(x, forward_batch)
 
-        def run(layers, x, blocks, *loop_args):
+        def run(layers, stream, pass_idx=0):
             for i in layers:
-                x, blocks = self.layers[i](x, blocks, forward_batch, tau, *loop_args)
-            return x, blocks
+                stream = self.layers[i](stream, spans, forward_batch, tau, pass_idx)
+            return stream
 
+        stream = [_Span(rows, x[rows]) for rows in spans]
         if core:
-            x, blocks = run(range(core.start), x, blocks)
-            prelude, bank = (x, blocks), None
-            for pass_idx in range(self.config.loop_config["num_passes"]):
-                if pass_idx > 0:
-                    # What the last pass added after its first block, and its output.
-                    added = blocks[len(prelude[1]) + 1 :]
-                    bank = torch.stack([*added, rms_normalize(x, _MIX_EPS)], dim=1)
-                x, blocks = run(core, *prelude, pass_idx, bank)
-        x, blocks = run(range(core.stop if core else 0, len(self.layers)), x, blocks)
-        states = torch.stack([*blocks, rms_normalize(x, _MIX_EPS)], dim=1)
-        return self.norm(depth_mix(states, self.res_query[None])[:, 0])
+            prelude = list(run(range(core.start), stream))
+            stream = run(core, prelude)
+            for pass_idx in range(1, self.config.loop_config["num_passes"]):
+                stream = run(core, self._next_pass(prelude, stream), pass_idx)
+        stream = run(range(core.stop if core else 0, len(self.layers)), stream)
+        out = []
+        for span in stream:
+            states = [*span.blocks, rms_normalize(span.x, _MIX_EPS)]
+            states = torch.stack(states, dim=1)
+            out.append(self.norm(depth_mix(states, self.res_query[None])[:, 0]))
+        return torch.cat(out) if len(out) > 1 else out[0]
+
+    @staticmethod
+    def _next_pass(prelude, last_pass) -> Iterator[_Span]:
+        """The loop starts again from ``prelude``, with a bank of what the last pass
+        added after its first block, and its output."""
+        for start, span in zip(prelude, last_pass, strict=True):
+            added = span.blocks[len(start.blocks) + 1 :]
+            bank = torch.stack([*added, rms_normalize(span.x, _MIX_EPS)], dim=1)
+            yield dataclasses.replace(start, bank=bank)
 
 
 def _check_parallel_layout() -> None:
