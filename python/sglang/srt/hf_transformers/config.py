@@ -142,6 +142,8 @@ _GGUF_TEXT_MODELS = {
     "gemma3": "Gemma3ForCausalLM",
     "gemma4": "Gemma4ForCausalLM",
     "gemma4_unified": "Gemma4ForCausalLM",
+    "qwen3_5": "Qwen3_5ForCausalLM",
+    "qwen3_5_moe": "Qwen3_5MoeForCausalLM",
 }
 
 
@@ -550,7 +552,7 @@ def get_config(
         and not _set_gemma4_gguf_vision(config, gguf_path)
     ):
         # llama.cpp keeps the vision tower in a separate mmproj file, so the
-        # model file of a multimodal Gemma is its language model.
+        # model file of a multimodal Gemma or Qwen3.5 is its language model.
         architecture = _GGUF_TEXT_MODELS[config.model_type]
         config = config.text_config
         _set_architectures(config, architecture)

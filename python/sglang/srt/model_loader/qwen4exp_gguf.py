@@ -29,7 +29,13 @@ import torch
 from transformers import PretrainedConfig
 
 from sglang.srt.model_loader.qwen35_gguf import (
+    _BF16,
+    _F16,
+    SHARD_TILED_OUT_PROJ,
     _dequantize_dense,
+    _shard_tile_ok,
+    _shard_tile_quant_cols,
+    _to_fp16,
     _untile,
     _untile_quant_cols,
 )
@@ -129,51 +135,6 @@ _NEXTN = {
     "nextn.hc_head_down.weight": "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
     "nextn.hc_head_up.weight": "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
 }
-
-_F16, _BF16 = 1, 30
-
-# Layer ids whose linear-attention out_proj stays packed in "shard-tiled" column order: a
-# quant block (256) spans value heads (dv 128), so the columns cannot be un-tiled per head;
-# whole runs of num_k / tp heads (block aligned) are moved instead, so each linear-attention
-# TP rank holds its own heads, tiled [r, num_k / tp, dv] within the rank. The GDN layer
-# transposes its out_proj input to match (Qwen3_5GatedDeltaNet._out_proj_input).
-SHARD_TILED_OUT_PROJ: set = set()
-
-
-def _shard_tile_quant_cols(q: torch.Tensor, qtype: int, num_k: int, v_per_k: int, head_dim: int, tp: int):
-    """Packed rows, tiled columns [r, num_k, dv] -> [tp, r, num_k / tp, dv] (whole blocks moved)."""
-    import gguf
-
-    block, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(qtype)]
-    unit = num_k // tp * head_dim // block * type_size
-    rows = q.shape[0]
-    assert q.shape[1] == v_per_k * tp * unit, (q.shape, num_k, v_per_k, head_dim, tp)
-    return q.reshape(rows, v_per_k, tp, unit).permute(0, 2, 1, 3).contiguous().reshape(rows, -1)
-
-
-def _shard_tile_ok(qtype: int, num_k: int, head_dim: int) -> int:
-    """Linear-attention TP width when out_proj can load shard-tiled, else 0."""
-    if os.environ.get("SGLANG_QWEN4_GGUF_SHARD_TILE", "1") == "0":
-        return 0
-    import gguf
-
-    from sglang.srt.runtime_context import linear_attn_tp_size
-
-    tp = linear_attn_tp_size()
-    block = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(qtype)][0]
-    return tp if num_k % tp == 0 and (num_k // tp * head_dim) % block == 0 else 0
-
-
-def _to_fp16(t: torch.Tensor, qtype: int) -> torch.Tensor:
-    """Any GGUF tensor (raw f16 / bf16 bytes, or block-quantized rows) -> fp16."""
-    if qtype == _F16:
-        return t if t.dtype == torch.float16 else t.contiguous().view(torch.float16)
-    if qtype == _BF16:
-        if t.dtype == torch.bfloat16:
-            return t.half()
-        return t.contiguous().view(torch.bfloat16).half()
-    return _dequantize_dense(t, qtype).cpu()
-
 
 def _text(config: PretrainedConfig) -> PretrainedConfig:
     return getattr(config, "text_config", config)
