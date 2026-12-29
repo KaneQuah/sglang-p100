@@ -51,6 +51,10 @@ def try_defer(ca_comm, x: torch.Tensor) -> Optional[torch.Tensor]:
     return x
 
 
+def pending() -> bool:
+    return _PENDING is not None
+
+
 def take_pending(t: torch.Tensor):
     """The custom all-reduce owed for `t`'s sum if `t` is the deferred partial."""
     global _PENDING

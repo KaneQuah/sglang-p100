@@ -164,6 +164,11 @@ def _q8r_segment(layer: torch.nn.Module):
 
 def grouped_q8r_linears(x: torch.Tensor, layers):
     """Outputs of several Q8_0R GGUF linears of the same input in one mat-vec launch (up to 8 rows), or None."""
+    from sglang.srt.pascal import hc_step
+
+    made = hc_step.take_products(x, layers)
+    if made is not None:
+        return made
     if not _GROUPED or x.dim() != 2 or x.shape[0] == 0:
         return None
     segs = [_q8r_segment(layer) for layer in layers]

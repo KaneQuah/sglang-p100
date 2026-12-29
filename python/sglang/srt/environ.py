@@ -960,7 +960,8 @@ class Envs:
     # (pascal/draft_head.py).
     SGLANG_PASCAL_DRAFT_VOCAB = EnvInt(98304)
     # Two cards: read a prompt chunk in two halves, so that one half computes while
-    # the other half's outputs are summed over the cards (pascal/prefill_overlap.py).
+    # the other half's outputs are summed over the cards (pascal/prefill_overlap.py), or, for
+    # models without that, sum over the cards by copy engine (pascal/host_exchange.py).
     SGLANG_PASCAL_PREFILL_OVERLAP = EnvBool(False)
     # Pascal: VRAM slots per SGLANG_PASCAL_HOST_EXPERTS layer for the experts it used
     # last; 0 reads every routed expert from system RAM (pascal/host_experts.py).
@@ -971,6 +972,9 @@ class Envs:
     # Pascal: most rows of a decode or verify step whose MoE block runs in the streamed
     # kernel, up to 8; 0 turns it off (pascal/moe_window.py).
     SGLANG_PASCAL_MOE_STREAM_ROWS = EnvInt(8)
+    # Pascal: most rows of a step whose hyper-connection combine, mix and next products run
+    # as one kernel, up to 4; 0 turns it off (pascal/hc_step.py).
+    SGLANG_PASCAL_HC_STEP_ROWS = EnvInt(4)
     # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
     # torch ones (kernels/ops/attention/qsa_select_blocks.py).
     SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
@@ -981,6 +985,9 @@ class Envs:
     # running requests for which it does.
     SGLANG_SPEC_LOOKUP_MTP_STEPS = EnvInt(1)
     SGLANG_SPEC_LOOKUP_MTP_CHATS = EnvInt(1)
+    # Share of the MTP layer's recent drafts that must have been right for it to draft
+    # more than one token a step. 0: it always does.
+    SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE = EnvFloat(0.7)
 
     # ===================================================================
     # Tool calling and native web search

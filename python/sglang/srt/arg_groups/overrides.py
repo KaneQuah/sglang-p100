@@ -57,6 +57,7 @@ from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.configs.inkling2_gguf import ARCH as INKLING2_GGUF_ARCH
 from sglang.srt.configs.quant_utils import (
     LOADER_RESOLVED_QUANT_METHODS,
     get_quantization_config,
@@ -487,6 +488,7 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
         *INKLING2_ARCHS,
+        INKLING2_GGUF_ARCH,
     }
 )
 

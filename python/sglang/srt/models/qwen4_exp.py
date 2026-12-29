@@ -115,6 +115,7 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5GatedDeltaNet,
     Qwen3_5LinearDecoderLayer,
     _f32_projections,
+    _on_pascal,
     _qwen3_5_is_moe,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
@@ -2278,6 +2279,7 @@ class Qwen4ExpLayerExtensionMixin:
         self._ple_forward_batch = None
         self._ple_batch = None
         self._hc_norms = None
+        self._ffn_forward_batch = None
 
         # The gated reads normalize the streams themselves, so these layers
         # have neither of the norms their base class builds.
@@ -2374,7 +2376,27 @@ class Qwen4ExpLayerExtensionMixin:
             if self._hc_norms is not None and self.ple is None
             else None
         )
-        return self.attn_hyper_connection.mix(residual, prepared_norm=prepared_norm)
+        return self.attn_hyper_connection.mix(
+            residual, prepared_norm=prepared_norm, consumer=self._attn_consumer()
+        )
+
+    def _attn_consumer(self):
+        """The projections that read the attention stage's input (Pascal, pascal/hc_step.py)."""
+        if not _on_pascal:
+            return None
+        from sglang.srt.pascal.hc_step import Consumer
+
+        if self.is_linear_attention:
+            attn = self.linear_attn
+            return Consumer(linears=(attn.in_proj_qkvz, attn.in_proj_ba))
+        return Consumer(linears=(self.qkv_proj,))
+
+    def _ffn_consumer(self):
+        if not _on_pascal or not isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+            return None
+        from sglang.srt.pascal.hc_step import Consumer
+
+        return Consumer(moe=self.mlp, forward_batch=self._ffn_forward_batch)
 
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -2388,7 +2410,9 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _ffn_mix(self, residual):
         prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None
-        return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
+        return self.mlp_hyper_connection.mix(
+            residual, prepared_norm=prepared_norm, consumer=self._ffn_consumer()
+        )
 
     def _ffn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -2461,7 +2485,11 @@ class Qwen4ExpLayerExtensionMixin:
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        self._ffn_forward_batch = forward_batch  # for _ffn_mix, inside prepare
+        try:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        finally:
+            self._ffn_forward_batch = None
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1
@@ -3021,6 +3049,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
                 prepared_norm = norms.output
                 if _QWEN4_DUMP:
+                    if _on_pascal:
+                        from sglang.srt.pascal import hc_step
+
+                        hc_step.flush()
                     _dump(f"l_last-{i}", hidden_states)
         except Exception:
             # Callers may catch a failed forward and reuse the model.

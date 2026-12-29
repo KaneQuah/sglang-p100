@@ -1541,7 +1541,14 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def forward_prepare_cuda_fused(self, positions, hidden_states):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = None
+        if _on_pascal and isinstance(hidden_states, torch.Tensor):
+            from sglang.srt.pascal import hc_step
+
+            made = hc_step.take_products(hidden_states, (self.qkv_proj,))
+            qkv = None if made is None else made[0]
+        if qkv is None:
+            qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1

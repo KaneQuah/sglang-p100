@@ -25,6 +25,9 @@ keeps room for 64 tokens a step, which the KV hot cache then lacks.
 
 ``SGLANG_SPEC_LOOKUP_MTP_STEPS=M`` lets the MTP layer draft M tokens, one after the other,
 when there is nothing to copy and at most ``SGLANG_SPEC_LOOKUP_MTP_CHATS`` (1) requests run.
+A row costs time whether its draft is right or not, so the layer drafts one token while fewer
+than ``SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE`` (0.7) of its recent drafts were right. The idea
+of weighing the chance of a draft against the price of its row is 404 Engine's.
 """
 
 from __future__ import annotations
@@ -47,6 +50,8 @@ logger = logging.getLogger(__name__)
 MIN_MATCH, MIN_MATCH_WIDE = (int(x) for x in os.environ.get("SGLANG_SPEC_LOOKUP_MIN_MATCH", "5,9").split(","))
 MAX_MATCH = 12  # longer agreement does not rank higher; a step wider than WIDE_WIDTH asks for it
 MID_WIDTH, WIDE_WIDTH = 4, 8
+RATE_WEIGHT = 1 / 12  # of the newest draft in the MTP layer's accept rate
+RATE_START = 0.8  # of a new request
 
 
 def lookup_width() -> int:
@@ -108,6 +113,7 @@ class LookupDrafter:
         self.have: dict[int, tuple] = {}  # slot -> (rid, tokens on the GPU)
         self.pending: deque = deque()
         self.match: dict[str, int] = {}
+        self.accept_rate: dict[str, float] = {}  # of the MTP layer's recent drafts, by request
         self.count = dict.fromkeys([1, *widths()], 0)
         self.chain = False  # this step's drafts come from the MTP layer, not from the text
         self.chains = 0
@@ -141,20 +147,39 @@ class LookupDrafter:
         host.copy_(length, non_blocking=True)
         event = torch.cuda.Event()
         event.record()
-        self.pending.append((event, host, [r.rid for r in batch.reqs]))
+        # d1 alone is the MTP layer's in a step of 2, all drafts in a chain; copied steps say nothing
+        num_drafts = width - 1 if self.chain or width <= 2 else 0
+        self.pending.append((event, host, [r.rid for r in batch.reqs], num_drafts))
+
+    def _arrive(self) -> None:
+        while self.pending and self.pending[0][0].query():
+            _, host, rids, num_drafts = self.pending.popleft()
+            got = host.tolist()
+            self.match = {rid: n & 255 for rid, n in zip(rids, got)}
+            self.accept_rate = {
+                rid: self._new_rate(self.accept_rate.get(rid, RATE_START), (n >> 8) - 1, num_drafts)
+                for rid, n in zip(rids, got)
+            }
+
+    @staticmethod
+    def _new_rate(rate: float, num_correct_drafts: int, num_drafts: int) -> float:
+        for i in range(min(num_correct_drafts + 1, num_drafts)):  # up to the first wrong one
+            rate += RATE_WEIGHT * ((i < num_correct_drafts) - rate)
+        return rate
 
     def choose(self, batch, gated: bool = False, widest: Optional[int] = None) -> int:
         """Width of this step: the one at least half of the requests want, up to ``widest``; 1 if ``gated``.
         Sets ``chain`` when the MTP layer is to draft all of it."""
-        while self.pending and self.pending[0][0].query():
-            _, host, rids = self.pending.popleft()
-            self.match = dict(zip(rids, host.tolist()))
+        self._arrive()
         want = sorted(self._want(self.match.get(r.rid, 0)) for r in batch.reqs)
         width = want[len(want) // 2] if len(want) % 2 else want[len(want) // 2 - 1]
         if widest is not None and width > widest:
             width = widest
         steps = mtp_steps()
         chain = width == 2 and 1 < steps and len(batch.reqs) <= mtp_chats() and (widest is None or steps < widest)
+        if chain:
+            rate = sum(self.accept_rate.get(r.rid, RATE_START) for r in batch.reqs) / len(batch.reqs)
+            chain = rate >= envs.SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE.get()
         if chain:
             width = steps + 1
         width, self.chain = (1, False) if gated else self._agree(width, chain)

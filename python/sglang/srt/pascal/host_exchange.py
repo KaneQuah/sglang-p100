@@ -24,6 +24,7 @@ import torch
 from torch.distributed import ProcessGroup
 
 from sglang.srt.distributed.device_communicators import pascal_host_ar
+from sglang.srt.environ import envs
 
 _BLOCKS = 32
 _BLOCK_BYTES = 1 << 19  # small enough that the peer's copy starts early
@@ -151,3 +152,65 @@ def get_host_exchange(tp_group) -> HostExchange:
             device=torch.device("cuda", torch.cuda.current_device()),
         )
     return _exchange
+
+
+_SUM_MIN_BYTES = 1 << 18  # below this pascal_host_ar or NCCL is as fast
+
+
+def _exchanges(nbytes: int, tp_group) -> bool:
+    return (
+        envs.SGLANG_PASCAL_PREFILL_OVERLAP.get()
+        and tp_group.world_size == 2
+        and _SUM_MIN_BYTES <= nbytes <= RING_BYTES
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def sum_over_cards(x: torch.Tensor, tp_group) -> torch.Tensor:
+    """``x`` summed over the TP group, in memory of its own or in place.
+
+    Two cards send each other the outputs of a prompt chunk at the same time, on their copy engines;
+    NCCL through host memory takes about twice as long."""
+    if not _exchanges(x.nbytes, tp_group):
+        return tp_group.all_reduce(x)
+    sums = SpanSums(tp_group, [x.shape[0]])
+    sums.add(x)
+    return sums.through(0)
+
+
+class SpanSums:
+    """``sum_over_cards`` for an output that is made in spans of rows: each is on its way while the next is
+    computed, and the first ones can be used before the last have arrived."""
+
+    @staticmethod
+    def takes(*, nbytes: int, tp_group) -> bool:
+        return _exchanges(nbytes, tp_group)
+
+    def __init__(self, tp_group, sizes: list[int]):
+        self._exchange = get_host_exchange(tp_group)
+        self._sizes = sizes
+        self._whole: Optional[torch.Tensor] = None
+        self._parts: list[torch.Tensor] = []
+        self._owed: list[tuple[torch.Tensor, Arriving]] = []
+        self._num_summed = 0
+
+    def add(self, own: torch.Tensor) -> None:
+        """Hands over this card's share of the next span."""
+        own = own.contiguous()
+        if self._whole is None:
+            self._whole = self._exchange.reserve(
+                rows=[sum(self._sizes)], width=own.shape[1], dtype=own.dtype
+            )[0]
+            self._parts = list(self._whole.split(self._sizes))
+        self._exchange.send(own)
+        part = self._parts[len(self._owed)]
+        self._owed.append((own, self._exchange.receive([part])[0]))
+
+    def through(self, span: int) -> torch.Tensor:
+        """The tensor of all rows, finished up to the end of ``span``."""
+        while self._num_summed <= span:
+            own, arriving = self._owed[self._num_summed]
+            # Into the peer's copy: the copy engine may still be reading its own.
+            arriving.get().add_(own)
+            self._num_summed += 1
+        return self._whole

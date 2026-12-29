@@ -10,7 +10,7 @@ row before the one in hand is used up.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -22,7 +22,9 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MIN_ROWS, MAX_ROWS = 3, 16
-_IN_BLOCKS = 65  # one task a warp: 256 router rows, 256 shared gate|up pairs, the shared gate
+_IN_BLOCKS = (
+    65  # one task a warp: 256 router rows, 256 shared gate|up pairs, the shared gate
+)
 _SCRATCH: dict[torch.device, torch.Tensor] = {}
 _STREAM_MAX_ROWS, _STREAM_SMS = 8, 56
 _STREAM_STATE: dict[torch.device, torch.Tensor] = {}
@@ -57,6 +59,7 @@ def _stream_module() -> Module:
             ("run", "gguf_moe_stream_run"),
             ("state", "gguf_moe_stream_state"),
             ("ones", "gguf_moe_stream_ones"),
+            ("slot", "gguf_moe_stream_slot"),
         ],
     )
 
@@ -64,7 +67,9 @@ def _stream_module() -> Module:
 def _stream_state(device: torch.device) -> torch.Tensor:
     """What the kernel keeps between launches; one stream of launches a card may use it."""
     if device not in _STREAM_STATE:
-        state = torch.zeros(int(_stream_module().state()), dtype=torch.int32, device=device)
+        state = torch.zeros(
+            int(_stream_module().state()), dtype=torch.int32, device=device
+        )
         state[: int(_stream_module().ones())] = -1
         _STREAM_STATE[device] = state
     return _STREAM_STATE[device]
@@ -74,18 +79,54 @@ def stream_takes(rows: int, plan: dict, device: torch.device) -> bool:
     return (
         rows <= min(envs.SGLANG_PASCAL_MOE_STREAM_ROWS.get(), _STREAM_MAX_ROWS)
         and plan["t2"] in (13, 114)
-        and torch.cuda.get_device_properties(device).multi_processor_count == _STREAM_SMS
+        and torch.cuda.get_device_properties(device).multi_processor_count
+        == _STREAM_SMS
     )
 
 
+class StreamStart(NamedTuple):
+    """What the streamed kernel's first two launches leave in its scratch: shared gate (-1 for a
+    padding row) [T], routing weights and experts [T * 8], shared gate|up products [T * 256]."""
+
+    sg: torch.Tensor
+    wt: torch.Tensor
+    order: torch.Tensor
+    hsh: torch.Tensor
+
+
+def stream_start(rows: int, device: torch.device) -> StreamStart:
+    scratch, slot = _scratch(device), _stream_module().slot
+    sg, wt, order, hsh = (
+        scratch[int(slot(i)) :][: rows * n] for i, n in enumerate((1, 8, 8, 256))
+    )
+    f32 = torch.float32
+    return StreamStart(sg.view(f32), wt.view(f32), order, hsh.view(f32))
+
+
 def run_stream(
-    x: torch.Tensor, plan: dict, ntok: Optional[torch.Tensor] = None
+    x: torch.Tensor,
+    plan: dict,
+    ntok: Optional[torch.Tensor] = None,
+    started: bool = False,
 ) -> torch.Tensor:
+    """``started``: ``stream_start`` holds this step's values already."""
     scratch, out = _scratch(x.device), torch.empty_like(x)
     _stream_module().run(
-        x, plan["rw"], plan["sgw"], plan["sgu"], plan["sdn"], plan["w1"], plan["w2"],
-        scratch[:1] if ntok is None else ntok, scratch, _stream_state(x.device), out,
-        plan["t1"], plan["t2"], int(ntok is not None), _IN_BLOCKS,
+        x,
+        plan["rw"],
+        plan["sgw"],
+        plan["sgu"],
+        plan["sdn"],
+        plan["w1"],
+        plan["w2"],
+        scratch[:1] if ntok is None else ntok,
+        scratch,
+        _stream_state(x.device),
+        out,
+        plan["t1"],
+        plan["t2"],
+        int(ntok is not None),
+        0 if started else _IN_BLOCKS,
     )
     return out
 
@@ -96,9 +137,21 @@ def run(
     scratch, out = _scratch(x.device), torch.empty_like(x)
     sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     _module().run(
-        x, plan["rw"], plan["sgw"], plan["sgu"], plan["sdn"], plan["w1"], plan["w2"],
-        scratch[:1] if ntok is None else ntok, scratch, out,
-        plan["t1"], plan["t2"], int(ntok is not None), _IN_BLOCKS, sms,
+        x,
+        plan["rw"],
+        plan["sgw"],
+        plan["sgu"],
+        plan["sdn"],
+        plan["w1"],
+        plan["w2"],
+        scratch[:1] if ntok is None else ntok,
+        scratch,
+        out,
+        plan["t1"],
+        plan["t2"],
+        int(ntok is not None),
+        _IN_BLOCKS,
+        sms,
     )
     return out
 
@@ -120,17 +173,30 @@ def _plan(block, hidden_states: torch.Tensor) -> Optional[dict]:
     return plan if plan is not None and _takes(plan) else None
 
 
-def stream_forward(
-    block, hidden_states: torch.Tensor, forward_batch
-) -> Optional[torch.Tensor]:
-    """``block_forward`` for 1-8 rows in the streamed kernel, or None when it does not apply."""
+def stream_plan(block, hidden_states: torch.Tensor) -> Optional[dict]:
+    """The block's weights if the streamed kernel takes these rows, else None."""
     rows = hidden_states.shape[0]
     if rows > _STREAM_MAX_ROWS:
         return None
     plan = _plan(block, hidden_states)
     if plan is None or not stream_takes(rows, plan, hidden_states.device):
         return None
-    return run_stream(hidden_states.contiguous(), plan, moe_block._ntok(forward_batch))
+    return plan
+
+
+def stream_forward(
+    block, hidden_states: torch.Tensor, forward_batch
+) -> Optional[torch.Tensor]:
+    """``block_forward`` for 1-8 rows in the streamed kernel, or None when it does not apply."""
+    from sglang.srt.pascal import hc_step
+
+    plan = stream_plan(block, hidden_states)
+    if plan is None:
+        return None
+    x = hidden_states.contiguous()
+    if hc_step.take_moe(x, plan):
+        return run_stream(x, plan, started=True)
+    return run_stream(x, plan, moe_block._ntok(forward_batch))
 
 
 def block_forward(

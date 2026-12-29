@@ -258,6 +258,24 @@ GSM8K with the streamed kernel: 99 of the first 100 (sgl-eval 0.1.3, 4 at a time
 thinking off); the same 100 were not run on the older kernels. A prompt repeated at temperature 0 can still give another
 text now and then, with either set of kernels: the drafter's choice between copied and drafted tokens differed first.
 
+The hyper-connection combine, the mix and the first products behind it (input projections, or router, picks and shared
+gate|up rows) of a step of 1 to 4 tokens also run in one launch, `pascal/hc_step.py`, again 404 Engine's kernel.
+`SGLANG_PASCAL_HC_STEP_ROWS=0` brings the separate ones back. Same machine and flags, commit e82b5679, one start each,
+median of 3:
+
+| | Separate kernels | One launch |
+|---|---|---|
+| Combine, mix and projections, 4 / 2 / 1 tokens | 74 / 73 / 64 us | 52 / 48 / 45 us |
+| Largest error against fp64 (random weights) | 2.7e-4 to 6.6e-4 | 2.1e-4 to 2.3e-4 |
+| Writing step of 2 / 4 tokens | 12.4 / 17.8 ms | 10.3 / 15.5 ms |
+| Code, one chat | 185-191 tok/s | 209-213 tok/s |
+| File edit, one chat (steps of 8 tokens: not covered) | 303 tok/s | 305 tok/s |
+
+With `SGLANG_SPEC_LOOKUP_MTP_STEPS=3` the MTP layer drafts three tokens only while at least
+`SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE` (0.7) of its recent drafts were right, else one; 0 always drafts three. Measured
+before the joined kernel, commit f66ccd2a, always three against 0.7: four prose prompts 115 / 117 / 126 / 95 against 125 /
+124 / 128 / 124 tok/s; code 183-188 against 186-190; a file edit 308 with both. At 0.8 code fell to 173-176.
+
 MTP drafting (the GGUF's `blk.40` NextN layer) adds:
 
 ```bash
@@ -380,6 +398,46 @@ Several pictures at once with the 8k settings, all answers right. Separate chats
 
 With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
 context: the server refuses the request with a clear error and goes on.
+
+### Inkling 2 Mini
+
+unsloth's `Inkling-2-Mini-UD-Q8_K_XL.gguf` (22.9 GB; NVFP4 and BF16 inside, no Q8) on 2 cards, text only. It needs
+`pip install tml-renderers`, which writes the chat prompts.
+
+```bash
+NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASCAL_PREFILL_OVERLAP=1 \
+  python -m sglang.launch_server --model-path Inkling-2-Mini-UD-Q8_K_XL.gguf \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.90 \
+  --max-running-requests 4 --cuda-graph-max-bs-decode 4 --chunked-prefill-size 2048 --prefill-decode-interval 16 \
+  --max-mamba-cache-size 20 --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
+```
+
+- The file's BF16 matrices are kept in FP16, its NVFP4 experts packed (rearranged for a cheaper
+  decode, `pack_nvfp4`); residuals, mixes and norms run in FP32.
+- The 12 core layers run three times, so a token makes 48 layer visits, each with its own KV and convolution state.
+- Up to 8 chats at once write through merged kernels (`srt/pascal/inkling2_step.py`);
+  `SGLANG_PASCAL_MERGED_STEPS=0` runs the separate operations.
+- With `SGLANG_PASCAL_PREFILL_OVERLAP=1` the cards swap a prompt chunk's outputs through host memory on their copy
+  engines instead of NCCL (`srt/pascal/host_exchange.py`), and a chunk of 1,024 rows or more is computed in two halves:
+  one is worked on while the other crosses the link.
+- `--chunked-prefill-size 1024` needs 460 MiB less a card but reads at about 780 tok/s.
+- `--prefill-decode-interval 16` lets running chats write about 16 tokens between two chunks of another chat's prompt.
+  Without it they wait until the whole prompt is read. Longest pause of one running chat while a prompt of 7,000 tokens
+  is read: 2.2 to 2.6 s instead of 6.3 to 6.5 s; the new chat's first token comes 0.6 s later. One chat alone keeps
+  its speed. Only 16 was tried.
+- Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
+  because the file's merges do. Chats do not.
+
+Run on 2x P100 16GB (commit f561b90f for chunks of 2,048, without the interval, and 313d5c00 for 1,024; 256 tokens out):
+
+| Prompt chunk | Write, 1 chat | Write, 4 chats total | Read, 3,689 tokens | Peak memory a card | Right answers |
+|---|---|---|---|---|---|
+| 2,048 (above) | 83 tok/s | 168 tok/s | 870 to 880 tok/s | 15,665 MiB | 5 of 5 |
+| 1,024 | 84.6 tok/s | 167.7 tok/s | 774 to 783 tok/s | 15,221 MiB | 5 of 5 |
+
+At commit 8b794490 the log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
+(`test/manual/inkling2_gguf_reference.py`, about 8 minutes on the CPU). A fact in the long prompt was found in 3 of 3
+runs. Not run: an accuracy benchmark, contexts above 8k, pictures, drafting.
 
 ## Chat history in RAM and on disk (HiCache)
 

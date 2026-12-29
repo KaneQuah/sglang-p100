@@ -40,6 +40,8 @@ from typing import Any, Callable, Dict, Optional
 
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.inkling2_gguf import GGUF_ARCHS as INKLING2_GGUF_ARCHS
+from sglang.srt.configs.inkling2_gguf import Inkling2GGUFConfig
 from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig
 from sglang.srt.configs.nemochonk import NemoChonkConfig
 from sglang.srt.hf_transformers.dflash_gguf import (
@@ -52,6 +54,7 @@ from sglang.srt.hf_transformers.lilicorr_gguf import build_lilicorr_gguf_config
 GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
     "muse-glimmer": MuseGlimmerConfig.from_gguf,
     "nemochonk": NemoChonkConfig.from_gguf,
+    **{arch: Inkling2GGUFConfig.from_gguf for arch in INKLING2_GGUF_ARCHS},
 }
 
 
@@ -162,6 +165,7 @@ _PRE_TOKENIZER_REGEX = {
     ),
     "gpt-4o": _GPT4O_SPLIT_REGEX,
     "llama4": _GPT4O_SPLIT_REGEX,
+    "inkling2": _GPT4O_SPLIT_REGEX,
     # LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3: digits in groups of 3 from the right
     "tekken-num3": (
         r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
@@ -235,9 +239,10 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     """
     import json
 
-    from sglang.srt.utils.gguf_reader import FastGGUFReader
     from tokenizers import Tokenizer
     from transformers import PreTrainedTokenizerFast
+
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
     reader = FastGGUFReader(gguf_path, mode="r")
     meta = {key: field.contents() for key, field in reader.fields.items()}
