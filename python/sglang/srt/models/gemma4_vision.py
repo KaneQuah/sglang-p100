@@ -30,6 +30,7 @@ from sglang.srt.layers.clippable_linear import (
 from sglang.srt.layers.layernorm import Gemma4RMSNorm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.pascal import is_pascal
 from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
@@ -199,6 +200,8 @@ class Gemma4VisionAttention(nn.Module):
         if override is not None:
             return override
         if is_cuda():
+            if is_pascal():
+                return "sdpa"
             major, _ = get_device_capability()
             if major == 9:
                 return "fa3"
@@ -389,13 +392,13 @@ class Gemma4VisionTransformer(nn.Module):
     def forward(
         self,
         inputs_embeds: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
         patch_positions: torch.Tensor,
     ) -> torch.Tensor:
         """
         Args:
             inputs_embeds: [batch, seq, hidden_size]
-            attention_mask: [batch, seq] — True = valid token
+            attention_mask: [batch, seq] — True = valid token, None = all valid
             patch_positions: [batch, seq, 2]
         Returns:
             last_hidden_state: [batch, seq, hidden_size]
@@ -430,10 +433,10 @@ class Gemma4VisionPatchEmbedder(nn.Module):
         self, patch_positions: torch.Tensor, padding_positions: torch.Tensor
     ) -> torch.Tensor:
         clamped_positions = patch_positions.clamp(min=0)
-        one_hot = F.one_hot(clamped_positions, num_classes=self.position_embedding_size)
-        one_hot = one_hot.permute(0, 2, 1, 3).to(self.position_embedding_table)
-        position_embeddings = one_hot @ self.position_embedding_table
-        position_embeddings = position_embeddings.sum(dim=1)
+        columns, rows = self.position_embedding_table
+        position_embeddings = (
+            columns[clamped_positions[..., 0]] + rows[clamped_positions[..., 1]]
+        )
         position_embeddings = torch.where(
             padding_positions.unsqueeze(-1), 0.0, position_embeddings
         )
@@ -577,6 +580,7 @@ class Gemma4VisionEncoder(nn.Module):
         self,
         pixel_values: torch.Tensor,
         pixel_position_ids: torch.Tensor,
+        padded: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Encode pre-patchified pixel_values into soft tokens.
 
@@ -585,9 +589,12 @@ class Gemma4VisionEncoder(nn.Module):
                           by the image processor.
             pixel_position_ids: [batch, num_patches, 2] — (x, y) positions,
                                 -1 for padding patches.
+            padded: False if there are no padding patches, which saves the
+                    attention mask.
 
         Returns:
             (hidden_states, pooler_mask) — hidden_states [batch, output_len, hidden],
+            fp32 unless standardized,
             pooler_mask [batch, output_len] True = valid.
         """
         k2 = self.pooling_kernel_size * self.pooling_kernel_size
@@ -601,7 +608,7 @@ class Gemma4VisionEncoder(nn.Module):
 
         last_hidden = self.encoder(
             inputs_embeds=inputs_embeds,
-            attention_mask=~padding_positions,
+            attention_mask=~padding_positions if padded else None,
             patch_positions=pixel_position_ids,
         )
 
@@ -614,5 +621,6 @@ class Gemma4VisionEncoder(nn.Module):
 
         if self.standardize:
             pooled = (pooled - self.std_bias) * self.std_scale
-
-        return pooled.to(inputs_embeds.dtype), pooler_mask
+            pooled = pooled.to(inputs_embeds.dtype)
+        # Otherwise the values may still exceed fp16, and the projector's norm reads fp32.
+        return pooled, pooler_mask
