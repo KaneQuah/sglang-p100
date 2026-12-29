@@ -305,7 +305,7 @@ Notes:
 - `--chunked-prefill-size 2048` with 96 slots and 0.96 read 8-11% faster and wrote 2-8% slower.
 - The GDP layers' convolution windows are stored in fp16 on Pascal. With `SGLANG_MAMBA_CONV_DTYPE=bfloat16` the merged
   GDP step does not run.
-- No MTP drafting or PD disaggregation; HiCache refuses this model (its index-key cache is not saved).
+- No MTP drafting or PD disaggregation; HiCache works, see [below](#chat-history-in-ram-and-on-disk-hicache).
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
 needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
@@ -389,9 +389,28 @@ Several chats at once (`--max-total-tokens 20000`, eight chats of 3,830 to 7,181
 The older commit read one saved chat again from the start in each of the last two rounds. Some replies are worded
 differently from the first round (2 to 4 of 8); the same load was not run without HiCache.
 
-- `SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB` lowers the 10 GiB of RAM that HiCache leaves free (not run on the cards yet).
-- NemoChonk (Mistral 5 Nano) cannot use HiCache: its sparse attention keeps an index-key cache that HiCache does not
-  save, and the server refuses to start.
+NemoChonk (Mistral 5 Nano) needs most of the RAM for itself, so lower the 10 GiB that HiCache leaves free. Add this to
+its one-chat launch command (above), with the storage variables from the top of this section:
+
+```bash
+SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB=4 ... --page-size 64 \
+  --enable-hierarchical-cache --hicache-size 1 --hicache-write-policy write_through \
+  --hicache-storage-backend file --hicache-storage-prefetch-policy wait_complete
+```
+
+A card holds 9,088 tokens and 10 states there; RAM then holds 31,680 tokens and 48 states more. On 2x P100 with 31 GB
+of RAM (commit 506841df, IQ3_XXS, four chats of 2,514 to 3,743 tokens taking turns, 700 tokens written, one run):
+
+| Visit | First token (mean, slowest) | Codes found |
+|---|---|---|
+| New | 10.0 s, 16.9 s | 12 of 12 |
+| Still on the cards | 1.06 s, 2.57 s | 12 of 12 |
+| Back from RAM | 0.58 s, 0.77 s | 12 of 12 |
+| From disk after a restart (files may have been in Linux's cache) | 0.87 s, 0.98 s | 12 of 12 |
+
+It wrote 65 tok/s, and at least 291 MiB of VRAM and 12 GB of RAM stayed free. The replies were worded differently from
+the first ones, also those with the history still on the cards; the cause is not known. Not tested with this model:
+longer chats, several at once, pictures.
 
 ## Neo kernels (optional, faster)
 

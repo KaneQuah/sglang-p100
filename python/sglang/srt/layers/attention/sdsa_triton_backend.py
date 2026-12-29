@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.sdsa_kv_pool import TokenSdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.pascal import merged_steps
-from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -211,11 +211,9 @@ def create_triton_sdsa_backend(runner: ModelRunner, full_attn_backend):
             "NemoChonk's sparse attention needs --attention-backend triton "
             f"(got {type(full_attn_backend).__name__})."
         )
-    # The index-key cache is not part of PD transfer or HiCache offload.
+    # The index-key cache is not part of PD transfer.
     if get_disagg().disaggregation_mode != "null":
         raise NotImplementedError("SDSA does not support PD disaggregation yet.")
-    if get_memory().enable_hierarchical_cache:
-        raise NotImplementedError("SDSA does not support --enable-hierarchical-cache.")
     return TritonSdsaAttnBackend(runner)
 
 
