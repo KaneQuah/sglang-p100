@@ -981,6 +981,9 @@ class Envs:
     # running requests for which it does.
     SGLANG_SPEC_LOOKUP_MTP_STEPS = EnvInt(1)
     SGLANG_SPEC_LOOKUP_MTP_CHATS = EnvInt(1)
+    # Share of the MTP layer's recent drafts that must have been right for it to draft
+    # more than one token a step. 0: it always does.
+    SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE = EnvFloat(0.7)
 
     # ===================================================================
     # Tool calling and native web search
