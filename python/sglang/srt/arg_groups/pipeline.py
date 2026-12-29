@@ -306,6 +306,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # default (auto-selected for DeepseekV3ForCausalLM on sm100) is visible.
     run_hook(disable_prefill_cuda_graph_for_deepseek_trtllm_mla, server_args)
     disable_nemochonk_prefill_cuda_graph(server_args)
+    from sglang.srt.arg_groups.inkling2_gguf_hook import (
+        disable_inkling2_gguf_prefill_cuda_graph,
+    )
+
+    disable_inkling2_gguf_prefill_cuda_graph(server_args)
     from sglang.srt.arg_groups.mamba_hook import (
         handle_int8_mamba_checkpoint,
         handle_mamba_backend,

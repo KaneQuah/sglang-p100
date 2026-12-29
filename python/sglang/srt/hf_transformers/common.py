@@ -113,6 +113,7 @@ from sglang.srt.configs.inkling2 import (
     Inkling2MMConfig,
     Inkling2ModelConfig,
 )
+from sglang.srt.configs.inkling2_gguf import Inkling2GGUFConfig
 from sglang.srt.configs.internvl import InternVLChatConfig
 from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
@@ -211,6 +212,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         Inkling2MMConfig,
         Inkling2LoopMMConfig,
         Inkling2ModelConfig,
+        Inkling2GGUFConfig,
         InklingAudioConfig,
         InklingVisionConfig,
         InklingMMConfig,

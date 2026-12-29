@@ -39,6 +39,10 @@ from sglang.srt.model_loader.legacy_gguf import (
     LEGACY_NAME_MAP_BUILDERS,
     LEGACY_WEIGHT_TRANSFORMS,
 )
+from sglang.srt.model_loader.inkling2_gguf import (
+    build_inkling2_name_map,
+    inkling2_gguf_weights,
+)
 from sglang.srt.model_loader.nemochonk_gguf import (
     build_nemochonk_name_map,
     nemochonk_gguf_weights,
@@ -94,6 +98,7 @@ def build_muse_glimmer_name_map(config: PretrainedConfig) -> Dict[str, str]:
 GGUF_HF_NAME_MAP_BUILDERS: Dict[str, Callable[[PretrainedConfig], Dict[str, str]]] = {
     "gemma4": build_gemma4_mm_name_map,
     "gemma4_text": build_gemma4_name_map,
+    "inkling2_gguf": build_inkling2_name_map,
     "muse_glimmer": build_muse_glimmer_name_map,
     "nemochonk": build_nemochonk_name_map,
     "qwen3_5_moe_text": build_qwen35_name_map,
@@ -110,6 +115,7 @@ GGUF_WEIGHT_TRANSFORMS: Dict[
 ] = {
     "gemma4": gemma4_mm_gguf_weights,
     "gemma4_text": gemma4_gguf_weights,
+    "inkling2_gguf": inkling2_gguf_weights,
     "nemochonk": nemochonk_gguf_weights,
     "qwen3_5_moe_text": qwen35_gguf_weights,
     "qwen3_5_text": qwen35_gguf_weights,
