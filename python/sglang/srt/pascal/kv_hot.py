@@ -58,6 +58,14 @@ def enabled() -> bool:
     return kv_host.enabled() and os.environ.get("SGLANG_PASCAL_KV_HOT", "1") == "1"
 
 
+def covers(text_config) -> bool:
+    """Whether the attention kernel reads this model's K / V: 8 query heads a KV head, 256 wide
+    (H and D of hot_attn_pascal.cuh). Qwen4 35B yes, Qwen3.8 Flash Next no."""
+    heads = getattr(text_config, "num_attention_heads", 0)
+    kv_heads = getattr(text_config, "num_key_value_heads", 0)
+    return 0 < heads == 8 * kv_heads and getattr(text_config, "head_dim", 0) == 256
+
+
 def tokens_per_request() -> int:
     return int(os.environ.get("SGLANG_PASCAL_KV_HOT_TOKENS", "32768"))
 

@@ -502,7 +502,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._hot = None
         from sglang.srt.pascal import kv_hot
 
-        if kv_hot.enabled() and self.token_to_kv_pool is not None:
+        if (
+            kv_hot.enabled()
+            and self.token_to_kv_pool is not None
+            and kv_hot.covers(config)
+        ):
             server_args = getattr(runner, "server_args", None)
             requests = getattr(server_args, "max_running_requests", None) or getattr(
                 req_pool, "size", 1
