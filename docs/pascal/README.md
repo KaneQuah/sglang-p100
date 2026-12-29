@@ -420,7 +420,7 @@ MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072 python -m sglang.laun
   --model-path Qwen3.8-Flash-Next-IQ3_XXS-00001-of-00002.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --max-total-tokens 9216 \
   --chunked-prefill-size 1024 --max-running-requests 1 --max-mamba-cache-size 5 --cuda-graph-max-bs-decode 1 \
-  --disable-prefill-cuda-graph --mem-fraction-static 0.98
+  --disable-prefill-cuda-graph --ple-offload-embedding --mem-fraction-static 0.98
 ```
 
 - It needs about 25 GB of free RAM. On a PC with 32 GB, 2.5 GB stay free while it serves: close other programs, and give
