@@ -384,13 +384,13 @@ NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASC
 - Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
   because the file's merges do. Chats do not.
 
-Run on 2x P100 16GB (commit 8b794490, the command above, 256 tokens out):
+Run on 2x P100 16GB (commit 9b70b366, the command above, 256 tokens out):
 
 | Write, 1 chat | Write, 4 chats total | Read, 3,689 tokens | Peak memory a card | Right answers |
 |---|---|---|---|---|
-| 78.1 tok/s | 144.5 tok/s | about 700 tok/s | 15,207 MiB | 5 of 5 |
+| 83.0 tok/s | 166.5 tok/s | 756 to 774 tok/s | 15,409 MiB | 5 of 5 |
 
-The log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
+At commit 8b794490 the log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
 (`test/manual/inkling2_gguf_reference.py`, about 8 minutes on the CPU). A fact in the long prompt was found in 3 of 3
 runs. Not run: an accuracy benchmark, contexts above 8k, pictures, drafting.
 
