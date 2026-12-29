@@ -1426,6 +1426,11 @@ class FusedMoE(torch.nn.Module):
                     tp_rank=self.moe_tp_rank,
                 )
 
+            n_exp = (getattr(param, "tensor_shape", None) or (0,))[0]
+            if n_exp and torch.cuda.is_available():
+                self._stack_gguf_expert(param, loaded_weight, shard_id, expert_id, n_exp)
+                return True
+
             # Store in data_container with expert/shard info
             if not hasattr(param, "expert_data_map"):
                 param.expert_data_map = {}
@@ -1433,29 +1438,6 @@ class FusedMoE(torch.nn.Module):
             key = (expert_id, shard_id)
             param.expert_data_map[key] = loaded_weight
             param.data_container.append(loaded_weight)
-            # Stack a layer's experts and move them to the GPU as soon as the last block is in:
-            # left on the host until every layer has loaded they take ~10 GB a rank for a
-            # 35B-A3B, and both ranks at once run a 64 GB host out of memory. (Collecting the
-            # blocks on the GPU instead fragments its memory by ~0.9 GB.)
-            n_exp = (getattr(param, "tensor_shape", None) or (0,))[0]
-            if (
-                n_exp
-                and torch.cuda.is_available()
-                and len(param.data_container)
-                == n_exp
-                * (2 if shard_id != "w2" and self.moe_runner_config.is_gated else 1)
-            ):
-                from sglang.srt.pascal.host_experts import is_host_layer
-
-                # SGLANG_PASCAL_HOST_EXPERTS layers stack on the host; process_weights_after_loading
-                # moves them to pinned RAM, so they never stage through the GPU whole.
-                self._materialize_gguf_param(
-                    param,
-                    shard_id == "w2",
-                    n_exp,
-                    on_host=is_host_layer(self.layer_id),
-                    is_gated=self.moe_runner_config.is_gated,
-                )
             return True
 
         return False
@@ -2200,35 +2182,43 @@ class FusedMoE(torch.nn.Module):
             self.down_gemm_overlap_args = None
             self.meta_overlap_args = None
 
-    @staticmethod
-    def _materialize_gguf_param(
-        param, is_w2: bool, n_exp: int, on_host: bool = False, is_gated: bool = True
+    def _stack_gguf_expert(
+        self,
+        param,
+        block: torch.Tensor,
+        shard_id: str,
+        expert_id: int,
+        n_exp: int,
     ) -> None:
-        """Stack one GGUF expert parameter's collected blocks into [experts, rows, bytes] on
-        the GPU (gate rows then up rows for a gated w13) and drop the host blocks."""
-        m = param.expert_data_map
-        if is_w2:
-            blocks = [m.get((e, "w2")) for e in range(n_exp)]
-        elif not is_gated:
-            blocks = [m.get((e, "w1")) for e in range(n_exp)]
-        else:
-            blocks = [
-                torch.cat([m[(e, "w1")], m[(e, "w3")]], dim=0)
-                if (e, "w1") in m and (e, "w3") in m
-                else None
-                for e in range(n_exp)
-            ]
-        if any(b is None for b in blocks):
-            return  # left for materialize_gguf_weights
-        stacked = torch.stack(blocks, dim=0)
-        param.materialize(
-            stacked.shape,
-            dtype=stacked.dtype,
-            device=torch.device("cpu") if on_host else torch.cuda.current_device(),
-        )
-        param.data.copy_(stacked)
-        param.data_container.clear()
-        m.clear()
+        """Write one expert's block to its place in the layer's [experts, rows, bytes] host tensor (gate
+        rows, then up rows for a gated w13). The last block moves the tensor to the GPU.
+
+        Blocks collected one by one and stacked at the end cost twice their size, and the heap kept
+        what they had taken: a host that holds experts in RAM (SGLANG_PASCAL_HOST_EXPERTS) ran out."""
+        from sglang.srt.pascal.host_experts import is_host_layer
+
+        parts = 2 if shard_id != "w2" and self.moe_runner_config.is_gated else 1
+        rows = block.shape[0]
+        stack = getattr(param, "expert_stack", None)
+        if stack is None:
+            stack = param.expert_stack = torch.empty(
+                (n_exp, parts * rows, *block.shape[1:]),
+                dtype=block.dtype,
+                device="cpu",
+            )
+            param.expert_blocks = set()
+        start = rows if shard_id == "w3" else 0
+        stack[expert_id, start : start + rows].copy_(block)
+        param.expert_blocks.add((expert_id, shard_id))
+        if len(param.expert_blocks) < parts * n_exp:
+            return
+        del param.expert_stack, param.expert_blocks
+        # SGLANG_PASCAL_HOST_EXPERTS layers stay on the host; finalize_host_module moves them to
+        # pinned RAM, so they never stage through the GPU as a whole model.
+        if not is_host_layer(self.layer_id):
+            stack = stack.to(torch.cuda.current_device())
+        param.materialize((0,), dtype=stack.dtype, device=stack.device)
+        param.data = stack
 
     def materialize_gguf_weights(self) -> None:
         """Process weights after loading, especially for GGUF quantization.

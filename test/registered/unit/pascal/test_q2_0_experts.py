@@ -2,6 +2,8 @@
 
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import gguf
 import numpy as np
@@ -10,7 +12,11 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource, compile
 
 from sglang.kernels.ops.moe import gguf_l8_silu_moe
-from sglang.srt.layers.moe.fused_moe_triton.layer import _shard_gguf_expert_weight
+from sglang.srt.layers.moe.fused_moe_triton.layer import (
+    FusedMoE,
+    _shard_gguf_expert_weight,
+)
+from sglang.srt.layers.quantization.gguf import GGUFUninitializedParameter
 from sglang.srt.pascal import moe_gguf
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as kernels
 from sglang.srt.utils.gguf_reader import FastGGUFReader
@@ -63,6 +69,27 @@ class TestQ2_0(CustomTestCase):
             for r in range(2)
         ]
         self.assertTrue(torch.equal(torch.cat(parts, dim=1), rows))
+
+    def test_experts_are_stacked_in_place(self):
+        layer = SimpleNamespace(
+            layer_id=0, moe_runner_config=SimpleNamespace(is_gated=True)
+        )
+        for shards in (("w1", "w3"), ("w2",)):
+            blocks = {
+                (e, s): torch.randint(0, 256, (6, 18), dtype=torch.uint8)
+                for s in reversed(shards)
+                for e in (2, 0, 1)
+            }
+            param = GGUFUninitializedParameter(requires_grad=False)
+            with patch("sglang.srt.pascal.host_experts.is_host_layer", lambda _: True):
+                for n, ((e, s), block) in enumerate(blocks.items()):
+                    self.assertIsInstance(param, GGUFUninitializedParameter, n)
+                    FusedMoE._stack_gguf_expert(layer, param, block, s, e, 3)
+            want = torch.stack(
+                [torch.cat([blocks[e, s] for s in shards]) for e in range(3)]
+            )
+            self.assertNotIsInstance(param, GGUFUninitializedParameter)
+            self.assertTrue(torch.equal(param.data, want))
 
     def test_experts_of_640_and_320_have_kernels(self):
         for inter in (640, 320):
