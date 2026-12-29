@@ -305,7 +305,7 @@ Notes:
 - `--chunked-prefill-size 2048` with 96 slots and 0.96 read 8-11% faster and wrote 2-8% slower.
 - The GDP layers' convolution windows are stored in fp16 on Pascal. With `SGLANG_MAMBA_CONV_DTYPE=bfloat16` the merged
   GDP step does not run.
-- No MTP drafting or PD disaggregation; HiCache is not tested with this model.
+- No MTP drafting or PD disaggregation; HiCache refuses this model (its index-key cache is not saved).
 
 For images (this model takes no video), put its `mmproj-*.gguf` (F16, 3.3 GB) next to the `.gguf`; nothing else is
 needed. Without the file, or with `--language-model-only`, the server is text-only. On a P100 the blocks of the vision
@@ -376,21 +376,22 @@ Replies from RAM and disk were the same, letter for letter, as with the history 
 the same time with and without HiCache (53.6 tok/s with one chat, measured at page size 1). The four chats took
 2.1 GB on disk, about 100 KB a token. Not tested: a full disk limit, other models.
 
-Several chats at once (commit b295a03f, `--max-total-tokens 20000`, eight chats of 3,830 to 7,181 tokens, four sent at a
-time with `--at-once 4`, one run):
+Several chats at once (`--max-total-tokens 20000`, eight chats of 3,830 to 7,181 tokens, four sent at a time with
+`--at-once 4`, one run each; all codes were found every time):
 
-| Round | All eight chats took | First token (mean, slowest) | Codes found |
+| Round | All eight took, d9337865 | First token (mean, slowest) | All eight took, b295a03f |
 |---|---|---|---|
-| New | 80 s | 24.6 s, 43.0 s | 24 of 24 |
-| Back, from RAM and disk | 9.6 s | 1.1 s, 3.7 s | 24 of 24 |
-| Back again | 22 s | 6.6 s, 16.4 s | 24 of 24 |
-| After a restart, from disk | 19 s | 5.7 s, 12.8 s | 24 of 24 |
+| New | 76 s | 21.4 s, 40.2 s | 80 s |
+| Back, from RAM and disk | 8.2 s | 1.3 s, 3.8 s | 9.6 s |
+| Back again | 8.2 s | 1.1 s, 3.5 s | 22 s |
+| After a restart, from disk | 8.8 s | 1.4 s, 3.8 s | 19 s |
 
-In each of the last two rounds one of the eight chats was read again from the start although its KV was saved, and the
-chats next to it waited too. After the restart the likely cause is a limit in SGLang: loads from disk may ask for at most
-half of the RAM pool at a time (here 16,320 of 32,640 tokens), and a chat refused there is read again once it is first in
-the queue. A larger `--hicache-size` raises the limit (not tested). The cause in the round before is not known. Some replies were worded differently from the first round (2, 4 and 1 of 8); the same load was
-not run without HiCache.
+The older commit read one saved chat again from the start in each of the last two rounds. Some replies are worded
+differently from the first round (2 to 4 of 8); the same load was not run without HiCache.
+
+- `SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB` lowers the 10 GiB of RAM that HiCache leaves free (not run on the cards yet).
+- NemoChonk (Mistral 5 Nano) cannot use HiCache: its sparse attention keeps an index-key cache that HiCache does not
+  save, and the server refuses to start.
 
 ## Neo kernels (optional, faster)
 
