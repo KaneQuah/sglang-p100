@@ -135,7 +135,7 @@ Q8_0 models, whole and split for two cards. Of the families in the table, only L
 | Mixtral, Qwen2-MoE | refused | needed for Mixtral |
 | Gemma 1, 2 | norms off by one | needed for Gemma 1 |
 | Gemma 3 (text) | refused | needed for 4B and larger; the vision tower is not loaded |
-| Gemma 4, all sizes (text) | refused | recommended; the vision and audio towers are not loaded |
+| Gemma 4, all sizes | refused | recommended, and needed for images (below); the audio tower is not loaded |
 | GPT-OSS | refused | needed |
 
 Start from `--load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1`. GPT-OSS and Gemma 3
@@ -175,6 +175,17 @@ NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 python -m s
   --tp 2 --ep-size 1 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.85 \
   --max-running-requests 8 --cuda-graph-max-bs-decode 8 --chunked-prefill-size 4096
 ```
+
+For images, put the model's `mmproj-F16.gguf` next to the `.gguf`, with the original `config.json`,
+`processor_config.json` and tokenizer files, and add `--mm-preprocessing-device cpu`:
+
+- Without an mmproj file the server is text-only. With several it stops and asks for one. The 12B has another kind of
+  vision input and stays text-only.
+- An image takes up to 280 tokens. For small print, `--mm-process-config '{"image": {"max_soft_tokens": 1120}}'`
+  allows more (70, 140, 280, 560 or 1120).
+- On a P100 the tower stays in pinned RAM and is copied to the cards one block at a time while an image is read.
+- 26B A4B lets all parts of an image see each other only if one prefill chunk holds the whole image. An image that is
+  split over two chunks is read in order, like text, and the server log says so. E4B always reads that way.
 
 On commit 9735eff8 (26B A4B in float16 with the `q8_gemm_half` row check added), all four also found a fact in a
 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
