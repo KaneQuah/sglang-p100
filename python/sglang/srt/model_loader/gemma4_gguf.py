@@ -156,14 +156,14 @@ def gemma4_gguf_config_kwargs(gguf_path: str) -> Dict[str, Any]:
     That reader keeps the defaults of an E4B for the layer pattern, the per-layer
     embeddings, the sliding-window head shape and the experts.
     """
-    from gguf import GGUFReader
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
     from sglang.srt.model_loader.weight_utils import _gguf_split_files
 
     fields = {}
     tensors = {}
     for path in _gguf_split_files(gguf_path):
-        reader = GGUFReader(path)
+        reader = FastGGUFReader(path)
         fields = {**reader.fields, **fields}
         tensors.update((t.name, t) for t in reader.tensors)
 

@@ -29,6 +29,7 @@ from sglang.srt.hf_transformers.gguf_native import (
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.models import dflash
+from sglang.srt.utils import gguf_reader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -114,19 +115,29 @@ def write_draft(
 
 @contextmanager
 def track_readers():
-    reader_type = gguf.GGUFReader
     readers = []
     token_parts = []
 
-    def create(*args, **kwargs):
-        reader = reader_type(*args, **kwargs)
-        readers.append(weakref.ref(reader))
-        token_parts.extend(
-            weakref.ref(part) for part in reader.fields["tokenizer.ggml.tokens"].parts
-        )
-        return reader
+    def tracked(reader_type):
+        def create(*args, **kwargs):
+            reader = reader_type(*args, **kwargs)
+            readers.append(weakref.ref(reader))
+            token_parts.extend(
+                weakref.ref(part)
+                for part in reader.fields["tokenizer.ggml.tokens"].parts
+            )
+            return reader
 
-    with patch("gguf.GGUFReader", side_effect=create):
+        return create
+
+    with (
+        patch("gguf.GGUFReader", side_effect=tracked(gguf.GGUFReader)),
+        patch.object(
+            gguf_reader,
+            "FastGGUFReader",
+            side_effect=tracked(gguf_reader.FastGGUFReader),
+        ),
+    ):
         yield readers, token_parts
 
 

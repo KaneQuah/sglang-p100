@@ -131,9 +131,9 @@ class NemoChonkConfig(PretrainedConfig):
 
     @classmethod
     def from_gguf(cls, gguf_path: str) -> NemoChonkConfig:
-        import gguf
+        from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-        reader = gguf.GGUFReader(gguf_path)
+        reader = FastGGUFReader(gguf_path)
         config = cls(**config_kwargs_from_metadata(_metadata(reader)))
         config.add_vision(gguf_path, reader)
         return config

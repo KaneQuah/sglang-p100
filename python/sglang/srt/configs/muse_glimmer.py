@@ -229,9 +229,9 @@ def _mul_sqrt(v, head_dim):
 
 
 def muse_glimmer_config_kwargs_from_gguf(gguf_path: str) -> Dict[str, Any]:
-    from gguf import GGUFReader
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    reader = GGUFReader(gguf_path)
+    reader = FastGGUFReader(gguf_path)
     meta = {key: field.contents() for key, field in reader.fields.items()}
     shapes = {t.name: tuple(int(x) for x in t.shape) for t in reader.tensors}
     tensor_names = set(shapes)

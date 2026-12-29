@@ -120,9 +120,9 @@ def find_mmproj(gguf_path: Union[str, os.PathLike]) -> Optional[str]:
 
 def mmproj_vision_config(mmproj_path: str, projector_type: str) -> Dict[str, Any]:
     """The ``vision_config`` of an mmproj file, from its metadata."""
-    import gguf
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    reader = gguf.GGUFReader(mmproj_path)
+    reader = FastGGUFReader(mmproj_path)
 
     def key(name: str, default: Any = None) -> Any:
         field = reader.fields.get(f"clip.{name}")
@@ -202,11 +202,10 @@ def pixtral_mmproj_weights(
     mmproj_path: str, num_heads: int
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """``(vision.*, tensor)`` pairs for ``NemoChonkVision``, as float32."""
-    import gguf
-
     from sglang.srt.model_loader.legacy_gguf import _unpermute
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    for tensor in gguf.GGUFReader(mmproj_path).tensors:
+    for tensor in FastGGUFReader(mmproj_path).tensors:
         block = re.fullmatch(r"v\.blk\.(\d+)\.(\w+)\.weight", tensor.name)
         if block and block[2] in _PIXTRAL_BLOCK:
             value = _dense(tensor)
@@ -222,9 +221,9 @@ def pixtral_mmproj_weights(
 
 def qwen3vl_mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
     """``(model.visual.*, tensor)`` pairs under the checkpoint's own names, as float32."""
-    import gguf
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    tensors = gguf.GGUFReader(mmproj_path).tensors
+    tensors = FastGGUFReader(mmproj_path).tensors
     # The converter numbers a deepstack merger by the block that feeds it.
     layers = sorted(
         {
@@ -253,9 +252,9 @@ def qwen3vl_mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor
 
 def gemma4_mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
     """``(model.*, tensor)`` pairs under the checkpoint's own names, as float32."""
-    import gguf
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    for tensor in gguf.GGUFReader(mmproj_path).tensors:
+    for tensor in FastGGUFReader(mmproj_path).tensors:
         if tensor.name.startswith(("a.", "mm.a.")):
             continue  # audio
         value = _dense(tensor)

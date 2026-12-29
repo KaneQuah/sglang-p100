@@ -380,9 +380,9 @@ def _ple_pad(head_vocab_sizes, rows) -> int:
 
 def build_qwen4exp_config(gguf_path: str) -> dict:
     """HF ``qwen4_exp`` config dict from GGUF metadata (for a sidecar config.json)."""
-    import gguf
+    from sglang.srt.utils.gguf_reader import FastGGUFReader
 
-    r = gguf.GGUFReader(gguf_path)
+    r = FastGGUFReader(gguf_path)
     arch = bytes(r.fields["general.architecture"].parts[-1]).decode()
     if arch != "qwen4exp":
         raise ValueError(f"{gguf_path}: arch {arch!r}, expected 'qwen4exp'")
@@ -408,7 +408,7 @@ def build_qwen4exp_config(gguf_path: str) -> dict:
     vocab = len(r.fields["tokenizer.ggml.tokens"].data)
     from sglang.srt.model_loader.weight_utils import _gguf_split_files
 
-    all_tensors = [t for p in _gguf_split_files(gguf_path) for t in gguf.GGUFReader(p).tensors]
+    all_tensors = [t for p in _gguf_split_files(gguf_path) for t in FastGGUFReader(p).tensors]
     tensor_names = {t.name for t in all_tensors}
     ple_rows = next(
         (int(t.shape[-1]) for t in all_tensors if t.name == "per_layer_token_embd.weight"), None
