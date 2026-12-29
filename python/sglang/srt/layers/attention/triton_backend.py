@@ -1960,6 +1960,11 @@ class TritonAttnBackend(AttentionBackend):
         dtype."""
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
+        elif gate_sink is not None:
+            raise NotImplementedError(
+                "On CUDA only decode applies gate_sink: ask for the LSE and call "
+                "kernels.ops.attention.inkling2_attn.gate_sink."
+            )
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
         if (
             k is not None

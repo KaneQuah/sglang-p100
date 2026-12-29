@@ -31,7 +31,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.attention.inkling2_attn import compute_log_scaling_tau
+from sglang.kernels.ops.attention.inkling2_attn import (
+    compute_log_scaling_tau,
+    gate_sink,
+)
 from sglang.kernels.ops.mamba.inkling2_sconv import short_convolution
 from sglang.kernels.ops.mamba.inkling_sconv_triton import update_sconv_cache
 from sglang.kernels.ops.moe.situ_moe_pascal import NVFP4, F16, situ_moe
@@ -309,14 +312,14 @@ class Inkling2Attention(nn.Module):
             q, rel = q * tau, rel * tau
         k = l2_clip(k, self.qk_clip)
         v = rms_normalize(v, self.value_eps)
-        out = attn(
-            q.to(dtype).flatten(1),
-            k.to(dtype).flatten(1),
-            v.to(dtype).flatten(1),
-            forward_batch,
-            rel_bias=torch.matmul(rel, self.rel_bias.t()),
-            gate_sink=(gate, sinks),
-        )
+        qkv = [x.to(dtype).flatten(1) for x in (q, k, v)]
+        bias = torch.matmul(rel, self.rel_bias.t())
+        if forward_batch.forward_mode.is_decode():
+            out = attn(*qkv, forward_batch, rel_bias=bias, gate_sink=(gate, sinks))
+        else:
+            # Only the backend's decode kernel applies the gate and the sink.
+            out, lse = attn(*qkv, forward_batch, rel_bias=bias, return_lse=True)
+            out = gate_sink(out.flatten(1), gate, lse, sinks, output_dtype=dtype)
         return self.o_proj(out)[0]
 
 

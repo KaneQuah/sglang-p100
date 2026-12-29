@@ -627,6 +627,14 @@ P* at(const tvm::ffi::Optional<tvm::ffi::TensorView>& t) {
 
 using OptionalTensor = tvm::ffi::Optional<tvm::ffi::TensorView>;
 
+// TensorMatcher has no name for torch.bool.
+inline const uint8_t* mask(host::SymbolicDevice& device, host::SymbolicSize& T, const tvm::ffi::TensorView& t) {
+  using namespace host;
+  CHECK_HOST(t.dtype().code == kDLBool && t.dtype().bits == 8) << "inkling2_step: masks must be bool";
+  TensorMatcher({T}).with_device(device).verify(t);
+  return static_cast<const uint8_t*>(t.data_ptr());
+}
+
 inline ConvState conv_state(
     host::SymbolicDevice& device,
     host::SymbolicSize& T,
@@ -645,10 +653,11 @@ inline ConvState conv_state(
       .verify(cache);
   CHECK_HOST(cache.stride(0) % 4 == 0 && cache.stride(1) % 4 == 0) << "inkling2_step: conv state strides";
   TensorMatcher({T}).with_dtype<int64_t>().with_device(device).verify(slots);
-  TensorMatcher({T}).with_dtype<bool>().with_device(device).verify(live);
+  const uint8_t* live_rows = mask(device, T, live);
+  const uint8_t* tracked = nullptr;
   CHECK_HOST(track.has_value() == track_slots.has_value()) << "inkling2_step: track mask without slots";
   if (track.has_value()) {
-    TensorMatcher({T}).with_dtype<bool>().with_device(device).verify(track.value());
+    tracked = mask(device, T, track.value());
     TensorMatcher({T}).with_dtype<int64_t>().with_device(device).verify(track_slots.value());
   }
   return {
@@ -656,8 +665,8 @@ inline ConvState conv_state(
       cache.stride(0) / 4,
       cache.stride(1) / 4,
       static_cast<const int64_t*>(slots.data_ptr()),
-      static_cast<const uint8_t*>(live.data_ptr()),
-      at<const uint8_t>(track),
+      live_rows,
+      tracked,
       at<const int64_t>(track_slots)};
 }
 

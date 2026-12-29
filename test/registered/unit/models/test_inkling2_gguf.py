@@ -26,6 +26,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.configs.inkling2_gguf import Inkling2GGUFConfig  # noqa: E402
 from sglang.srt.layers.quantization.gguf import GGUFConfig  # noqa: E402
 from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
+from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
 from sglang.srt.model_loader.gguf_name_maps import (  # noqa: E402
     GGUF_HF_NAME_MAP_BUILDERS,
     GGUF_WEIGHT_TRANSFORMS,
@@ -361,8 +362,8 @@ class _Reference:
 # ---------------------------------------------------------------------------
 
 
-def _dense_attention(layer, q, k, v, forward_batch, rel_bias, gate_sink):
-    """The Triton backend's contract for a relative bias and a gate with a sink."""
+def _dense_attention(layer, q, k, v, forward_batch, rel_bias, return_lse):
+    """The Triton backend's contract for a prompt with a relative bias. CUDA extend takes no gate_sink."""
     tokens, heads = q.shape[0], layer.tp_q_head_num
     repeat = heads // layer.tp_k_head_num
     q = q.float().view(tokens, heads, -1)
@@ -379,10 +380,14 @@ def _dense_attention(layer, q, k, v, forward_batch, rel_bias, gate_sink):
     if layer.sliding_window_size > 0:
         visible &= distance <= layer.sliding_window_size
     scores = scores.masked_fill(~visible[:, None], float("-inf"))
-    gate, sinks = (x.float() for x in gate_sink)
     out = torch.einsum("ths,shd->thd", scores.softmax(-1), v)
-    out = out * (scores.logsumexp(-1) - sinks).sigmoid()[..., None]
-    return (out.flatten(1) * gate.sigmoid()).to(gate_sink[0].dtype)
+    return out.flatten(1).to(rel_bias.dtype), scores.logsumexp(-1)
+
+
+def _gate_sink(output, gate, lse, sinks, *, output_dtype):
+    heads = sinks.shape[1]
+    out = output.unflatten(1, (heads, -1)) * (lse - sinks).sigmoid()[..., None]
+    return (out.flatten(1) * gate.sigmoid()).to(output_dtype)
 
 
 def _short_convolution(conv, x, forward_batch, state_layer, taps=None):
@@ -462,11 +467,13 @@ class TestAgainstReference(_TinyFile):
             patch.object(RadixAttention, "forward", _dense_attention),
             patch.object(inkling2_gguf.ShortConv, "forward", _short_convolution),
             patch.object(inkling2_gguf, "compute_log_scaling_tau", _tau),
+            patch.object(inkling2_gguf, "gate_sink", _gate_sink),
             torch.no_grad(),
         ):
             if fp32:
                 _to_fp32(model)
-            hidden = model.model(input_ids, torch.arange(len(input_ids)), None)
+            batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+            hidden = model.model(input_ids, torch.arange(len(input_ids)), batch)
         logits = hidden.float() @ model.lm_head.qweight.float().T
         logits = CAP * (logits / CAP).tanh()
         expected = _Reference(self.path)(input_ids)
