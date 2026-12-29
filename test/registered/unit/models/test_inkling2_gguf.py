@@ -37,7 +37,7 @@ from sglang.srt.model_loader.weight_utils import (  # noqa: E402
 )
 from sglang.srt.models import inkling2_gguf  # noqa: E402
 from sglang.srt.models.inkling2_gguf import Inkling2GGUFForCausalLM  # noqa: E402
-from sglang.srt.pascal import host_exchange  # noqa: E402
+from sglang.srt.pascal import host_exchange, inkling2_step  # noqa: E402
 from sglang.srt.runtime_context import get_parallel  # noqa: E402
 
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
@@ -529,6 +529,143 @@ class TestAgainstReference(_TinyFile):
 
     def test_fp16_stays_close(self):
         self.assertLess(self._error(fp32=False), 0.05)
+
+
+class _StepKernels:
+    """What the kernels of the merged decode step compute (kernels/ops/attention/inkling2_step_pascal.py), one token at
+    a time. A table holds tensors here, not their addresses."""
+
+    @staticmethod
+    def _convolve(x, weight, cache, slot, taps=None):
+        window = torch.cat([cache[slot], x])
+        if taps is not None:
+            weight = weight + taps.view(-1, TAPS).t().repeat_interleave(HEAD_DIM, 1)
+            weight = weight.flip(0).t()
+        cache[slot] = window[1:]
+        scale = (TAPS * (1 if taps is None else 2) + 1) ** -0.5
+        return ((window.t() * weight).sum(1)[None] + x) * scale
+
+    def mix(
+        self, x, states, finished, queries, *, rank, mix_eps, norm_eps, delta=None,
+        conv_weight=None, conv_cache=None, conv_state=None, add=True, norm=None,
+        controllers=0, bank=None, message_queries=None, messages=None,
+    ):  # fmt: skip
+        if delta is not None:
+            out = self._convolve(delta, conv_weight, conv_cache, conv_state.slots[0])
+            x = x + out if add else out
+        states[:, finished] = inkling2_gguf.rms_normalize(x, mix_eps)
+        mixes = x[:, None]
+        if queries is not None:
+            mixes = inkling2_gguf.depth_mix(states[:, : finished + 1], queries)
+        if bank is not None:
+            messages = inkling2_gguf.depth_mix(bank, message_queries)
+        out = pairs = None
+        if controllers:
+            mixes = mixes.expand(1, controllers, -1)
+            taken = messages[:, :3] if controllers == 3 else messages[:, 3:]
+            pairs = [inkling2_gguf.rms_normalize(m, mix_eps) for m in (mixes, taken)]
+            pairs = torch.cat(pairs, -1)
+        elif norm is not None:
+            out = inkling2_gguf.rms_normalize(mixes, norm_eps) * norm
+        return inkling2_step.step.Mixed(x, out, messages, mixes, pairs)
+
+    @staticmethod
+    def control(mixed, table, rank):
+        count, out = mixed.mixes.shape[1], []
+        for c, (down, gain, forget) in enumerate(zip(*table, strict=True)):
+            hidden = mixed.pairs[:, c] @ down.t()
+            gain, forget = ((hidden @ w.t()).tanh() for w in (gain, forget))
+            message = mixed.messages[:, c if count == 3 else 3]
+            out.append((1 - forget) * mixed.mixes[:, c] + gain * message)
+        return torch.stack(out, 1)
+
+    def heads(
+        self, hidden, rank, q, rel, k, v, taps, weights, caches, state, q_scale,
+        rel_scale, rel_table, tau, *, qk_clip, rel_clip, value_eps,
+    ):  # fmt: skip
+        k, v = (
+            self._convolve(x, w, cache, state.slots[0], t).view(1, -1, HEAD_DIM)
+            for x, w, cache, t in zip((k, v), weights, caches, taps or (None, None))
+        )
+        clip, tau = inkling2_gguf.l2_clip, 1 if tau is None else tau
+        q = clip(q.view(1, -1, HEAD_DIM) * q_scale, qk_clip) * tau
+        rel = clip(rel.view(1, -1, D_REL) * rel_scale, rel_clip) * tau
+        v = inkling2_gguf.rms_normalize(v, value_eps)
+        return *(x.flatten(1) for x in (q, clip(k, qk_clip), v)), rel @ rel_table.t()
+
+    @staticmethod
+    def dense(x, table, norm=None, eps=0.0):
+        if norm is not None:
+            x = inkling2_gguf.rms_normalize(x, eps) * norm
+        return torch.cat([x[:, row] @ weight.t() for weight, row in table], 1)
+
+    @staticmethod
+    def router(x, gate, rank, norm=None, eps=0.0):
+        if norm is not None:
+            x = inkling2_gguf.rms_normalize(x, eps) * norm
+        return x, x @ gate.t()
+
+    @staticmethod
+    def controller_table(loop, names):
+        return [
+            [getattr(getattr(loop, name), matrix).qweight for name in names]
+            for matrix in ("down", "gain", "forget")
+        ]
+
+
+class TestMergedDecodeStep(_TinyFile):
+    """srt/pascal/inkling2_step.py, token by token, with stand-ins for its kernels."""
+
+    def test_matches_reference(self):
+        input_ids = torch.tensor([3, 1, 4, 1, 5, 9, 2, 6])
+        kernels, windows, seen = _StepKernels(), {}, {}
+
+        def window(conv):
+            size = conv.static_w.shape[1] if conv.dynamic else conv.weight.shape[0]
+            key = (conv.layer_id, conv.sconv_type)
+            return windows.setdefault(key, torch.zeros(2, TAPS - 1, size))
+
+        def attention(layer, q, k, v, forward_batch, rel_bias, gate_sink):
+            rows = seen.setdefault(layer.layer_id, [])
+            rows.append((q, k, v, rel_bias, *gate_sink))
+            q, k, v, bias, gate, sinks = (torch.cat(x) for x in zip(*rows))
+            out, lse = _dense_attention(layer, q, k, v, forward_batch, bias, True)
+            return _gate_sink(out, gate, lse, sinks, output_dtype=out.dtype)[-1:]
+
+        state = SimpleNamespace(
+            precomputed=dict(
+                safe_idx=torch.tensor([1]), cache_mask=torch.tensor([True])
+            ),
+            track_cache_indices=None,
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE, mamba_track_mask=None)
+        step, conv = inkling2_step.step, inkling2_gguf.ShortConv
+        with (
+            self._loaded() as model,
+            patch.object(RadixAttention, "forward", attention),
+            patch.object(conv, "_sconv_cache", window),
+            patch.object(conv, "_conv_state", lambda *_: state),
+            patch.object(inkling2_gguf, "compute_log_scaling_tau", _tau),
+            patch.object(inkling2_step, "applies", lambda *_: True),
+            patch.object(inkling2_step, "_controller_table", kernels.controller_table),
+            patch.object(step, "inkling2_dense_table", lambda matrices: matrices),
+            patch.object(step, "inkling2_mix", kernels.mix),
+            patch.object(step, "inkling2_control", kernels.control),
+            patch.object(step, "inkling2_heads", kernels.heads),
+            patch.object(step, "inkling2_dense", kernels.dense),
+            patch.object(step, "inkling2_router", kernels.router),
+            torch.no_grad(),
+        ):
+            _to_fp32(model)
+            hidden = torch.cat(
+                [
+                    model.model(input_ids[i : i + 1], torch.tensor([i]), batch)
+                    for i in range(len(input_ids))
+                ]
+            )
+        logits = CAP * (hidden @ model.lm_head.qweight.t() / CAP).tanh()
+        expected = _Reference(self.path)(input_ids)
+        self.assertLess(((logits - expected).norm() / expected.norm()).item(), 2e-4)
 
 
 class TestTensorParallelShards(_TinyFile):
