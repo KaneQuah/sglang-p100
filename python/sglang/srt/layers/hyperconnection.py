@@ -443,11 +443,14 @@ class GatedResidual(nn.Module):
         self,
         hyper_input: torch.Tensor,
         prepared_norm: Optional[torch.Tensor] = None,
+        consumer=None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """``prepared_norm`` is whatever ``combine_and_normalize`` returned for
         ``hyper_input``: on the fused path, the [M, HC * NP] FP32 partial sums of
         squares from ``hc_apply_inject``; otherwise, ``hc_norm(hyper_input)``.
         None makes ``mix`` compute whichever one its path needs.
+        ``consumer`` (``pascal.hc_step.Consumer``): what reads the mixed rows, for
+        kernels that go on with its first products.
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
@@ -463,6 +466,13 @@ class GatedResidual(nn.Module):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
 
         pascal_fused = getattr(self, "_pascal_fused", None)
+        if pascal_fused is not None:
+            from sglang.srt.pascal import hc_step
+
+            joins = prepared_norm is None and (
+                hyper_input.shape[0] <= 2 or _PASCAL_FUSED_3_8
+            )
+            hc_step.flush(before=hyper_input if joins else None)
         if (
             pascal_fused is not None
             and prepared_norm is None
@@ -474,15 +484,16 @@ class GatedResidual(nn.Module):
             and hyper_input.is_contiguous()
             and not torch.compiler.is_compiling()
         ):
+            from sglang.srt.pascal import hc_step
             from sglang.srt.pascal.hc_mix import hc_mix_fused
 
-            mixed_input, inj = hc_mix_fused(
-                hyper_input,
-                pascal_fused,
-                self.hc_count,
-                self.hidden_size,
-                self.hc_norm.variance_epsilon,
-            )
+            eps = self.hc_norm.variance_epsilon
+            if hc_step.takes(hyper_input, self.hc_count, self.hidden_size):
+                mixed_input, inj = hc_step.mix(hyper_input, pascal_fused, eps, consumer)
+            else:
+                mixed_input, inj = hc_mix_fused(
+                    hyper_input, pascal_fused, self.hc_count, self.hidden_size, eps
+                )
             # the combine takes the inject logits instead of the normed input
             return mixed_input.to(self.params_dtype), (
                 hyper_input,
@@ -628,6 +639,13 @@ class GatedResidual(nn.Module):
         """
         hyper_input, _, partials = residuals
         if isinstance(partials, tuple):  # Pascal fused mix
+            if next_norm is not None:
+                from sglang.srt.pascal import hc_step, pascal_ar
+
+                if not pascal_ar.pending():
+                    out = hc_step.defer_combine(block_output, hyper_input, partials[1])
+                    if out is not None:
+                        return out, None
             return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.

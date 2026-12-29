@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.speculative.lookup_drafter import (
     LookupDrafter,
     LookupPolicy,
@@ -93,6 +95,34 @@ class TestLookupRowCap(CustomTestCase):
                 got = d.choose(batch, widest=p.widest(n))
                 self.assertEqual((got, d.chain), want, (n, match))
             self.assertEqual((d.choose(batch, gated=True), d.chain), (1, False))
+
+    def test_mtp_layer_drafts_one_token_while_it_is_often_wrong(self):
+        batch = SimpleNamespace(reqs=[SimpleNamespace(rid="a")])
+        arrived = SimpleNamespace(query=lambda: True)
+
+        def step(d, num_accept_tokens):
+            """One step whose verify gave ``num_accept_tokens``; the next one's width."""
+            num_drafts = 3 if d.chain else 1
+            got = min(num_accept_tokens, num_drafts + 1)
+            d.pending.append((arrived, torch.tensor([3 | got << 8]), ["a"], num_drafts))
+            return d.choose(batch)
+
+        extra = {"SGLANG_SPEC_LOOKUP_MTP_STEPS": "3"}
+        with _env(8), mock.patch.dict(os.environ, extra):
+            d = LookupDrafter(8, 64, 8, "cpu")
+            self.assertEqual(d.choose(batch), 4)
+            self.assertEqual([step(d, 4) for _ in range(5)], [4] * 5)
+            self.assertEqual(d.match, {"a": 3})
+            self.assertEqual([step(d, 1) for _ in range(8)][-1], 2)
+            self.assertFalse(d.chain)
+            self.assertEqual([step(d, 2) for _ in range(12)][-1], 4)
+            rate = d.accept_rate["a"]
+            d.pending.append((arrived, torch.tensor([12 | 1 << 8]), ["a"], 0))  # copied drafts
+            self.assertEqual(d.choose(batch), 8)
+            self.assertEqual(d.accept_rate["a"], rate)
+            with mock.patch.dict(os.environ, {"SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE": "0"}):
+                d.match, d.accept_rate = {}, {"a": 0.0}
+                self.assertEqual(d.choose(batch), 4)
 
     def test_a_depth_of_its_own_gets_a_state(self):
         with _env(8), mock.patch.dict(os.environ, {"SGLANG_SPEC_LOOKUP_MTP_STEPS": "2"}):

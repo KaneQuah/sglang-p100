@@ -258,6 +258,24 @@ GSM8K with the streamed kernel: 99 of the first 100 (sgl-eval 0.1.3, 4 at a time
 thinking off); the same 100 were not run on the older kernels. A prompt repeated at temperature 0 can still give another
 text now and then, with either set of kernels: the drafter's choice between copied and drafted tokens differed first.
 
+The hyper-connection combine, the mix and the first products behind it (input projections, or router, picks and shared
+gate|up rows) of a step of 1 to 4 tokens also run in one launch, `pascal/hc_step.py`, again 404 Engine's kernel.
+`SGLANG_PASCAL_HC_STEP_ROWS=0` brings the separate ones back. Same machine and flags, commit e82b5679, one start each,
+median of 3:
+
+| | Separate kernels | One launch |
+|---|---|---|
+| Combine, mix and projections, 4 / 2 / 1 tokens | 74 / 73 / 64 us | 52 / 48 / 45 us |
+| Largest error against fp64 (random weights) | 2.7e-4 to 6.6e-4 | 2.1e-4 to 2.3e-4 |
+| Writing step of 2 / 4 tokens | 12.4 / 17.8 ms | 10.3 / 15.5 ms |
+| Code, one chat | 185-191 tok/s | 209-213 tok/s |
+| File edit, one chat (steps of 8 tokens: not covered) | 303 tok/s | 305 tok/s |
+
+With `SGLANG_SPEC_LOOKUP_MTP_STEPS=3` the MTP layer drafts three tokens only while at least
+`SGLANG_SPEC_LOOKUP_MTP_MIN_ACCEPT_RATE` (0.7) of its recent drafts were right, else one; 0 always drafts three. Measured
+before the joined kernel, commit f66ccd2a, always three against 0.7: four prose prompts 115 / 117 / 126 / 95 against 125 /
+124 / 128 / 124 tok/s; code 183-188 against 186-190; a file edit 308 with both. At 0.8 code fell to 173-176.
+
 MTP drafting (the GGUF's `blk.40` NextN layer) adds:
 
 ```bash
