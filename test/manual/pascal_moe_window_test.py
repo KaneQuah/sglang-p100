@@ -93,9 +93,24 @@ def stream_rows(x, plan, rows, want, il, failed):
     for n in range(rows):
         part = moe_window.run_stream(x, plan, torch.tensor([n], dtype=torch.int32, device=d))
         bad |= bool(part[n:].any()) or not torch.equal(part[:n], got[:n])
+        # a row's result does not depend on how many rows run with it
+        bad |= n > 0 and not torch.equal(moe_window.run_stream(x[:n].contiguous(), plan), got[:n])
     if bad:
         failed.append((il, rows, e, block))
     return f"; stream error {e:.1e}, {per_call(lambda: moe_window.run_stream(x, plan)):4.0f} us" + (" FAILED" if bad else "")
+
+
+def soak(X, plan, launches=40000):
+    """Launches of changing sizes whose results must repeat bit for bit; the number that did not."""
+    if not moe_window.stream_takes(1, plan, X.device):
+        return 0
+    want = {n: moe_window.run_stream(X[:n].contiguous(), plan) for n in range(1, 9)}
+    inputs = {n: X[:n].contiguous() for n in want}
+    wrong = torch.zeros((), dtype=torch.int64, device=X.device)
+    for i in range(launches):
+        n = (i * 5 + i // 8) % 8 + 1
+        wrong += (moe_window.run_stream(inputs[n], plan) != want[n]).any()
+    return int(wrong)
 
 
 def main():
@@ -127,6 +142,10 @@ def main():
                     failed.append((il, rows, e, block))
                     print(f"   FAILED with {n} of {rows} rows real", flush=True)
         print("padding done: 3-16 rows, 0 to all but one real")
+        wrong = soak(X[:8], plan)
+        print(f"soak: {wrong} launches of the streamed kernel gave other bits")
+        if wrong:
+            failed.append((il, 8, float(wrong), 1.0))
         del plan, ref
         torch.cuda.empty_cache()
     for il, rows, e, block in failed:

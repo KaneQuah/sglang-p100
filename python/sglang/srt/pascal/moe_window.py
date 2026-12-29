@@ -3,7 +3,7 @@
 
 ``moe_block`` takes 1-2 rows. Past those the per-op path took ~7 launches and ~200 us a layer at 4 rows.
 
-On a card with 56 SMs (P100) windows of up to ``SGLANG_PASCAL_MOE_STREAM_ROWS`` rows run in
+On a card with 56 SMs (P100) steps of 1 to ``SGLANG_PASCAL_MOE_STREAM_ROWS`` rows run in
 ``kernels/jit/csrc/moe/gguf_moe_stream_pascal.cuh`` (404 Engine's expert kernel, MIT), which asks for each weight
 row before the one in hand is used up.
 """
@@ -113,18 +113,33 @@ def _takes(plan: dict) -> bool:
     )
 
 
+def _plan(block, hidden_states: torch.Tensor) -> Optional[dict]:
+    if hidden_states.shape[1] != 2048 or hidden_states.dtype != torch.float16:
+        return None
+    plan = moe_block._block_plan(block)
+    return plan if plan is not None and _takes(plan) else None
+
+
+def stream_forward(
+    block, hidden_states: torch.Tensor, forward_batch
+) -> Optional[torch.Tensor]:
+    """``block_forward`` for 1-8 rows in the streamed kernel, or None when it does not apply."""
+    rows = hidden_states.shape[0]
+    if rows > _STREAM_MAX_ROWS:
+        return None
+    plan = _plan(block, hidden_states)
+    if plan is None or not stream_takes(rows, plan, hidden_states.device):
+        return None
+    return run_stream(hidden_states.contiguous(), plan, moe_block._ntok(forward_batch))
+
+
 def block_forward(
     block, hidden_states: torch.Tensor, forward_batch
 ) -> Optional[torch.Tensor]:
     """Partial (pre all-reduce) output of the MoE block, or None when this path does not apply."""
-    rows, dim = hidden_states.shape
-    if not MIN_ROWS <= rows <= MAX_ROWS or dim != 2048:
+    if not MIN_ROWS <= hidden_states.shape[0] <= MAX_ROWS:
         return None
-    if hidden_states.dtype != torch.float16:
+    plan = _plan(block, hidden_states)
+    if plan is None:
         return None
-    plan = moe_block._block_plan(block)
-    if plan is None or not _takes(plan):
-        return None
-    ntok = moe_block._ntok(forward_batch)
-    kernel = run_stream if stream_takes(rows, plan, hidden_states.device) else run
-    return kernel(hidden_states.contiguous(), plan, ntok)
+    return run(hidden_states.contiguous(), plan, moe_block._ntok(forward_batch))

@@ -238,6 +238,19 @@ made an arithmetic slip. Five questions are a smoke test, not an accuracy benchm
 prefill CUDA graph, which took 2 to 6 minutes of each start and 1.1 to 1.3 GB per card;
 `--disable-prefill-cuda-graph` skips it.
 
+On a P100 the experts of a step of 1 to 8 tokens run in one launch that asks for each row of weights before the
+one in hand is used up (`pascal/moe_window.py`; the kernel is [404 Engine](https://github.com/junkgpulab/404-engine)'s,
+MIT). `SGLANG_PASCAL_MOE_STREAM_ROWS=0` brings the older kernels back. On 2x P100 16GB (commit 377fc4c3, UD-Q4_K_XL,
+`SGLANG_SPEC_LOOKUP_WIDTH=8 SGLANG_SPEC_LOOKUP_MTP_STEPS=3`, one start each, 3 to 8 tokens a step only):
+
+| | Older kernels | Streamed |
+|---|---|---|
+| One MoE block, 4 / 8 tokens (one card, three layers) | 117-134 / 168-204 us | 81-87 / 129-146 us |
+| Largest error against fp32 | 6.0e-4 to 9.2e-4 | 2.0e-4 to 2.2e-4 |
+| Writing step, one chat, prose and code | 19.7-19.9 ms | 18.3-18.7 ms |
+| File edit, one chat | 280-281 tok/s | 308 tok/s |
+| Four chats, total | 223 tok/s | 250 tok/s |
+
 MTP drafting (the GGUF's `blk.40` NextN layer) adds:
 
 ```bash
