@@ -106,49 +106,6 @@ def gdp_decode_triton(
     return out[0, n - 1 :: n].contiguous()
 
 
-def gdp_verify_triton(
-    *,
-    layer: RadixLinearAttention,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    ssm_states: torch.Tensor,
-    cache_indices: torch.Tensor,
-    scratch: torch.Tensor,
-    scratch_rows: torch.Tensor,
-    num_draft_tokens: int,
-) -> torch.Tensor:
-    """``num_draft_tokens`` chained tokens per row, one decode step after another on
-    ``scratch``. The state after token ``t`` lands in ``scratch[scratch_rows[b], t]``;
-    the live pool slot is left for the post-verify commit of the accepted step."""
-    batch = query.shape[0] // num_draft_tokens
-    slots = cache_indices[:batch]
-    rows = scratch_rows[:batch].long()
-    flat = scratch.view(-1, *scratch.shape[2:])
-    before = ssm_states[slots.clamp(min=0).long()]
-    outs = []
-    for step in range(num_draft_tokens):
-        at = rows * num_draft_tokens + step
-        flat[at] = before
-        tokens = slice(step, None, num_draft_tokens)
-        outs.append(
-            gdp_decode_triton(
-                layer=layer,
-                query=query[tokens].contiguous(),
-                key=key[tokens].contiguous(),
-                value=value[tokens].contiguous(),
-                a=a[tokens].contiguous(),
-                b=b[tokens].contiguous(),
-                ssm_states=flat,
-                cache_indices=torch.where(slots >= 0, at, -1).to(torch.int32),
-            )
-        )
-        before = flat[at]
-    return torch.stack(outs, dim=1).flatten(0, 1)
-
-
 class TritonGDPAttnBackend(GDPAttnBackend):
     def _init_kernels(self) -> None:
         pass
@@ -180,5 +137,5 @@ class TritonGDPAttnBackend(GDPAttnBackend):
             query_start_loc=cu_seqlens,
         )
 
-    def _verify(self, **kwargs) -> torch.Tensor:
-        return gdp_verify_triton(**kwargs)
+    def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        raise NotImplementedError("GDP on Triton does not support speculative verify.")
