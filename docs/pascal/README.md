@@ -137,6 +137,8 @@ Q8_0 models, whole and split for two cards. Of the families in the table, only L
 | Gemma 3 (text) | refused | needed for 4B and larger; the vision tower is not loaded |
 | Gemma 4, all sizes | refused | recommended, and needed for images (below); the audio tower is not loaded |
 | GPT-OSS | refused | needed |
+| Qwen3.5, 3.6, 3.8 | refused, except Q8_0 files with a text-only `config.json` | needed; the original one works; the vision tower and MTP layer are not loaded |
+| Qwen3.5-type MoE (35B A3B, Ornith 1.5 35B) | refused | the same |
 
 Start from `--load-format gguf --quantization gguf --dtype float16 --tp 2 --ep-size 1`. GPT-OSS and Gemma 3
 can exceed the fp16 range, so give them `--dtype float32`: the quantized weights stay packed, while
