@@ -107,8 +107,8 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     return view
 
 
-# Blocks of a copy that runs beside compute: few enough to leave the SMs to it.
-_BESIDE_COMPUTE_BLOCKS = 32
+# Blocks of a copy that runs beside compute: one that fills its SM, so no other waits with it.
+_BESIDE_COMPUTE_BLOCKS = 1
 
 
 def _route_key(topk_ids: torch.Tensor):

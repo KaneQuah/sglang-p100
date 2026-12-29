@@ -29,6 +29,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -364,6 +365,42 @@ __global__ void paged_experts_gather_kernel(
   });
 }
 
+// The same copy for one block that takes all registers of its SM: each thread holds kDepth loads at
+// once, and the launch asks for as many threads as then fit. A block that waits for host memory
+// stalls the blocks that share its SM, and a kernel beside the copy ends with its slowest block.
+// Two P100s, 4 MiB beside a 199 us mat-vec stand-in: it took 443 us with this copy (308 at x8),
+// 1,675 us (836) with 32 blocks of 256 threads; the copy itself is as fast.
+constexpr int kNarrowDepth = 12;
+
+__global__ void paged_experts_gather_narrow_kernel(
+    const int64_t* hosts,
+    const int64_t* gpus,
+    const int64_t* row_bytes,
+    int P,
+    const int32_t* src,
+    const int32_t* dst,
+    const int32_t* count) {
+  const uint32_t n = *count;
+  if (n == 0) return;
+  const uint32_t threads = blockDim.x;
+  for_each_tensor(hosts, gpus, row_bytes, P, [&](auto* host, auto* gpu, long row_long) {
+    const uint32_t row = row_long, total = n * row;
+    for (uint32_t j = threadIdx.x; j < total; j += threads * kNarrowDepth) {
+      std::remove_reference_t<decltype(*host)> held[kNarrowDepth];
+#pragma unroll
+      for (int d = 0; d < kNarrowDepth; ++d) {
+        const uint32_t at = j + d * threads;
+        if (at < total) held[d] = host[static_cast<long>(src[at / row]) * row + at % row];
+      }
+#pragma unroll
+      for (int d = 0; d < kNarrowDepth; ++d) {
+        const uint32_t at = j + d * threads;
+        if (at < total) gpu[static_cast<long>(dst[at / row]) * row + at % row] = held[d];
+      }
+    }
+  });
+}
+
 // Copies host row ``rows[i]`` into GPU slot ``slots[i]`` element by element, one way: the row
 // keeps its expert and nothing is written back (inclusive host rows). Rows below zero are skipped.
 __global__ void paged_experts_rows_to_slots_kernel(
@@ -584,6 +621,23 @@ void paged_experts_gather(
   // An empty plan exits at once. A copy beside compute (pre-copy) takes a narrow grid: 32 blocks
   // overlap a layer's compute 0.88-0.95 at -1.6 % bandwidth, 256 blocks 0.32 (RTX 5070 Ti).
   RuntimeCheck(blocks >= 1 && blocks <= 4096, "paged_experts_gather: blocks out of range: ", blocks);
+  if (blocks == 1) {
+    static const int threads = [] {
+      cudaFuncAttributes attributes;
+      CHECK_CUDA(cudaFuncGetAttributes(&attributes, paged_experts_gather_narrow_kernel));
+      return attributes.maxThreadsPerBlock / 32 * 32;
+    }();
+    LaunchKernel(1, threads, device_.unwrap())(
+        paged_experts_gather_narrow_kernel,
+        static_cast<const int64_t*>(hosts.data_ptr()),
+        static_cast<const int64_t*>(gpus.data_ptr()),
+        static_cast<const int64_t*>(row_bytes.data_ptr()),
+        static_cast<int>(P.unwrap()),
+        static_cast<const int32_t*>(src.data_ptr()),
+        static_cast<const int32_t*>(dst.data_ptr()),
+        static_cast<const int32_t*>(count.data_ptr()));
+    return;
+  }
   LaunchKernel(static_cast<int>(blocks), 256, device_.unwrap())(
       paged_experts_gather_kernel,
       static_cast<const int64_t*>(hosts.data_ptr()),

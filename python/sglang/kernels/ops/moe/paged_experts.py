@@ -89,7 +89,8 @@ def paged_experts_gather(
     device pointer of its pinned host store (``paged_experts_host_device_pointer``), the address of
     its GPU table, and its size per expert in bytes, even. Rows are copied in 16-byte loads when
     their size allows, else in 4- or 2-byte loads, by ``blocks`` blocks of 256 threads (fewer leave
-    the SMs to a kernel running beside the copy).
+    the SMs to a kernel running beside the copy). ``blocks=1`` uses one block that fills its SM, which
+    on Pascal disturbs a kernel beside it least.
     """
     _jit_module().paged_experts_gather(
         hosts, gpus, row_bytes, src, dst, count, int(blocks)
