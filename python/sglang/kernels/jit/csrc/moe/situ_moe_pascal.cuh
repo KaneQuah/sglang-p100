@@ -3,13 +3,16 @@
 //   h[j]   = b tanh(g / b) sigmoid(g) * l tanh(u / l),  g = x . W1[e, j],  u = x . W1[e, I + j]
 //   out[n] = sum over the token's routes of weight * (h . W2[e, n])
 //
-// up_kernel and down_kernel take a few tokens and read an expert once per route. Their warps have the next
-// row on the way while they multiply one: in a decode step every weight comes from memory. tile_kernel takes
-// a prompt chunk grouped by expert (gguf_moe_pf_tiles.cuh) and decodes a weight once per tile of routes.
+// The kernels for a few tokens read an expert once per route. A decode step reads every weight from memory, so
+// their warps have the next row on the way while they multiply one, and with NVFP4 they are written for few
+// instructions a weight: that, not the memory, limits them otherwise. tile_kernel takes a prompt chunk grouped by
+// expert (gguf_moe_pf_tiles.cuh) and decodes a weight once per tile of routes.
 //
-// NVFP4 rows are blocks of 64 columns in 36 bytes: the E4M3 scales of 4 groups of 16 columns, then 8 bytes a
-// group, whose low nibbles are columns 0-7 and whose high nibbles are columns 8-15. Each expert's matrix also
-// has an fp32 scale. All products are fp16: they are summed 8 or 16 at a time before the fp32 sums.
+// An NVFP4 row of K columns, as pack_nvfp4() in ops/moe/situ_moe_pascal.py arranges it: 8 bytes for each group of 16
+// columns, then the groups' E4M3 scales, a byte each, then zeros to a multiple of 8 bytes. A 32-bit word has 8
+// columns c .. c + 7 in E2M1: the low 3 bits of nibbles 0-3 are the magnitudes of c + 2, c, c + 3, c + 1, whose signs
+// are bits 7, 15, 23, 31; nibbles 4-7 are the same of c + 4 on, with the signs in bits 3, 11, 19, 27. Each expert's
+// matrix also has an fp32 scale. All products are fp16: they are summed up to 32 at a time before the fp32 sums.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -25,30 +28,30 @@ namespace sglang {
 namespace situ_moe {
 
 constexpr int kF16 = 1, kNvfp4 = 40;
-constexpr int kWarps = 8;
+constexpr int kWarps = 8;                      // a block of the fp16 kernels
+constexpr int kUpWarps = 28, kDownWarps = 16;  // at most, for NVFP4
 
 template <int TY>
 __device__ __host__ __forceinline__ constexpr int row_bytes(int K) {
-  return TY == kF16 ? 2 * K : K / 64 * 36;
-}
-
-// PRMT with all four bits of each selector: __byte_perm ignores the top one, which repeats the byte's sign.
-__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
-  uint32_t r;
-  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
-  return r;
+  return TY == kF16 ? 2 * K : (K / 16 * 9 + 7) / 8 * 8;
 }
 
 __device__ __forceinline__ __half2 as_half2(uint32_t v) {
   return *reinterpret_cast<const __half2*>(&v);
 }
 
-// The low 16 bits of q hold columns c, c + 8, c + 1, c + 9: their values as fp16 pairs (c, c + 1), (c + 8, c + 9).
-__device__ __forceinline__ void nibbles(uint32_t q, __half2& lo, __half2& hi) {
-  // high bytes of 0 .5 1 1.5 2 3 4 6 in fp16 (the low bytes are 0), with the sign set; cleared where bit 3 is
-  const uint32_t v = __byte_perm(0xBEBCB880u, 0xC6C4C2C0u, q) ^ (prmt(0x40404040u, 0x40404040u, q) << 1);
-  lo = as_half2(__byte_perm(v, 0u, 0x2404));
-  hi = as_half2(__byte_perm(v, 0u, 0x3414));
+// Four values as the high bytes of their fp16 numbers, whose low bytes are 0
+__device__ __forceinline__ uint32_t four_values(uint32_t magnitudes, uint32_t signs) {
+  // 0 .5 1 1.5 2 3 4 6; __byte_perm ignores the top bit of a selector
+  return __byte_perm(0x3E3C3800u, 0x46444240u, magnitudes) ^ (signs & 0x80808080u);
+}
+// The 8 columns of a word, in order
+__device__ __forceinline__ void decode_word(uint32_t q, __half2* w) {
+  const uint32_t v = four_values(q, q), u = four_values(q >> 16, q << 4);
+  w[0] = as_half2(v & 0xFF00FF00u);
+  w[1] = as_half2(__byte_perm(v, 0u, 0x2404));
+  w[2] = as_half2(u & 0xFF00FF00u);
+  w[3] = as_half2(__byte_perm(u, 0u, 0x2404));
 }
 
 __device__ __forceinline__ float situ(float g, float u, float b, float l) {
@@ -63,17 +66,16 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // ---------------------------------------------------------------- a few tokens
-// Inputs in shared memory as fp16, scaled by a power of 2 to a largest value of 512 to 1024: 8 products with
-// NVFP4's values, at most 6, then stay in range. Group g of 16 columns is a[g], b[g]. For NVFP4 the pairs are in
-// the order nibbles() makes them, columns 0 8 2 10 and 4 12 6 14; for fp16 in their own.
+// Inputs in shared memory as fp16, scaled by a power of 2 to a largest value of 256 to 512: the sum of 16 products
+// with NVFP4's values, at most 6, then stays in range. Group g of 16 columns is a[g], b[g].
 struct Staged {
   uint4* a;
   uint4* b;
   float* unit;  // what a product is worth
-  float* tops;
+  float* tops;  // a warp each
 };
-__device__ __host__ __forceinline__ constexpr int staged_bytes(int groups) {
-  return 32 * groups + 16 + 4 * kWarps;
+__device__ __host__ __forceinline__ constexpr int staged_bytes(int groups, int warps) {
+  return 32 * groups + 16 + 4 * warps;
 }
 __device__ __forceinline__ Staged staged(uint8_t* smem, int groups) {
   Staged s;
@@ -90,7 +92,7 @@ __device__ __forceinline__ float top2(uint32_t v, float top) {
 }
 
 // Ends with a barrier.
-template <int TY, int GROUPS>
+template <int GROUPS>
 __device__ __forceinline__ void stage(Staged s, const __half* __restrict__ x) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   float top = 0.f;
@@ -99,8 +101,8 @@ __device__ __forceinline__ void stage(Staged s, const __half* __restrict__ x) {
     const uint4 p = from[0], q = from[1];
     top = top2(p.w, top2(p.z, top2(p.y, top2(p.x, top))));
     top = top2(q.w, top2(q.z, top2(q.y, top2(q.x, top))));
-    s.a[g] = TY == kF16 ? p : make_uint4(p.x, q.x, p.y, q.y);
-    s.b[g] = TY == kF16 ? q : make_uint4(p.z, q.z, p.w, q.w);
+    s.a[g] = p;
+    s.b[g] = q;
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
@@ -108,11 +110,10 @@ __device__ __forceinline__ void stage(Staged s, const __half* __restrict__ x) {
   if (lane == 0) s.tops[warp] = top;
   __syncthreads();
   top = 0.f;
-#pragma unroll
-  for (int w = 0; w < kWarps; ++w)
+  for (int w = 0; w < (int)blockDim.x / 32; ++w)
     top = fmaxf(top, s.tops[w]);
   // 2^k as two exact fp16 factors
-  const int k = min(9 - ((__float_as_int(top) >> 23) - 127), 28), k0 = min(k, 14);
+  const int k = min(8 - ((__float_as_int(top) >> 23) - 127), 28), k0 = min(k, 14);
   const __half2 up0 = __float2half2_rn(__int_as_float((k0 + 127) << 23));
   const __half2 up1 = __float2half2_rn(__int_as_float((k - k0 + 127) << 23));
   const auto scale = [&](uint4 v) {
@@ -132,18 +133,23 @@ __device__ __forceinline__ void stage(Staged s, const __half* __restrict__ x) {
   __syncthreads();
 }
 
-// Group g of an NVFP4 row in shared memory, times its staged columns.
-__device__ __forceinline__ float nvfp4_group(const uint8_t* row, int g, const uint4& a, const uint4& b) {
-  const uint8_t* block = row + 36 * (g >> 2);
-  const uint32_t* q = reinterpret_cast<const uint32_t*>(block + 4 + 8 * (g & 3));
-  const uint32_t q0 = q[0], q1 = q[1];
-  // E4M3's bits as fp32's: 2^120 corrects the exponent, also of the subnormals
-  const float scale = __int_as_float((uint32_t)block[g & 3] << 20) * 0x1p120f;
+// What a block needs of its token's routes, in shared memory. A negative id counts as expert 0 with the weight 0.
+template <int TOPK>
+struct Routes {
+  const uint8_t* rows[TOPK];  // the expert's matrix
+  float unit[TOPK];
+};
+// 2^120 corrects the exponent of E4M3's bits read as fp32's, also of the subnormals.
+constexpr float kScaleUnit = 0x1p120f;
+__device__ __forceinline__ float scale_bits(uint32_t byte) {
+  return __int_as_float((int)(byte << 20));
+}
+
+// A group of 16 columns times its staged inputs, without the group's scale
+__device__ __forceinline__ float nvfp4_group(uint2 q, const uint4& a, const uint4& b) {
   __half2 w[8];
-  nibbles(q0, w[0], w[1]);
-  nibbles(q0 >> 16, w[2], w[3]);
-  nibbles(q1, w[4], w[5]);
-  nibbles(q1 >> 16, w[6], w[7]);
+  decode_word(q.x, w);
+  decode_word(q.y, w + 4);
   __half2 d = __hmul2(w[0], as_half2(a.x));
   d = __hfma2(w[1], as_half2(a.y), d);
   d = __hfma2(w[2], as_half2(a.z), d);
@@ -152,8 +158,7 @@ __device__ __forceinline__ float nvfp4_group(const uint8_t* row, int g, const ui
   d = __hfma2(w[5], as_half2(b.y), d);
   d = __hfma2(w[6], as_half2(b.z), d);
   d = __hfma2(w[7], as_half2(b.w), d);
-  const float2 f = __half22float2(d);
-  return scale * (f.x + f.y);
+  return __half2float(__hadd(__low2half(d), __high2half(d)));
 }
 
 // 8 fp16 weights times staged columns, summed in fp32
@@ -166,9 +171,11 @@ __device__ __forceinline__ float f16_word(uint4 w, uint4 x, float acc) {
   return acc;
 }
 
-// grid (blocks a route, routes): h[p] of route p, zeros for a negative id
-template <int TY, int K, int I, int TOPK>
-__global__ void __launch_bounds__(kWarps * 32) up_kernel(
+// NVFP4: h[k I + j] of route k of token t; grid (blocks a token, tokens), the size of a block is free. A warp takes the
+// gate row and the up row of an output together. A lane has 4 groups in a row of the first 128 QUADS groups
+// of each; the rest of both rows is dealt out a group a lane.
+template <int K, int I, int TOPK>
+__global__ void __launch_bounds__(kUpWarps * 32) up_nvfp4_kernel(
     const __half* __restrict__ x,
     const uint8_t* __restrict__ w,
     const float* __restrict__ scales,
@@ -176,8 +183,191 @@ __global__ void __launch_bounds__(kWarps * 32) up_kernel(
     __half* __restrict__ h,
     float beta,
     float linear_beta) {
-  constexpr int RB = row_bytes<TY>(K), G = K / 16;
-  constexpr int ROW_SMEM = TY == kF16 ? 0 : (RB + 15) / 16 * 16 + 16, LOADS = (ROW_SMEM + 511) / 512;
+  constexpr int RB = row_bytes<kNvfp4>(K), G = K / 16, QUADS = G / 128, REST = G % 128, STRIPS = (2 * REST + 31) / 32;
+  static_assert(QUADS == 0 || RB % 16 == 0, "a lane loads 16 bytes of a row at once");
+  extern __shared__ __align__(16) uint8_t smem[];
+  Routes<TOPK>& routes = *reinterpret_cast<Routes<TOPK>*>(smem);
+  const Staged xs = staged(smem + (sizeof(Routes<TOPK>) + 15) / 16 * 16, G);
+  const int lane = threadIdx.x & 31, warps = blockDim.x >> 5, stride = gridDim.x * warps, t = blockIdx.y;
+  if (threadIdx.x < TOPK) {
+    const int e = ids[t * TOPK + threadIdx.x];
+    routes.rows[threadIdx.x] = w + (int64_t)max(e, 0) * (2 * I) * RB;
+    routes.unit[threadIdx.x] = e < 0 ? 0.f : scales[e] * kScaleUnit;
+  }
+  __syncthreads();
+  struct Rows {
+    uint4 quad[2 * QUADS + 1][2];
+    uint32_t quad_scales[QUADS + 1][2];
+    uint2 rest[STRIPS + 1];
+    uint32_t rest_scale[STRIPS + 1];
+  } next;
+  const auto fetch = [&](int at) {
+    const uint8_t* gate = routes.rows[at / I] + (int64_t)(at % I) * RB;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint8_t* row = gate + r * I * RB;
+#pragma unroll
+      for (int i = 0; i < QUADS; ++i) {
+        const uint4* data = reinterpret_cast<const uint4*>(row + 32 * lane) + 64 * i;
+        next.quad[2 * i][r] = __ldcg(data);
+        next.quad[2 * i + 1][r] = __ldcg(data + 1);
+        next.quad_scales[i][r] = __ldcg(reinterpret_cast<const uint32_t*>(row + 8 * G + 4 * lane) + 32 * i);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < STRIPS; ++i) {
+      const int at = 32 * i + lane, g = 128 * QUADS + at % max(REST, 1);
+      if (at >= 2 * REST) break;
+      const uint8_t* row = gate + (at < REST ? 0 : I * RB);
+      next.rest[i] = __ldcg(reinterpret_cast<const uint2*>(row) + g);
+      next.rest_scale[i] = __ldcg(row + 8 * G + g);
+    }
+  };
+  int at = blockIdx.x * warps + (threadIdx.x >> 5);
+  if (at < TOPK * I) fetch(at);
+  stage<G>(xs, x + (int64_t)t * K);
+  while (at < TOPK * I) {
+    const Rows now = next;
+    const int out = at;
+    at += stride;
+    if (at < TOPK * I) fetch(at);
+    float acc[2] = {0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < QUADS; ++i)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const uint4 a = xs.a[4 * lane + c + 128 * i], b = xs.b[4 * lane + c + 128 * i];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const uint4 d = now.quad[2 * i + c / 2][r];
+          const uint32_t s = now.quad_scales[i][r];
+          const float scale = __int_as_float((int)((c == 3 ? s >> 4 : s << (20 - 8 * c)) & 0x0FF00000u));
+          acc[r] = fmaf(nvfp4_group(c & 1 ? make_uint2(d.z, d.w) : make_uint2(d.x, d.y), a, b), scale, acc[r]);
+        }
+      }
+#pragma unroll
+    for (int i = 0; i < STRIPS; ++i) {
+      const int at = 32 * i + lane, g = 128 * QUADS + at % max(REST, 1);
+      if (at >= 2 * REST) break;
+      const float v = nvfp4_group(now.rest[i], xs.a[g], xs.b[g]) * scale_bits(now.rest_scale[i]);
+      if (at < REST)
+        acc[0] += v;
+      else
+        acc[1] += v;
+    }
+    // The low half of the warp adds up the gate, the high half the other row.
+    const bool high = lane & 16;
+    float sum = acc[high] + __shfl_xor_sync(0xffffffffu, acc[!high], 16);
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1)
+      sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float up = __shfl_xor_sync(0xffffffffu, sum, 16);
+    if (lane == 0) {
+      const float unit = routes.unit[out / I] * xs.unit[0];
+      h[(int64_t)t * TOPK * I + out] = __float2half(situ(sum * unit, up * unit, beta, linear_beta));
+    }
+  }
+}
+
+// NVFP4: out [T, N]; grid (blocks a token, tokens). A warp takes a row of all the token's experts: first 32 groups at
+// a time of each, then what is left of all.
+template <int N, int I, int TOPK>
+__global__ void __launch_bounds__(kDownWarps * 32) down_nvfp4_kernel(
+    const __half* __restrict__ h,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ scales,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ wts,
+    __half* __restrict__ out) {
+  constexpr int RB = row_bytes<kNvfp4>(I), G = I / 16, FULL = G / 32, REST = G % 32, STRIPS = (REST * TOPK + 31) / 32;
+  extern __shared__ __align__(16) uint8_t smem[];
+  Routes<TOPK>& routes = *reinterpret_cast<Routes<TOPK>*>(smem);
+  const Staged xs = staged(smem + (sizeof(Routes<TOPK>) + 15) / 16 * 16, TOPK * G);
+  const int lane = threadIdx.x & 31, warps = blockDim.x >> 5, stride = gridDim.x * warps, t = blockIdx.y;
+  if (threadIdx.x < TOPK) {
+    const int e = ids[t * TOPK + threadIdx.x];
+    routes.rows[threadIdx.x] = w + (int64_t)max(e, 0) * N * RB;
+    routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[t * TOPK + threadIdx.x] * scales[e] * kScaleUnit;
+  }
+  __syncthreads();
+  int n = blockIdx.x * warps + (threadIdx.x >> 5);
+  const uint8_t* row[TOPK];
+  const uint8_t* rest_row[STRIPS + 1];
+  float unit[TOPK], rest_unit[STRIPS + 1];
+#pragma unroll
+  for (int k = 0; k < TOPK; ++k) {
+    row[k] = routes.rows[k] + (int64_t)n * RB;
+    unit[k] = routes.unit[k];
+  }
+  // Strip i of the rest: group 32 FULL + at % REST of expert at / REST
+#pragma unroll
+  for (int i = 0; i < STRIPS; ++i) {
+    const int at = 32 * i + lane, k = min(at / max(REST, 1), TOPK - 1);
+    rest_row[i] = routes.rows[k] + (int64_t)n * RB;
+    rest_unit[i] = at < TOPK * REST ? routes.unit[k] : 0.f;
+  }
+  struct Rows {
+    uint2 q[TOPK * FULL + STRIPS];
+    uint32_t scale[TOPK * FULL + STRIPS];
+  } next;
+  const auto fetch = [&]() {
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k)
+#pragma unroll
+      for (int i = 0; i < FULL; ++i) {
+        next.q[k * FULL + i] = __ldcg(reinterpret_cast<const uint2*>(row[k] + 8 * lane) + 32 * i);
+        next.scale[k * FULL + i] = __ldcg(row[k] + lane + 8 * G + 32 * i);
+      }
+#pragma unroll
+    for (int i = 0; i < STRIPS; ++i) {
+      const int g = 32 * FULL + (32 * i + lane) % max(REST, 1);
+      next.q[TOPK * FULL + i] = __ldcg(reinterpret_cast<const uint2*>(rest_row[i]) + g);
+      next.scale[TOPK * FULL + i] = __ldcg(rest_row[i] + 8 * G + g);
+    }
+  };
+  if (n < N) fetch();
+  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I);
+  while (n < N) {
+    const Rows now = next;
+    const int to = n;
+    n += stride;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k)
+      row[k] += stride * RB;
+#pragma unroll
+    for (int i = 0; i < STRIPS; ++i)
+      rest_row[i] += stride * RB;
+    if (n < N) fetch();
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k)
+#pragma unroll
+      for (int i = 0; i < FULL; ++i) {
+        const int g = k * G + 32 * i + lane, j = k * FULL + i;
+        acc = fmaf(nvfp4_group(now.q[j], xs.a[g], xs.b[g]), scale_bits(now.scale[j]) * unit[k], acc);
+      }
+#pragma unroll
+    for (int i = 0; i < STRIPS; ++i) {
+      const int at = 32 * i + lane, k = min(at / max(REST, 1), TOPK - 1), j = TOPK * FULL + i;
+      const int g = k * G + 32 * FULL + at % max(REST, 1);
+      acc = fmaf(nvfp4_group(now.q[j], xs.a[g], xs.b[g]), scale_bits(now.scale[j]) * rest_unit[i], acc);
+    }
+    acc = warp_sum(acc) * xs.unit[0];
+    if (lane == 0) out[(int64_t)t * N + to] = __float2half(acc);
+  }
+}
+
+// fp16: h[p] of route p, zeros for a negative id; grid (blocks a route, routes)
+template <int K, int I, int TOPK>
+__global__ void __launch_bounds__(kWarps * 32) up_fp16_kernel(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ scales,
+    const int32_t* __restrict__ ids,
+    __half* __restrict__ h,
+    float beta,
+    float linear_beta) {
+  constexpr int G = K / 16;
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, stride = gridDim.x * kWarps;
   const int p = blockIdx.y, e = ids[p];
@@ -188,132 +378,63 @@ __global__ void __launch_bounds__(kWarps * 32) up_kernel(
       if (lane == 0) out[j] = __float2half(0.f);
     return;
   }
-  const uint8_t* we = w + (int64_t)e * (2 * I) * RB;
-  uint8_t* ws = smem + warp * ROW_SMEM;
-  uint4 next[LOADS > 0 ? LOADS : 1];
-  const uint8_t* at = we;
-  const auto fetch = [&](int row) {
-    at = we + (int64_t)row * RB;
-    const int off = (int)(reinterpret_cast<uintptr_t>(at) & 15);
-#pragma unroll
-    for (int i = 0; i < LOADS; ++i)
-      if (512 * i + 16 * lane < RB + off) next[i] = __ldcg(reinterpret_cast<const uint4*>(at - off) + 32 * i + lane);
-  };
-  if (j < I) fetch(j);
-  const Staged xs = staged(smem + kWarps * ROW_SMEM, G);
-  stage<TY, G>(xs, x + (int64_t)(p / TOPK) * K);
+  const uint4* we = reinterpret_cast<const uint4*>(w + (int64_t)e * (2 * I) * row_bytes<kF16>(K));
+  const Staged xs = staged(smem, G);
+  stage<G>(xs, x + (int64_t)(p / TOPK) * K);
   const float unit = scales[e] * xs.unit[0];
-  bool up = false;
-  float gate = 0.f;
-  while (j < I) {
-    const int row = j;
-    const bool is_up = up;
-    const uint8_t* direct = at;
-    const int off = (int)(reinterpret_cast<uintptr_t>(at) & 15);
-#pragma unroll
-    for (int i = 0; i < LOADS; ++i)
-      if (512 * i + 16 * lane < RB + off) reinterpret_cast<uint4*>(ws)[32 * i + lane] = next[i];
-    if (up) j += stride;
-    up = !up;
-    if (j < I) fetch(up ? I + j : j);
-    float acc = 0.f;
-    if constexpr (TY == kF16) {
+  for (; j < I; j += stride) {
+    float sum[2];
+#pragma unroll 1
+    for (int r = 0; r < 2; ++r) {
+      const uint4* row = we + (int64_t)(r * I + j) * (2 * G);
+      float acc = 0.f;
 #pragma unroll 4
       for (int i = lane; i < 2 * G; i += 32)
-        acc = f16_word(__ldcg(reinterpret_cast<const uint4*>(direct) + i), i & 1 ? xs.b[i >> 1] : xs.a[i >> 1], acc);
-    } else {
-      __syncwarp();
-#pragma unroll
-      for (int g = lane; g < G; g += 32)
-        acc += nvfp4_group(ws + off, g, xs.a[g], xs.b[g]);
-      __syncwarp();
+        acc = f16_word(__ldcg(row + i), i & 1 ? xs.b[i >> 1] : xs.a[i >> 1], acc);
+      sum[r] = warp_sum(acc) * unit;
     }
-    acc = warp_sum(acc) * unit;
-    if (!is_up)
-      gate = acc;
-    else if (lane == 0)
-      out[row] = __float2half(situ(gate, acc, beta, linear_beta));
+    if (lane == 0) out[j] = __float2half(situ(sum[0], sum[1], beta, linear_beta));
   }
 }
 
-// grid (blocks a token, tokens). A warp takes a row of all the token's experts, JOIN of them at a time, which
-// fills its lanes better than one short row after another.
-template <int TY, int N, int I, int TOPK>
-__global__ void __launch_bounds__(kWarps * 32) down_kernel(
+// fp16: grid (blocks a token, tokens). A warp takes a row of all the token's experts, which fills its lanes better
+// than one short row after another.
+template <int N, int I, int TOPK>
+__global__ void __launch_bounds__(kWarps * 32) down_fp16_kernel(
     const __half* __restrict__ h,
     const uint8_t* __restrict__ w,
     const float* __restrict__ scales,
     const int32_t* __restrict__ ids,
     const float* __restrict__ wts,
     __half* __restrict__ out) {
-  constexpr int RB = row_bytes<TY>(I), G = I / 16;
-  constexpr int JOIN = TY == kF16 ? TOPK : TOPK < 4 ? TOPK : 4, ROUNDS = (TOPK + JOIN - 1) / JOIN;
-  // 16-byte words that hold one row, wherever it starts
-  constexpr int WORDS = TY == kF16 ? RB / 16 : (RB + 12 + 15) / 16;
-  constexpr int LOADS = TY == kF16 ? 0 : (JOIN * WORDS + 31) / 32, ROW_SMEM = TY == kF16 ? 0 : 16 * JOIN * WORDS;
+  constexpr int RB = row_bytes<kF16>(I), G = I / 16, WORDS = 2 * G;
   extern __shared__ __align__(16) uint8_t smem[];
+  Routes<TOPK>& routes = *reinterpret_cast<Routes<TOPK>*>(smem);
+  const Staged xs = staged(smem + (sizeof(Routes<TOPK>) + 15) / 16 * 16, TOPK * G);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, stride = gridDim.x * kWarps, t = blockIdx.y;
-  int n = blockIdx.x * kWarps + warp, round = 0;
-  uint8_t* ws = smem + warp * ROW_SMEM;
-  const uint8_t** we = reinterpret_cast<const uint8_t**>(smem + kWarps * ROW_SMEM);
-  float* unit = reinterpret_cast<float*>(we + TOPK);
   if (threadIdx.x < TOPK) {
     const int e = ids[t * TOPK + threadIdx.x];
-    we[threadIdx.x] = w + (int64_t)max(e, 0) * N * RB;
-    unit[threadIdx.x] = e < 0 ? 0.f : wts[t * TOPK + threadIdx.x] * scales[e];
+    routes.rows[threadIdx.x] = w + (int64_t)max(e, 0) * N * RB;
+    routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[t * TOPK + threadIdx.x] * scales[e];
   }
   __syncthreads();
-  uint4 next[LOADS > 0 ? LOADS : 1];
-  const auto fetch = [&]() {
-#pragma unroll
-    for (int i = 0; i < LOADS; ++i) {
-      const int word = 32 * i + lane, k = round * JOIN + word / WORDS;
-      if (word >= JOIN * WORDS || k >= TOPK) continue;
-      const uintptr_t row = reinterpret_cast<uintptr_t>(we[k]) + (int64_t)n * RB;
-      if ((int)(row & 15) + RB > 16 * (word % WORDS))
-        next[i] = __ldcg(reinterpret_cast<const uint4*>(row & ~(uintptr_t)15) + word % WORDS);
-    }
-  };
-  if (n < N) fetch();
-  const Staged xs = staged(smem + kWarps * ROW_SMEM + (TOPK * 12 + 15) / 16 * 16, TOPK * G);
-  stage<TY, TOPK * G>(xs, h + (int64_t)t * TOPK * I);
-  float acc = 0.f;
-  while (n < N) {
-    const int row = n, r = round;
-#pragma unroll
-    for (int i = 0; i < LOADS; ++i)
-      if (32 * i + lane < JOIN * WORDS) reinterpret_cast<uint4*>(ws)[32 * i + lane] = next[i];
-    if (++round == ROUNDS) round = 0, n += stride;
-    if (n < N) fetch();
-    if constexpr (TY == kF16) {
+  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I);
+  for (int n = blockIdx.x * kWarps + warp; n < N; n += stride) {
+    float acc = 0.f;
 #pragma unroll 4
-      for (int i = lane; i < TOPK * WORDS; i += 32) {
-        const int k = i / WORDS;
-        const uint4 v = __ldcg(reinterpret_cast<const uint4*>(we[k] + (int64_t)row * RB) + i % WORDS);
-        acc += unit[k] * f16_word(v, i & 1 ? xs.b[i >> 1] : xs.a[i >> 1], 0.f);
-      }
-    } else {
-      __syncwarp();
-#pragma unroll
-      for (int g = lane; g < JOIN * G; g += 32) {
-        const int join = g / G, k = r * JOIN + join, x = r * JOIN * G + g;
-        if (k >= TOPK) break;
-        const int off = (int)((reinterpret_cast<uintptr_t>(we[k]) + (int64_t)row * RB) & 15);
-        acc += unit[k] * nvfp4_group(ws + 16 * WORDS * join + off, g % G, xs.a[x], xs.b[x]);
-      }
-      __syncwarp();
+    for (int i = lane; i < TOPK * WORDS; i += 32) {
+      const int k = i / WORDS;
+      const uint4 v = __ldcg(reinterpret_cast<const uint4*>(routes.rows[k] + (int64_t)n * RB) + i % WORDS);
+      acc += routes.unit[k] * f16_word(v, i & 1 ? xs.b[i >> 1] : xs.a[i >> 1], 0.f);
     }
-    if (r == ROUNDS - 1) {
-      acc = warp_sum(acc) * xs.unit[0];
-      if (lane == 0) out[(int64_t)t * N + row] = __float2half(acc);
-      acc = 0.f;
-    }
+    acc = warp_sum(acc) * xs.unit[0];
+    if (lane == 0) out[(int64_t)t * N + n] = __float2half(acc);
   }
 }
 
 // ---------------------------------------------------------------- a prompt chunk
 // 16 columns of a weight row, in fp16. NVFP4's block scale is folded in, times 2^-8 to keep sums in range.
-template <int TY>
+template <int TY, int K>
 struct RowReader {
   const uint8_t* row;
   uint32_t v[TY == kF16 ? 8 : 9];  // 16 columns, or a block of 64
@@ -324,14 +445,17 @@ struct RowReader {
       const uint4 a = __ldg(p), b = __ldg(p + 1);
       v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
     } else if ((step & 3) == 0) {
-      const uint32_t* p = reinterpret_cast<const uint32_t*>(row) + 9 * (step >> 2);
+      const uint2* p = reinterpret_cast<const uint2*>(row) + step;
 #pragma unroll
-      for (int i = 0; i < 9; ++i)
-        v[i] = __ldg(p + i);
+      for (int i = 0; i < 4; ++i) {
+        const uint2 q = __ldg(p + i);
+        v[1 + 2 * i] = q.x, v[2 + 2 * i] = q.y;
+      }
+      v[0] = __ldg(reinterpret_cast<const uint32_t*>(row + K / 2 + step));
     }
   }
-  // The values of the current step; call once a step.
-  __device__ __forceinline__ void pairs(__half2 (&w)[8]) {
+  // The values of the 16 columns loaded last; call once for each load.
+  __device__ __forceinline__ void pairs(__half2* w) {
     if constexpr (TY == kF16) {
 #pragma unroll
       for (int i = 0; i < 8; ++i)
@@ -341,10 +465,8 @@ struct RowReader {
       // E4M3's bits as fp16's have an exponent 8 too small
       const uint32_t s = (v[0] & 127u) << 7;
       const __half2 scale = as_half2(s | (s << 16));
-      nibbles(q0, w[0], w[4]);
-      nibbles(q0 >> 16, w[1], w[5]);
-      nibbles(q1, w[2], w[6]);
-      nibbles(q1 >> 16, w[3], w[7]);
+      decode_word(q0, w);
+      decode_word(q1, w + 4);
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         w[i] = __hmul2(w[i], scale);
@@ -358,7 +480,7 @@ struct RowReader {
 };
 
 constexpr int kThreads = 256;
-constexpr int KS = 16;   // columns a step
+constexpr int KS = 32;   // columns a step
 constexpr int BN = 256;  // weight rows a block: 128 gate and 128 up rows, or 256 down rows
 
 // Up: A = x [T, K], h [P, ROWS] of the gate rows j and the up rows ROWS + j. Down: A = h [P, K], y [P, ROWS] times
@@ -378,6 +500,7 @@ __global__ void __launch_bounds__(kThreads, 2) tile_kernel(
     float beta,
     float linear_beta) {
   constexpr int TM = BT / 8, RB = row_bytes<TY>(K), STEPS = K / KS;
+  static_assert(K % KS == 0);
   __shared__ __align__(16) __half As[KS][BT];
   __shared__ __align__(16) __half Ws[KS][BN];
   if ((int)blockIdx.x >= ntiles[0]) return;
@@ -388,9 +511,9 @@ __global__ void __launch_bounds__(kThreads, 2) tile_kernel(
 
   const int col = DOWN ? first + tid : first + (tid & 127);
   const bool has_row = col < ROWS;
-  RowReader<TY> reader;
+  RowReader<TY, K> reader;
   reader.row = W + (int64_t)e * (DOWN ? ROWS : 2 * ROWS) * RB + (int64_t)(DOWN || tid < 128 ? col : ROWS + col) * RB;
-  constexpr int AV = BT * KS / kThreads;  // inputs a thread stages: 2 (BT 32) or 4 (BT 64)
+  constexpr int AV = BT * KS / kThreads;  // inputs a thread stages: 4 (BT 32) or 8 (BT 64)
   constexpr int ATH = KS / AV;            // threads per input row
   const int am = tid / ATH, ak = (tid % ATH) * AV;
   const __half* arow = nullptr;
@@ -405,10 +528,14 @@ __global__ void __launch_bounds__(kThreads, 2) tile_kernel(
 
   if (has_row) reader.load(0);
   for (int step = 0; step < STEPS; ++step) {
-    __half2 v[8];
+    __half2 v[KS / 2];
     if (has_row) {
-      reader.pairs(v);
-      if (step + 1 < STEPS) reader.load(step + 1);  // in flight during this step
+#pragma unroll
+      for (int i = 0; i < KS / 16; ++i) {
+        const int next = step * (KS / 16) + i + 1;
+        reader.pairs(v + 8 * i);
+        if (next < K / 16) reader.load(next);  // in flight during this step
+      }
     }
     __half2 av[AV / 2];
     if (arow) {
@@ -419,7 +546,7 @@ __global__ void __launch_bounds__(kThreads, 2) tile_kernel(
     __syncthreads();  // the previous step's reads are done
     if (has_row) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
+      for (int i = 0; i < KS / 2; ++i) {
         Ws[2 * i][tid] = __low2half(v[i]);
         Ws[2 * i + 1][tid] = __high2half(v[i]);
       }
@@ -529,7 +656,7 @@ Args check(
       TensorMatcher({E, rows, (int64_t)row_bytes<kNvfp4>((int)columns)})
           .with_dtype<uint8_t>()
           .with_device(device)
-          .ensure_alignment(4)
+          .ensure_alignment(16)
           .verify(w);
   };
   weights(w1, TY1, 2 * I, K);
@@ -557,7 +684,8 @@ Args check(
 
 }  // namespace situ_moe
 
-/// The experts of a few tokens. h is scratch; blocks: the most a launch should have while the tokens allow it.
+/// The experts of a few tokens. h is scratch. fp16: ``blocks`` a launch, while the tokens allow it. NVFP4: a block for
+/// each of the ``sms`` SMs and token.
 template <int TY1, int TY2, int K, int I, int TOPK>
 void situ_moe_routes_run(
     tvm::ffi::TensorView x,
@@ -571,7 +699,8 @@ void situ_moe_routes_run(
     tvm::ffi::TensorView out,
     double beta,
     double linear_beta,
-    int64_t blocks) {
+    int64_t blocks,
+    int64_t sms) {
   using namespace situ_moe;
   int64_t experts;
   const Args a = check<TY1, TY2, K, I, TOPK>(x, w1, s1, w2, s2, ids, wts, h, out, experts);
@@ -580,17 +709,38 @@ void situ_moe_routes_run(
     const int64_t most = (rows + kWarps - 1) / kWarps;
     return dim3((uint32_t)std::max<int64_t>(1, std::min<int64_t>(blocks / items, most)), (uint32_t)items);
   };
-  constexpr int kUpRow = TY1 == kF16 ? 0 : (row_bytes<TY1>(K) + 15) / 16 * 16 + 16;
-  constexpr int kUpSmem = kWarps * kUpRow + staged_bytes(K / 16);
-  constexpr int kJoin = TOPK < 4 ? TOPK : 4;
-  constexpr int kDownRow = TY2 == kF16 ? 0 : 16 * kJoin * ((row_bytes<TY2>(I) + 12 + 15) / 16);
-  constexpr int kDownSmem = kWarps * kDownRow + (TOPK * 12 + 15) / 16 * 16 + staged_bytes(TOPK * I / 16);
+  // The warps a block that leave the fewest without a row in the last round
+  const auto warps = [&](int rows, int most) {
+    int best = 1;
+    double filled = 0;
+    for (int n = 8; n <= most; n += 2) {
+      const int64_t slots = sms * n;
+      const double part = (double)rows / (double)((rows + slots - 1) / slots * slots);
+      if (part >= filled) best = n, filled = part;
+    }
+    return best;
+  };
+  constexpr int kRoutes = (sizeof(Routes<TOPK>) + 15) / 16 * 16;
+  constexpr int kUpSmem = kRoutes + staged_bytes(K / 16, kUpWarps);
+  constexpr int kDownSmem = kRoutes + staged_bytes(TOPK * I / 16, kDownWarps);
   static_assert(kUpSmem <= 48 * 1024 && kDownSmem <= 48 * 1024);
-  up_kernel<TY1, K, I, TOPK>
-      <<<grid(I, a.S), kWarps * 32, kUpSmem, a.stream>>>(a.x, a.w1, a.s1, a.ids, a.h, (float)beta, (float)linear_beta);
+  const auto b = static_cast<float>(beta), lb = static_cast<float>(linear_beta);
+  if constexpr (TY1 == kF16) {
+    up_fp16_kernel<K, I, TOPK><<<grid(I, a.S), kWarps * 32, kUpSmem, a.stream>>>(a.x, a.w1, a.s1, a.ids, a.h, b, lb);
+  } else {
+    const dim3 blocks_each((uint32_t)sms, (uint32_t)a.T);
+    up_nvfp4_kernel<K, I, TOPK>
+        <<<blocks_each, 32 * warps(TOPK * I, kUpWarps), kUpSmem, a.stream>>>(a.x, a.w1, a.s1, a.ids, a.h, b, lb);
+  }
   CHECK_CUDA(cudaGetLastError()) << "situ_moe up";
-  down_kernel<TY2, K, I, TOPK>
-      <<<grid(K, a.T), kWarps * 32, kDownSmem, a.stream>>>(a.h, a.w2, a.s2, a.ids, a.wts, a.out);
+  if constexpr (TY2 == kF16) {
+    down_fp16_kernel<K, I, TOPK>
+        <<<grid(K, a.T), kWarps * 32, kDownSmem, a.stream>>>(a.h, a.w2, a.s2, a.ids, a.wts, a.out);
+  } else {
+    const dim3 blocks_each((uint32_t)sms, (uint32_t)a.T);
+    down_nvfp4_kernel<K, I, TOPK>
+        <<<blocks_each, 32 * warps(K, kDownWarps), kDownSmem, a.stream>>>(a.h, a.w2, a.s2, a.ids, a.wts, a.out);
+  }
   CHECK_CUDA(cudaGetLastError()) << "situ_moe down";
 }
 

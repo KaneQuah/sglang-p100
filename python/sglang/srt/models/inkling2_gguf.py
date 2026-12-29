@@ -37,9 +37,14 @@ from sglang.kernels.ops.attention.inkling2_attn import (
 )
 from sglang.kernels.ops.mamba.inkling2_sconv import short_convolution
 from sglang.kernels.ops.mamba.inkling_sconv_triton import update_sconv_cache
-from sglang.kernels.ops.moe.situ_moe_pascal import F16, NVFP4, situ_moe
+from sglang.kernels.ops.moe.situ_moe_pascal import (
+    F16,
+    NVFP4,
+    pack_nvfp4,
+    packed_nvfp4_bytes,
+    situ_moe,
+)
 from sglang.srt.configs.inkling2_gguf import Inkling2GGUFConfig
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -64,6 +69,7 @@ from sglang.srt.models.inkling_common.sconv import (
 )
 from sglang.srt.models.nemochonk import RMSNorm32, route_score_space
 from sglang.srt.pascal import inkling2_step, merged_steps
+from sglang.srt.pascal.host_exchange import sum_over_cards
 from sglang.srt.runtime_context import get_parallel
 
 # A sharded expert row must stay a whole number of 64-column NVFP4 blocks.
@@ -184,7 +190,7 @@ class Inkling2Attention(nn.Module):
         hidden, head_dim = config.hidden_size, config.head_dim
         heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
         taps = config.sconv_kernel_size
-        tp_size = get_parallel().attn_tp_size
+        tp_size = self.tp_size = get_parallel().attn_tp_size
         self.tp_rank = get_parallel().attn_tp_rank
         self.head_dim = head_dim
         self.d_rel = config.d_rel
@@ -322,7 +328,10 @@ class Inkling2Attention(nn.Module):
             # Only the backend's decode kernel applies the gate and the sink.
             out, lse = attn(*qkv, forward_batch, rel_bias=bias, return_lse=True)
             out = gate_sink(out.flatten(1), gate, lse, sinks, output_dtype=dtype)
-        return self.o_proj(out)[0]
+        out = self.o_proj(out, skip_all_reduce=True)[0]
+        if self.tp_size > 1:
+            out = sum_over_cards(out, get_parallel().attn_tp_group)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -331,8 +340,8 @@ class Inkling2Attention(nn.Module):
 
 
 class Inkling2Experts(nn.Module):
-    """Gated experts, each split by intermediate width. NVFP4 matrices keep the
-    file's packed blocks; the others are FP16."""
+    """Gated experts, each split by intermediate width. NVFP4 matrices stay
+    packed, as pack_nvfp4 arranges them; the others are FP16."""
 
     def __init__(self, config: Inkling2GGUFConfig):
         super().__init__()
@@ -360,7 +369,7 @@ class Inkling2Experts(nn.Module):
         if qtype == NVFP4:
             if columns % 64:
                 raise ValueError(f"NVFP4 expert rows of {columns} columns.")
-            shape, dtype = (rows, columns // 64 * 36), torch.uint8
+            shape, dtype = (rows, packed_nvfp4_bytes(columns)), torch.uint8
         elif qtype == F16:
             shape, dtype = (rows, columns), torch.float16
         else:
@@ -373,13 +382,16 @@ class Inkling2Experts(nn.Module):
     def load(self, name: str, weight: torch.Tensor, expert: int) -> None:
         """``weight``: one expert's whole matrix, packed or BF16/FP16."""
         param = getattr(self, name)[expert]
+        packed = param.dtype == torch.uint8
         if name == "gate_up":
             rows = self.inter_size
             weight = weight.view(2, -1, weight.shape[-1])
             weight = weight.narrow(1, self.rank * rows, rows).flatten(0, 1)
         else:
-            columns = param.shape[1]
+            columns = self.inter_size // 64 * 36 if packed else self.inter_size
             weight = weight.narrow(1, self.rank * columns, columns)
+        if packed:
+            weight = pack_nvfp4(weight.to(param.device))
         if weight.shape != param.shape:
             raise ValueError(
                 f"An expert's {name} matrix is {tuple(weight.shape)}, "
@@ -436,7 +448,7 @@ class Inkling2MoE(nn.Module):
         )
         out = self.experts(x, weights, ids)
         if self.tp_size > 1:
-            out = tensor_model_parallel_all_reduce(out)
+            out = sum_over_cards(out, get_parallel().tp_group)
         return out
 
 
@@ -676,6 +688,15 @@ class _PaddedVocabLogits(LogitsProcessor):
         self.vocab_size = config.padded_vocab_size
         if config.vocab_size < config.padded_vocab_size:
             self.valid_vocab_size = config.vocab_size
+
+    def _compute_lm_head(
+        self, hidden_states, lm_head, embedding_bias=None, *, out=None
+    ):
+        if embedding_bias is None and not self.use_fp32_lm_head:
+            logits = inkling2_step.logits(hidden_states, lm_head.weight)
+            if logits is not None:
+                return logits
+        return super()._compute_lm_head(hidden_states, lm_head, embedding_bias, out=out)
 
 
 _EXPERTS = re.compile(

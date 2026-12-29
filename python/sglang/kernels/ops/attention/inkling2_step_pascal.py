@@ -22,6 +22,7 @@ MAX_STATES = 5
 _BANK = 2
 _INPUTS = 4
 _HEAD_DIM, _REL_DIM = 128, 16
+MAX_TOKENS = 8  # a call of inkling2_mix; its blocks must all be on the card at once
 
 
 class ConvState(NamedTuple):
@@ -68,6 +69,17 @@ def supports(hidden: int, rank: int, head_dim: int, rel_dim: int, taps: int) -> 
     )
 
 
+@cache_once
+def _meeting(device: torch.device, hidden: int) -> torch.Tensor:
+    """Where the blocks of inkling2_mix meet. It lives on, because it counts over all calls."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        # Its zeros would come with a replay, not now.
+        raise RuntimeError("inkling2_mix must run once before a CUDA graph is captured")
+    # meeting_size in step_pascal.cuh
+    size = 8 + hidden // 128 * 32
+    return torch.zeros(MAX_TOKENS, size, dtype=torch.int64, device=device)
+
+
 class Mixed(NamedTuple):
     x: torch.Tensor
     out: Optional[torch.Tensor]  # normalized inputs [T, Q, D] fp16, without a loop
@@ -96,7 +108,7 @@ def inkling2_mix(
     message_queries: Optional[torch.Tensor] = None,
     messages: Optional[torch.Tensor] = None,
 ) -> Mixed:
-    """One token at a time: update the residual x [T, D] fp32, then mix over the depth.
+    """Update the residual x [T, D] fp32 of up to MAX_TOKENS tokens, then mix over the depth.
 
     With ``delta`` [T, D] fp16, x becomes conv(delta), plus x if ``add``; the windows move on. ``states``
     [T, MAX_STATES, D] fp32 holds ``finished`` normalized blocks; the normalized x is written behind them. A mix is
@@ -136,6 +148,7 @@ def inkling2_mix(
         messages,
         mixes,
         pairs,
+        _meeting(x.device, hidden),
         mix_eps,
         norm_eps,
     )

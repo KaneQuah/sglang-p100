@@ -24,12 +24,11 @@ if TYPE_CHECKING:
         ShortConv,
     )
 
-MAX_TOKENS = 8
 _MIX_EPS = 1e-6  # as in models/inkling2_gguf.py
 
 
 def applies(model: Inkling2GGUFModel, x: torch.Tensor, forward_batch) -> bool:
-    if not merged_steps.enabled(x) or not 0 < x.shape[0] <= MAX_TOKENS:
+    if not merged_steps.enabled(x) or not 0 < x.shape[0] <= step.MAX_TOKENS:
         return False
     if not forward_batch.forward_mode.is_decode():
         return False
@@ -84,6 +83,21 @@ def _controller_table(loop: LayerLoop, names: tuple[str, ...]) -> torch.Tensor:
             raise ValueError(f"unexpected layout of a loop controller's {matrix}")
         rows.append([w.data_ptr() for w in weights])
     return torch.tensor(rows, dtype=torch.int64, device=loop.message_query.device)
+
+
+def logits(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    """[T, vocabulary] fp16 of a decode step, reading ``weight`` as fast as the memory allows; None where that does not apply."""
+    if not merged_steps.enabled(hidden_states):
+        return None
+    if (
+        not 0 < hidden_states.shape[0] <= step.MAX_TOKENS
+        or hidden_states.dtype != torch.float16
+        or weight.dtype != torch.float16
+        or weight.shape[1] % 768
+    ):
+        return None
+    table = step.inkling2_dense_table([(weight.data, 0)])
+    return step.inkling2_dense(hidden_states.contiguous()[:, None], table)
 
 
 class _LayerTables:

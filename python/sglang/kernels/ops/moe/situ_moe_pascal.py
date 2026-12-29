@@ -56,10 +56,8 @@ def _grouped_module(
 
 
 @cache_once
-def _blocks(device: torch.device) -> int:
-    # Two and a half an SM: 144 on a P100, which 8 routes share evenly.
-    sms = torch.cuda.get_device_properties(device).multi_processor_count
-    return sms * 5 // 2 // 8 * 8 + 8
+def _sms(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def _runs_kernels(x: torch.Tensor, inter: int) -> bool:
@@ -88,7 +86,7 @@ def situ_moe(
     """[T, H] = sum over a token's routes of weight * down[id] (situ(gate, up)).
 
     x [T, H]; gate_up [E, 2 I, H] with the gate rows first and down [E, H, I], each FP16
-    or as packed NVFP4 rows; the scales [E] FP32 multiply a whole matrix; weights and
+    or as rows of pack_nvfp4(); the scales [E] FP32 multiply a whole matrix; weights and
     ids [T, top_k]. A negative id adds nothing.
     situ(g, u) = beta tanh(g / beta) sigmoid(g) * linear_beta tanh(u / linear_beta)
     """
@@ -111,8 +109,11 @@ def situ_moe(
     matrices = (gate_up, gate_up_scale, down, down_scale)
     if tokens <= _MAX_ROUTED_TOKENS:
         h = scratch(tokens * top_k, inter)
+        sms = _sms(x.device)
+        # FP16: two and a half blocks an SM, 144 on a P100, which 8 routes share evenly
+        blocks = sms * 5 // 2 // 8 * 8 + 8
         _module(*shape).run(
-            x, *matrices, ids, weights, h, out, beta, linear_beta, _blocks(x.device)
+            x, *matrices, ids, weights, h, out, beta, linear_beta, blocks, sms
         )
         return out
     experts = gate_up.shape[0]
@@ -140,10 +141,41 @@ def situ_moe(
 _NIBBLES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def unpack_nvfp4(rows: torch.Tensor) -> torch.Tensor:
-    """Packed rows [..., n * 36] uint8 -> FP32 [..., n * 64]."""
-    blocks = rows.unflatten(-1, (-1, 36))
-    scales, data = blocks[..., :4].int(), blocks[..., 4:].unflatten(-1, (4, 8)).long()
+# Which of a word's 8 columns the 3 low bits of each nibble hold, and whose sign the top bit is
+_MAGNITUDES = (2, 0, 3, 1, 6, 4, 7, 5)
+_SIGNS = (6, 2, 4, 0, 7, 3, 5, 1)
+
+
+def pack_nvfp4(blocks: torch.Tensor) -> torch.Tensor:
+    """GGUF rows [..., n * 36] uint8 -> the rows that situ_moe reads, [..., n * 36 padded to 8 bytes].
+
+    GGUF: blocks of 64 columns, the E4M3 scales of 4 groups of 16 columns and then 8 bytes a
+    group, whose low nibbles are columns 0-7 and whose high nibbles are columns 8-15.
+    Here the scales follow all groups, and the bits of a word are arranged for a cheap decode
+    (kernels/jit/csrc/moe/situ_moe_pascal.cuh)."""
+    blocks = blocks.unflatten(-1, (-1, 36))
+    scales, data = blocks[..., :4].flatten(-2), blocks[..., 4:].unflatten(-1, (4, 8))
+    words = torch.stack([data & 15, data >> 4], dim=-2)  # [..., 2, 8 columns]
+    nibbles = (words[..., _MAGNITUDES] & 7) | (words[..., _SIGNS] & 8)
+    data = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+    row = torch.cat([data.flatten(-4), scales], dim=-1)
+    return torch.nn.functional.pad(row, (0, -row.shape[-1] % 8))
+
+
+def packed_nvfp4_bytes(columns: int) -> int:
+    return (columns // 16 * 9 + 7) // 8 * 8
+
+
+def unpack_nvfp4(rows: torch.Tensor, columns: int) -> torch.Tensor:
+    """Rows of pack_nvfp4 -> FP32 [..., columns]."""
+    groups = columns // 16
+    data, scales = rows[..., : 8 * groups], rows[..., 8 * groups : 9 * groups].int()
+    data = data.unflatten(-1, (-1, 4)).long()
+    nibbles = torch.stack([data & 15, data >> 4], dim=-1).flatten(-2)
+    codes = torch.empty_like(nibbles)
+    codes[..., _MAGNITUDES] = nibbles & 7
+    signs = torch.empty_like(nibbles)
+    signs[..., _SIGNS] = nibbles & 8
     exponent, mantissa = scales >> 3, (scales & 7).float() / 8
     scales = torch.where(
         exponent > 0,
@@ -151,27 +183,30 @@ def unpack_nvfp4(rows: torch.Tensor) -> torch.Tensor:
         torch.ldexp(mantissa, torch.full_like(exponent, -6)),
     )
     table = torch.tensor([*_NIBBLES, *(-v for v in _NIBBLES)], device=rows.device)
-    values = table[torch.cat([data & 15, data >> 4], dim=-1)]
-    return (values * scales[..., None]).flatten(-3)
+    values = table[codes | signs].flatten(-2)
+    return values * scales.repeat_interleave(16, dim=-1)
 
 
 def _situ_moe_torch(
     x, gate_up, gate_up_scale, down, down_scale, weights, ids, beta, linear_beta
 ) -> torch.Tensor:
-    def matrix(packed: torch.Tensor, scales: torch.Tensor, expert: int):
+    def matrix(packed, scales, expert: int, columns: int) -> torch.Tensor:
         weight = packed[expert]
-        weight = unpack_nvfp4(weight) if _type(packed) == NVFP4 else weight.float()
-        return weight * scales[expert]
+        if _type(packed) == NVFP4:
+            weight = unpack_nvfp4(weight, columns)
+        return weight.float() * scales[expert]
 
     out = torch.zeros_like(x, dtype=torch.float32)
     for expert in ids.unique().tolist():
         if expert < 0:
             continue
         tokens, routes = torch.where(ids == expert)
-        hidden = x[tokens].float() @ matrix(gate_up, gate_up_scale, expert).t()
+        hidden = (
+            x[tokens].float() @ matrix(gate_up, gate_up_scale, expert, x.shape[1]).t()
+        )
         gate, up = hidden.chunk(2, dim=-1)
         hidden = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
         hidden = hidden * linear_beta * torch.tanh(up / linear_beta)
-        routed = hidden @ matrix(down, down_scale, expert).t()
+        routed = hidden @ matrix(down, down_scale, expert, gate_up.shape[1] // 2).t()
         out.index_add_(0, tokens, routed * weights[tokens, routes, None].float())
     return out.to(x.dtype)

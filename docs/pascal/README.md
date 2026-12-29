@@ -367,17 +367,20 @@ unsloth's `Inkling-2-Mini-UD-Q8_K_XL.gguf` (22.9 GB; NVFP4 and BF16 inside, no Q
 `pip install tml-renderers`, which writes the chat prompts.
 
 ```bash
-NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 python -m sglang.launch_server \
-  --model-path Inkling-2-Mini-UD-Q8_K_XL.gguf --load-format gguf --quantization gguf --dtype float16 \
-  --tp 2 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.90 \
+NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASCAL_PREFILL_OVERLAP=1 \
+  python -m sglang.launch_server --model-path Inkling-2-Mini-UD-Q8_K_XL.gguf \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.90 \
   --max-running-requests 4 --cuda-graph-max-bs-decode 4 --chunked-prefill-size 1024 \
   --max-mamba-cache-size 20 --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
 ```
 
-- The file's BF16 matrices are kept in FP16, its NVFP4 experts as they are; residuals, mixes and norms run in FP32.
+- The file's BF16 matrices are kept in FP16, its NVFP4 experts packed (rearranged for a cheaper
+  decode, `pack_nvfp4`); residuals, mixes and norms run in FP32.
 - The 12 core layers run three times, so a token makes 48 layer visits, each with its own KV and convolution state.
 - Up to 8 chats at once write through merged kernels (`srt/pascal/inkling2_step.py`);
   `SGLANG_PASCAL_MERGED_STEPS=0` runs the separate operations.
+- With `SGLANG_PASCAL_PREFILL_OVERLAP=1` the cards swap a prompt chunk's outputs through host memory on their copy
+  engines instead of NCCL (`sum_over_cards` in `srt/pascal/host_exchange.py`).
 - Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
   because the file's merges do. Chats do not.
 

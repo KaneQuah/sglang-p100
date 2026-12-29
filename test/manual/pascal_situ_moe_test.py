@@ -11,6 +11,7 @@ from sglang.kernels.ops.moe.situ_moe_pascal import (
     F16,
     NVFP4,
     _situ_moe_torch,
+    pack_nvfp4,
     situ_moe,
 )
 
@@ -25,7 +26,9 @@ def make_matrix(kind: int, rows: int, columns: int):
     weight = torch.randint(0, 256, shape, dtype=torch.uint8, device="cuda")
     # E4M3 block scales, from subnormal to large
     weight[..., :4] = weight[..., :4] % 0x7C
-    return weight.flatten(-2), torch.rand(EXPERTS, device="cuda") * 1e-4 + 1e-4
+    return pack_nvfp4(weight.flatten(-2)), torch.rand(
+        EXPERTS, device="cuda"
+    ) * 1e-4 + 1e-4
 
 
 def routes(tokens: int):

@@ -23,6 +23,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.kernels.ops.moe.situ_moe_pascal import unpack_nvfp4  # noqa: E402
 from sglang.srt.configs.inkling2_gguf import Inkling2GGUFConfig  # noqa: E402
 from sglang.srt.layers.quantization.gguf import GGUFConfig  # noqa: E402
 from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
@@ -505,10 +506,17 @@ class TestTensorParallelShards(_TinyFile):
                 "attn.o_proj.qweight": 1,
                 "attn.q_clip": 0,
                 "attn.k_conv.static_w": 1,
-                "mlp.experts.down": 2,
             }.items():
                 joined = torch.cat([shard[path + name] for shard in shards], dim)
                 torch.testing.assert_close(joined, whole[path + name], rtol=0, atol=0)
+            down = [
+                m if m.is_floating_point() else unpack_nvfp4(m, columns)
+                for m, columns in (
+                    *((s[path + "mlp.experts.down"], INTER // 2) for s in shards),
+                    (whole[path + "mlp.experts.down"], INTER),
+                )
+            ]
+            torch.testing.assert_close(torch.cat(down[:2], 2), down[2], rtol=0, atol=0)
             gate_up = [s[path + "mlp.experts.gate_up"] for s in shards]
             joined = torch.cat([g.unflatten(1, (2, -1)) for g in gate_up], 2)
             expected = whole[path + "mlp.experts.gate_up"]

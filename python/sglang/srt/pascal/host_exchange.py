@@ -24,6 +24,7 @@ import torch
 from torch.distributed import ProcessGroup
 
 from sglang.srt.distributed.device_communicators import pascal_host_ar
+from sglang.srt.environ import envs
 
 _BLOCKS = 32
 _BLOCK_BYTES = 1 << 19  # small enough that the peer's copy starts early
@@ -151,3 +152,27 @@ def get_host_exchange(tp_group) -> HostExchange:
             device=torch.device("cuda", torch.cuda.current_device()),
         )
     return _exchange
+
+
+_SUM_MIN_BYTES = 1 << 18  # below this pascal_host_ar or NCCL is as fast
+
+
+def sum_over_cards(x: torch.Tensor, tp_group) -> torch.Tensor:
+    """``x`` summed over the TP group, in memory of its own or in place.
+
+    Two cards send each other the outputs of a prompt chunk at the same time, on their copy engines;
+    NCCL through host memory takes about twice as long."""
+    exchanges = (
+        envs.SGLANG_PASCAL_PREFILL_OVERLAP.get()
+        and tp_group.world_size == 2
+        and _SUM_MIN_BYTES <= x.nbytes <= RING_BYTES
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if not exchanges:
+        return tp_group.all_reduce(x)
+    exchange = get_host_exchange(tp_group)
+    x = x.contiguous()
+    room = exchange.reserve(rows=[x.shape[0]], width=x.shape[1], dtype=x.dtype)
+    exchange.send(x)
+    # Into the peer's copy: the copy engine may still be reading x.
+    return exchange.receive(room)[0].get().add_(x)

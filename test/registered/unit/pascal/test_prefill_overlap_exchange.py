@@ -18,6 +18,7 @@ from unittest import mock
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.srt.environ import envs
 from sglang.srt.pascal import host_exchange, prefill_overlap
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -168,8 +169,18 @@ def _on_one_card(x: torch.Tensor) -> torch.Tensor:
     return streams
 
 
-def _on_two_cards(x: torch.Tensor, *, short: tuple[bool, bool]) -> list:
-    """What each rank returns or raises."""
+def _run_layers(x: torch.Tensor, rank: int) -> torch.Tensor:
+    return prefill_overlap.run_layers(
+        model=_Model((rank + 1,)),
+        hidden_states=x,
+        positions=None,
+        forward_batch=None,
+        ple_batch=None,
+    )
+
+
+def _on_two_cards(x: torch.Tensor, *, short: tuple[bool, bool], work=_run_layers) -> list:
+    """What each rank's `work` returns or raises."""
     blocks = host_exchange._COUNTERS + host_exchange._BLOCKS * host_exchange._BLOCK_BYTES
     shared, stop, here = mmap.mmap(-1, 2 * blocks), threading.Event(), threading.local()
     group = lambda rank: types.SimpleNamespace(rank_in_group=rank)
@@ -186,13 +197,7 @@ def _on_two_cards(x: torch.Tensor, *, short: tuple[bool, bool]) -> list:
                 group=None, rank=rank, device=torch.device("cpu")
             )
             with _ShortOfMemory(here.streams) if short[rank] else contextlib.nullcontext():
-                results[rank] = prefill_overlap.run_layers(
-                    model=_Model((rank + 1,)),
-                    hidden_states=x,
-                    positions=None,
-                    forward_batch=None,
-                    ple_batch=None,
-                )
+                results[rank] = work(x, rank)
         except BaseException as e:
             results[rank] = e
         finally:
@@ -207,12 +212,14 @@ def _on_two_cards(x: torch.Tensor, *, short: tuple[bool, bool]) -> list:
         mock.patch.object(host_ar, "_module", lambda: register),
         mock.patch.object(host_exchange, "_cuda", _Driver),
         mock.patch.object(prefill_overlap, "get_host_exchange", lambda _: here.exchange),
+        mock.patch.object(host_exchange, "get_host_exchange", lambda _: here.exchange),
         mock.patch.object(
             prefill_overlap,
             "get_parallel",
             lambda: types.SimpleNamespace(tp_group=group(here.rank)),
         ),
         mock.patch.object(torch.cuda, "Stream", stream),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
         mock.patch.object(torch.cuda, "device", lambda _: contextlib.nullcontext()),
         mock.patch.object(torch.cuda, "stream", lambda _: contextlib.nullcontext()),
         mock.patch.object(torch.cuda, "current_stream", lambda: main_stream),
@@ -234,6 +241,24 @@ class TestPrefillOverlapExchange(CustomTestCase):
                 for result in _on_two_cards(x, short=short):
                     self.assertIsInstance(result, torch.Tensor, repr(result))
                     self.assertTrue(torch.equal(result, expected))
+
+    def test_sums_over_the_cards(self):
+        x = torch.randint(0, 61, (ROWS, HIDDEN)).to(torch.float16)
+
+        def work(x, rank):
+            group, outputs = types.SimpleNamespace(world_size=2), []
+            for step in range(4):  # more than the ring holds
+                own = _small(x + step) * (rank + 1)
+                outputs.append(host_exchange.sum_over_cards(own, group))
+            return outputs
+
+        with envs.SGLANG_PASCAL_PREFILL_OVERLAP.override(True):
+            for short in ((False, False), (True, True)):
+                with self.subTest(short=short):
+                    for result in _on_two_cards(x, short=short, work=work):
+                        self.assertIsInstance(result, list, repr(result))
+                        for step, output in enumerate(result):
+                            self.assertTrue(torch.equal(output, 3 * _small(x + step)))
 
 
 if __name__ == "__main__":
