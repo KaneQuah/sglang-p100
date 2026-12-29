@@ -90,6 +90,8 @@ class Gemma4MultimodalEmbedder(nn.Module):
     ):
         super().__init__()
 
+        # The weight's dtype is not the activations' once it is quantized.
+        self.dtype = torch.get_default_dtype()
         self.eps = multimodal_config.rms_norm_eps
         self.text_hidden_size = text_config.hidden_size
 
@@ -120,9 +122,7 @@ class Gemma4MultimodalEmbedder(nn.Module):
     ) -> torch.Tensor:
         """Project soft tokens from a multimodal tower into LM space."""
         embs_normed = self.embedding_pre_projection_norm(inputs_embeds)
-        embs_proj, _ = self.embedding_projection(
-            embs_normed.to(self.embedding_projection.weight.dtype)
-        )
+        embs_proj, _ = self.embedding_projection(embs_normed.to(self.dtype))
         return embs_proj
 
 

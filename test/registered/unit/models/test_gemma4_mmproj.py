@@ -250,6 +250,33 @@ class TestGemma4Mmproj(CustomTestCase):
             ],
         )
 
+    def test_a_packed_projection_gets_features_in_the_model_dtype(self):
+        seen = []
+
+        class Packed(torch.nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.qweight = torch.nn.Parameter(
+                    torch.zeros(1, dtype=torch.uint8), requires_grad=False
+                )
+
+            def forward(self, x):
+                seen.append(x.dtype)
+                return x, None
+
+        config = Gemma4Config(text_config=TEXT, vision_config=VISION)
+        torch.set_default_dtype(torch.float16)
+        try:
+            with mock.patch.object(gemma4_mm, "ReplicatedLinear", Packed):
+                embedder = gemma4_mm.Gemma4MultimodalEmbedder(
+                    config.vision_config, config.text_config
+                )
+        finally:
+            torch.set_default_dtype(torch.float32)
+        for dtype in (torch.float16, torch.float32):
+            embedder(torch.rand(2, VISION["hidden_size"], dtype=dtype))
+        self.assertEqual(seen, [torch.float16] * 2)
+
     def test_a_tower_for_another_model_is_refused(self):
         reference = _reference(True, False)
         self._write_config(reference)
