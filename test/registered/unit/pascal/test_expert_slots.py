@@ -5,8 +5,10 @@ import ctypes
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
+from sglang.srt.pascal.expert_plan import choose
 from sglang.srt.pascal.host_experts import ExpertSlots, plan_pieces
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -29,11 +31,12 @@ def _decide(
     count,
     run_ids,
     run_w,
+    expert_row=None,
 ):
     step += 1
     needed = [e for e in topk.tolist() if e >= 0]
     for e in needed:
-        if expert_slot[e] >= 0:
+        if expert_slot[e] >= 0 and slot_lastuse[expert_slot[e]] != 2**31 - 1:
             slot_lastuse[expert_slot[e]] = step
     count.zero_()
     for e in needed:
@@ -45,7 +48,8 @@ def _decide(
             expert_slot[slot_expert[victim]] = -1
         slot_expert[victim], expert_slot[e] = e, victim
         slot_lastuse[victim] = step
-        src[count], dst[count] = e, victim
+        src[count] = e if expert_row is None else expert_row[e]
+        dst[count] = victim
         count += 1
     for i, e in enumerate(topk.tolist()):
         run_ids[i] = expert_slot[e] if e >= 0 else 0
@@ -161,6 +165,60 @@ class TestExpertSlots(CustomTestCase):
             self.assertTrue(
                 {slot for slot, _ in piece} <= ({0, 1} if index % 2 == 0 else {2, 3})
             )
+
+
+class TestExpertSlotsWithFixedExperts(TestExpertSlots):
+    """The same with experts 2, 3 and 12 in VRAM for good and only the others in RAM."""
+
+    FIXED = [2, 3, 12]
+
+    def setUp(self):
+        super().setUp()
+        others = [e for e in range(EXPERTS) if e not in self.FIXED]
+        tables = []
+        for whole in (self.up, self.down):
+            table = torch.zeros(
+                (len(self.FIXED) + SLOTS, *whole.shape[1:]), dtype=torch.uint8
+            )
+            table[: len(self.FIXED)] = whole[self.FIXED]
+            tables.append(table)
+        # Referenced here: the slots keep addresses of the RAM tensors
+        self.hosts = [self.up[others], self.down[others]]
+        self.slots = ExpertSlots(self.hosts, SLOTS, fixed=self.FIXED, tables=tables)
+
+    def test_slot_ids_name_copies_of_the_routed_experts(self):
+        self.assertEqual(self._step([[3, 9, 1]]), 2)
+        self.assertEqual(self._step([[2, 3, 12]]), 0)
+        for seed in range(40):
+            order = torch.randperm(
+                EXPERTS, generator=torch.Generator().manual_seed(seed)
+            )
+            self._step([order[:TOP_K].tolist()])
+        self.assertEqual(self.slots._slot_expert[:3].tolist(), self.FIXED)
+        self.assertEqual(self._step([[2, 3, 12]]), 0)
+
+    def test_copies_begun_early_serve_the_same_routes(self):
+        self.assertEqual(self._step([[3, 9, 1]], begin=True), 2)
+        self.assertEqual(self._step([[9, 1, 2]]), 0)
+
+    def test_a_failed_piece_leaves_no_wrong_expert_in_the_slots(self):
+        def fail(up, down, slot_ids):
+            raise MemoryError
+
+        self._step([[3, 9, 1]])
+        with self.assertRaises(MemoryError):
+            self.slots.run_in_pieces(fail, torch.tensor([[7, 11, 5]]))
+        self.assertEqual(self._step([[3, 9, 1]]), 2)
+
+
+class TestExpertPlan(CustomTestCase):
+    def test_most_used_experts_per_byte_stay_in_vram(self):
+        use = np.array([[9, 1, 5, 0], [8, 8, 0, 7]])
+        # layer 4's experts are twice as large: 9 and 5 per byte beat its 8, 8 and 7
+        plan = choose(use, {1: 100, 4: 200}, budget=800, slots=1)
+        self.assertEqual(plan, {1: [0, 2], 4: [0]})
+        with self.assertRaises(ValueError):
+            choose(use, {1: 100, 4: 200}, budget=200, slots=1)
 
 
 if __name__ == "__main__":

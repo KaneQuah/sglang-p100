@@ -17,7 +17,7 @@ namespace gguf_iq {
 template <int TY>
 constexpr bool is_lane8() {
   return TY == 8 || TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 20 || TY == 21 || TY == 121 || TY == 22 ||
-         TY == 23 || TY == 29;
+         TY == 23 || TY == 29 || TY == 42;
 }
 
 // lane-8 decode also of raw Q6_K rows (fused block gate / up and prefill; the per-op decode
@@ -31,7 +31,7 @@ constexpr bool is_l8x() {
 template <int TY>
 constexpr int sb_bytes() {
   return TY == 14 ? 210 : TY == 12 ? 144 : TY == 8 ? 272 : TY == 20 ? 144 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 18 ? 98 : TY == 19 ? 50
-       : TY == 21 ? 110 : TY == 121 ? 112 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 29 ? 56 : 0;
+       : TY == 21 ? 110 : TY == 121 ? 112 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 29 ? 56 : TY == 42 ? 72 : 0;
 }
 
 template <int K>
@@ -79,8 +79,21 @@ __device__ __forceinline__ uint32_t iq4_lut(uint32_t q) {
 // types whose lane8_raw affine term c is always 0 (signed grids): callers skip the x sum
 template <int TY>
 __device__ __host__ constexpr bool l8_no_c() {
-  return TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 121 || TY == 22;
+  return TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 121 || TY == 22 || TY == 42;
 }
+
+// Q2_0: 8 values of 2 bits (0..3, value = d (q - 1)), one a byte of w0 (0-3) and w1 (4-7)
+__device__ __forceinline__ uint2 q2_spread(uint32_t q16) {
+  uint32_t a = q16 & 0xffu, b = q16 >> 8;
+  a |= a << 12, b |= b << 12;
+  return make_uint2((a | (a << 6)) & 0x03030303u, (b | (b << 6)) & 0x03030303u);
+}
+// |q - 1| * 16 in each byte: clear of the smallest fp16 numbers where a byte becomes one (gguf_l8_mv.cuh)
+__device__ __forceinline__ uint32_t q2_size(uint32_t q) {
+  return ((~q & 0x01010101u) << 4) | ((q & (q >> 1) & 0x01010101u) << 5);
+}
+// 0x80 in each byte with q = 0, the one negative value
+__device__ __forceinline__ uint32_t q2_sign(uint32_t q) { return (~(q | (q >> 1)) & 0x01010101u) << 7; }
 
 struct L8 {
   uint32_t w0, w1, s;
@@ -134,6 +147,14 @@ __device__ __forceinline__ L8 lane8_raw(P sb, int ib, int g) {
     r.w0 = iq4_lut((ld_u32_2(q) >> sh) & 0x0F0F0F0Fu);
     r.w1 = iq4_lut((ld_u32_2(q + 4) >> sh) & 0x0F0F0F0Fu);
     r.c = -128.f * r.f;
+  } else if constexpr (TY == 42) {  // Q2_0: blocks of 64 columns, d and 2 bits a value
+    const P b = sb + 18 * (ib >> 1);
+    const uint2 q = q2_spread(ld_u16(b + 2 + 8 * (ib & 1) + 2 * g));
+    r.w0 = q2_size(q.x);
+    r.w1 = q2_size(q.y);
+    // the sign bytes' top bits, gathered into 4 bits each
+    r.s = ((q2_sign(q.x) >> 7) * 0x01020408u >> 24) | (((q2_sign(q.y) >> 7) * 0x01020408u >> 24) << 4);
+    r.f = ld_f16(b) * 0.0625f;
   } else if constexpr (TY == 16) {  // IQ2_XXS
     const P b = sb + 2 + 8 * ib;
     const uint32_t aux = ld_u32_2(b + 4);
@@ -218,7 +239,7 @@ namespace gguf_iq {
 // runtime-typed versions (one kernel for every lane-8 type; the switch is warp-uniform)
 __host__ __device__ __forceinline__ int sb_bytes_rt(int ty) {
   return ty == 14 ? 210 : ty == 8 ? 272 : ty == 20 ? 144 : ty == 16 ? 66 : ty == 17 ? 74 : ty == 18 ? 98 : ty == 19 ? 50
-       : ty == 21 ? 110 : ty == 121 ? 112 : ty == 22 ? 82 : ty == 23 ? 136 : ty == 29 ? 56 : 0;
+       : ty == 21 ? 110 : ty == 121 ? 112 : ty == 22 ? 82 : ty == 23 ? 136 : ty == 29 ? 56 : ty == 42 ? 72 : 0;
 }
 
 __device__ __forceinline__ L8 lane8_raw_rt(int ty, const uint8_t* __restrict__ sb, int ib, int g) {

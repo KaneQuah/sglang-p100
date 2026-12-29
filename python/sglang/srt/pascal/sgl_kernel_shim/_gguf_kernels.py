@@ -19,6 +19,7 @@ import triton.language as tl
 Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL = 8, 12, 13, 14, 20
 Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K = 2, 3, 6, 7, 10, 11
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M = 16, 17, 18, 19, 21, 22, 23, 29
+Q2_0 = 42
 # Internal: Q8_0 repacked per row as [N int8 values | N/32 fp16 scales] (same
 # bytes per row as Q8_0, so row slicing still works). Contiguous int8 runs load
 # coalesced; see repack_q8_0.
@@ -35,7 +36,7 @@ QUANT_SIZES = {
     # decoded element by element in _dequant_tile (correct, not tuned)
     Q4_0: (32, 18), Q4_1: (32, 20), Q5_0: (32, 22), Q5_1: (32, 24), Q2_K: (256, 84), Q3_K: (256, 110),
     IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ3_XXS: (256, 98), IQ1_S: (256, 50), IQ3_S: (256, 110),
-    IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56),
+    IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56), Q2_0: (64, 18),
 }
 SUPPORTED = frozenset(QUANT_SIZES)
 
@@ -126,6 +127,11 @@ def _dequant_tile(w_ptr, row_base, k, mask, lut_ptr, QTYPE: tl.constexpr, NCOLS=
         byte = _u8(w_ptr + blk + 2 + (i % 16), mask)
         nib = tl.where(i < 16, byte & 15, byte >> 4)
         val = _f16(w_ptr + blk, mask) * tl.load(lut_ptr + nib, mask=mask, other=0.0)
+    elif QTYPE == 42:  # Q2_0: d f16 | qs[16], 4 values a byte, lowest first
+        blk = row_base + (k // 64) * 18
+        i = k % 64
+        q = (_u8(w_ptr + blk + 2 + i // 4, mask) >> (2 * (i % 4))) & 3
+        val = _f16(w_ptr + blk, mask) * (q - 1).to(tl.float32)
     elif QTYPE == 14:  # Q6_K: ql[128] | qh[64] | scales int8[16] | d f16
         blk = row_base + (k // 256) * 210
         i = k % 256

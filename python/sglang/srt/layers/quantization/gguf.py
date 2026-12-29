@@ -32,7 +32,13 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import (
+    gguf_types,  # noqa: F401  (adds types to gguf's tables)
+    is_cuda,
+    is_hip,
+    is_musa,
+    is_npu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -445,6 +451,15 @@ def fused_moe_gguf(
             return moe_gguf(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
             )
+    if _is_pascal_gguf() and x.shape[0] <= 128 and activation == "silu":
+        from sglang.kernels.ops.moe import gguf_l8_silu_moe as silu_moe
+
+        if silu_moe.supports(x, w1, w2, qweight_type, qweight_type2):
+            # Other widths (Qwen3.8 Flash Next: 2560 -> 640), and Q2_0 down. About 80 us a token at 320 a
+            # card; the prompt kernel below takes 8-27 ms from 65 tokens on, as it reads each expert once.
+            return silu_moe.gguf_l8_silu_moe(
+                x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
+            )
     if _is_pascal_gguf() and x.shape[0] > 64 and activation == "silu":
         from sglang.srt.pascal.moe_gguf import moe_gguf_prefill, moe_pf_supported
 
@@ -647,7 +662,11 @@ class GGUFLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         qweight_type = layer.qweight_type.weight_type
-        if not (qweight_type in UNQUANTIZED_TYPES or qweight_type in DEQUANT_TYPES):
+        if not (
+            qweight_type in UNQUANTIZED_TYPES
+            or qweight_type in DEQUANT_TYPES
+            or (qweight_type == gguf_types.Q2_0 and _is_pascal_gguf())
+        ):
             qweight_type = WeightType(qweight_type)
             raise ValueError(
                 f"Unsupported GGUF quantization type {qweight_type} in layer {layer}."
@@ -1035,6 +1054,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         if in_host_memory and slots is not None and slots.can_run_in_pieces():
             in_host_memory = False
             output = slots.run_in_pieces(run, topk_ids).to(x.dtype)
+        elif in_host_memory and w1.numel() == 0:  # split_layer: no tensor has every expert
+            raise RuntimeError(
+                f"{topk_ids.numel()} routes in a captured graph need as many "
+                "SGLANG_PASCAL_EXPERT_SLOTS (or a lower --cuda-graph-max-bs-decode)"
+            )
         else:
             output = run(w1, w2, topk_ids)
         if staged is not None:

@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 MAX_ROWS = 8  # ties the eager chain at 16 rows
 _Q8_SLICE = 512  # kQ8Slice in hc_mix_pascal.cuh
 _LOWRANK = 256
+# low rank -> widest hc * hs the Q8_0 pair is built for: Qwen4 35B, Qwen3.8 Flash Next
+_Q8_SHAPES = {256: 8192, 320: 10240}
 
 
 @cache_once
@@ -85,11 +87,16 @@ def hc_mix(
 
 
 @cache_once
-def _module_q8() -> Module:
+def _module_q8(lowrank: int) -> Module:
     return load_jit(
         "hc_mix_pascal_q8",
+        str(lowrank),
         cuda_files=["gemm/hc_mix_pascal.cuh"],
         cuda_wrappers=[("run", "hc_mix_pascal_q8_run")],
+        extra_cuda_cflags=[
+            f"-DHC_LOWRANK={lowrank}",
+            f"-DHC_MAX_K={_Q8_SHAPES[lowrank]}",
+        ],
     )
 
 
@@ -112,15 +119,16 @@ def dequantize_q8(q: torch.Tensor, d: torch.Tensor, dtype=torch.float16) -> torc
 
 def q8_weights_ok(down: torch.Tensor, up: torch.Tensor, hc: int, hs: int) -> bool:
     k = hc * hs
+    lowrank = down.shape[0]
     return (
         down.is_cuda
         and down.dtype == torch.float16
         and up.dtype == torch.float16
-        and down.shape == (_LOWRANK, k)
-        and up.shape == (k, _LOWRANK)
+        and down.shape == (lowrank, k)
+        and up.shape == (k, lowrank)
         and hc <= 4
         and k % _Q8_SLICE == 0
-        and k <= 8192
+        and k <= _Q8_SHAPES.get(lowrank, 0)
         and hs % 32 == 0
     )
 
@@ -153,13 +161,14 @@ def hc_mix_q8(
     hs: int,
 ) -> torch.Tensor:
     m, k = normed.shape
+    lowrank = down_q.shape[0]
     cols = 1 << (m - 1).bit_length()
     dev = normed.device
-    part = torch.empty((k // _Q8_SLICE, m, _LOWRANK), dtype=torch.float32, device=dev)
-    d = torch.empty((cols, _LOWRANK), dtype=torch.float32, device=dev)
+    part = torch.empty((k // _Q8_SLICE, m, lowrank), dtype=torch.float32, device=dev)
+    d = torch.empty((cols, lowrank), dtype=torch.float32, device=dev)
     out = torch.empty((m, hs), dtype=normed.dtype, device=dev)
     # the down kernel prefetches the up weights into L2
-    _module_q8().run(normed, down_q, down_d, up_q, up_d, part, d, _tickets(dev), out, hc, 1)
+    _module_q8(lowrank).run(normed, down_q, down_d, up_q, up_d, part, d, _tickets(dev), out, hc, 1)
     return out
 
 
@@ -200,8 +209,8 @@ def fused_grid(device: torch.device, hc: int) -> int:
     return g
 
 
-def fused_ok(hc: int, hs: int, device: torch.device) -> bool:
-    if hs != FUSED_H or not 1 <= hc <= 4:
+def fused_ok(hc: int, hs: int, lowrank: int, device: torch.device) -> bool:
+    if hs != FUSED_H or lowrank != _LOWRANK or not 1 <= hc <= 4:
         return False
     g = fused_grid(device, hc)
     rows_per_cta = -(-(256 + hc) // (g // hc))

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 MAX_TOKENS = int(os.environ.get("SGLANG_PASCAL_MOE_MAX_TOKENS", "64"))
 _TYPES = {12: 144, 13: 176, 14: 210, 8: 272, 20: 144, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 121: 112, 22: 82, 23: 136, 29: 56}
+_DOWN_TYPES = _TYPES | {42: 72}  # Q2_0 is read as a down projection only
+_SPLIT_BLOCK = {8: 32, 20: 32, 42: 64}  # types whose rows may end inside 256 columns: their block
 Q6R = 114  # Q6_K down rows repacked for 16-byte loads (repack_q6k_down)
 Q6R_ROW = 432  # 2 super-blocks a row (expert I = 512 on this rank)
 Q6R_ROW1 = 224  # 1 super-block a row (experts split across 2 ranks: I = 256)
@@ -329,20 +331,20 @@ def moe_pf_supported(x, w1, w2, qtype1: int, qtype2: int) -> bool:
     if qtype1 not in _TYPES:
         return False
     t2 = _type2(w2, qtype2)
-    if t2 not in _TYPES and t2 != Q6R or t2 == 14:
+    if t2 not in _DOWN_TYPES and t2 != Q6R or t2 == 14:
         return False
     K, I2, N = x.shape[1], w1.shape[1], w2.shape[1]
     I = I2 // 2
     return (
         K % 256 == 0
-        and I % 256 == 0
+        and I > 0 and I % _SPLIT_BLOCK.get(t2, 256) == 0
         and N == K
         and N % 256 == 0
         and (t2 != Q6R or I in (256, 512))
         and w1.is_contiguous()
         and w2.is_contiguous()
         and w1.shape[2] == K // 256 * _TYPES[qtype1]
-        and w2.shape[2] == (q6r_row_bytes(I // 256) if t2 == Q6R else I // 256 * _TYPES[t2])
+        and w2.shape[2] == (q6r_row_bytes(I // 256) if t2 == Q6R else I * _DOWN_TYPES[t2] // 256)
         and w1.shape[0] == w2.shape[0]
     )
 

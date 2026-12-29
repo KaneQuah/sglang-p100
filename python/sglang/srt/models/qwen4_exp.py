@@ -1365,6 +1365,7 @@ def _gather_gguf_rows_from_host_any_kernel(
     tp_vocab_start,
     tp_vocab_end,
     EMBED_DIM: tl.constexpr,
+    TILE: tl.constexpr,
     QTYPE: tl.constexpr,
 ):
     """Any GGUF block format the Pascal shim decodes (K-quants, legacy, IQ)."""
@@ -1373,7 +1374,8 @@ def _gather_gguf_rows_from_host_any_kernel(
     in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0).to(tl.int64)
     table = table_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
-    d = tl.arange(0, EMBED_DIM)
+    # tl.arange needs a power of two; rows may be narrower (160-wide n-gram rows).
+    d = tl.arange(0, TILE)
     m = in_range & (d < EMBED_DIM)
     if QTYPE == 30 or QTYPE == 1:  # BF16 / F16 rows
         p = table + local_idx * row_bytes + 2 * d
@@ -1385,7 +1387,7 @@ def _gather_gguf_rows_from_host_any_kernel(
     else:
         vals = _pascal_dequant_tile(table, local_idx * row_bytes, d, m, lut_ptr, QTYPE)
     vals = tl.where(in_range, vals, 0.0)
-    tl.store(output_ptr + row_id.to(tl.int64) * EMBED_DIM + d, vals.to(tl.float16))
+    tl.store(output_ptr + row_id.to(tl.int64) * EMBED_DIM + d, vals.to(tl.float16), mask=d < EMBED_DIM)
 
 
 class Qwen4ExpGGUFHostEmbedding(nn.Module):
@@ -1505,6 +1507,7 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
                 0,
                 rows.shape[0],
                 EMBED_DIM=self.embedding_dim,
+                TILE=triton.next_power_of_2(self.embedding_dim),
                 QTYPE=self.table_type,
             )
         elif flat_ids.numel() and self.table_type not in _GGUF_HOST_ROW_BYTES:
@@ -1517,6 +1520,7 @@ class Qwen4ExpGGUFHostEmbedding(nn.Module):
                 self.shard_indices.org_vocab_start_index,
                 self.shard_indices.org_vocab_end_index,
                 EMBED_DIM=self.embedding_dim,
+                TILE=triton.next_power_of_2(self.embedding_dim),
                 QTYPE=self.table_type,
             )
         elif flat_ids.numel():

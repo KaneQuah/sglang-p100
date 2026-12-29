@@ -232,7 +232,8 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
   int wrow;
   if constexpr (MODE == 0) {
     const int j0 = blockIdx.y * 128;
-    wrow = tid < 128 ? j0 + tid : I + j0 + tid - 128;
+    const int j = min(j0 + (tid & 127), I - 1);  // I may end inside the last block
+    wrow = tid < 128 ? j : I + j;
   } else {
     wrow = blockIdx.y * BN + tid;
   }
@@ -347,6 +348,7 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(
     const int p = p0 + m;
     OT* o = out + (long)p * ldo;
     if constexpr (MODE == 0) {
+      if ((int)blockIdx.y * 128 + tx * 4 >= I) break;
       float r[4];
 #pragma unroll
       for (int c = 0; c < 4; ++c) {

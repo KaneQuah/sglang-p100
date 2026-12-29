@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 namespace sglang {
 namespace gguf_l8_mv {
@@ -179,6 +180,54 @@ __device__ __forceinline__ void l8_stage_half(StagedX s, const __half* __restric
   __syncthreads();
 }
 
+// A gated expert's down projection stages silu(gate) * up from gu [2 K]: gate, then up, fp32. K <= 8 blockDim.x.
+__device__ __forceinline__ void l8_stage_gated(StagedX s, const float* __restrict__ gu, int K) {
+  const int n = K / 8, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, c = threadIdx.x;
+  float h[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float top = 0.f;
+  if (c < n) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const float4 g = *reinterpret_cast<const float4*>(gu + 8 * c + 4 * i);
+      const float4 u = *reinterpret_cast<const float4*>(gu + K + 8 * c + 4 * i);
+      h[4 * i] = g.x / (1.f + __expf(-g.x)) * u.x;
+      h[4 * i + 1] = g.y / (1.f + __expf(-g.y)) * u.y;
+      h[4 * i + 2] = g.z / (1.f + __expf(-g.z)) * u.z;
+      h[4 * i + 3] = g.w / (1.f + __expf(-g.w)) * u.w;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      top = fmaxf(top, fabsf(h[i]));
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+  if (lane == 0) s.tops[warp] = top;
+  __syncthreads();
+  top = 0.f;
+#pragma unroll
+  for (int w = 0; w < kWarps; ++w)
+    top = fmaxf(top, s.tops[w]);
+  // 2^k with top * 2^k in [2^14, 2^15), as l8_stage_half
+  const int k = min(14 - ((__float_as_int(top) >> 23) - 127), 28);
+  const float up = __int_as_float((k + 127) << 23);
+  if (c < n) {
+    uint4 v;
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float a = h[2 * i] * up, b = h[2 * i + 1] * up;
+      const __half2 ab = __floats2half2_rn(a, b);
+      (&v.x)[i] = *reinterpret_cast<const uint32_t*>(&ab);
+      sum += a + b;
+    }
+    s.v[c] = v;
+    s.sum8[c] = sum * __int_as_float((127 - 24) << 23);
+  }
+  if (c == 0) s.unit[0] = __int_as_float((24 - k + 127) << 23);
+  __syncthreads();
+}
+
 // PRMT with all four bits of each selector: __byte_perm masks the top one, which repeats the chosen byte's sign.
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
   uint32_t r;
@@ -223,6 +272,16 @@ __device__ __forceinline__ L8Half lane8_half(P sb, int lane) {
       r.w[i] = as_half2(__byte_perm(v, s, 0x6240));
       r.w[2 + i] = as_half2(__byte_perm(v, s, 0x7351));
     }
+  } else if constexpr (TY == 42) {  // Q2_0: the sign is at hand as a bit of each byte
+    const P b = sb + 18 * (ib >> 1);
+    const uint2 q = q2_spread(ld_u16(b + 2 + 8 * (ib & 1) + 2 * g));
+    r.f = ld_f16(b) * 0.0625f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint32_t v = q2_size(i ? q.y : q.x), s = q2_sign(i ? q.y : q.x);
+      r.w[2 * i] = as_half2(__byte_perm(v, s, 0x5140));
+      r.w[2 * i + 1] = as_half2(__byte_perm(v, s, 0x7362));
+    }
   } else {
     const L8 q = lane8_raw<TY>(sb, ib, g);
     r.f = q.f;
@@ -248,10 +307,10 @@ __device__ __forceinline__ L8Half lane8_half(P sb, int lane) {
   return r;
 }
 
-// This lane's part of a row's dot with each staged x.
+// This lane's part of a row's dot with each staged x. K % 32 == 0: a last part of a super-block goes to its first lanes.
 template <int TY, int MT, typename P>
 __device__ __forceinline__ void l8_row_half(P row, const StagedX& x, int K, int lane, float (&acc)[MT]) {
-  const int n = K / 8, nsb = K / 256;
+  const int n = K / 8, nsb = (K + 224 - 32 * (lane >> 2)) / 256;
 #pragma unroll
   for (int m = 0; m < MT; ++m)
     acc[m] = 0.f;
@@ -407,11 +466,12 @@ __device__ __forceinline__ void put(float* y, float v, float weight) {
 }
 
 // Route p sends x[p / per_x] through expert ids[p]: y[p, r] = put(x . W[ids[p], r]); a negative id gives zeros.
-// fp16 y: the squared ReLU of the up projection. fp32 y: the down projection times the route's weight.
+// fp16 y: the squared ReLU of the up projection. fp32 y: the projection times the route's weight, or as it is
+// without weights. fp32 x: a gated expert's [per_x = 1, 2 K] gate and up values, multiplied while they are staged.
 // grid (blocks a route, routes).
-template <int TY, typename Y>
+template <int TY, typename Y, typename X = __half>
 __global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(
-    const __half* __restrict__ x,
+    const X* __restrict__ x,
     const uint8_t* __restrict__ w,
     const int32_t* __restrict__ ids,
     const float* __restrict__ weights,
@@ -424,7 +484,7 @@ __global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(
     float clamp) {
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, stride = gridDim.x * kWarps;
-  const int p = blockIdx.y, e = ids[p], bytes = K / 256 * gguf_iq::sb_bytes<TY>();
+  const int p = blockIdx.y, e = ids[p], bytes = K / 32 * gguf_iq::sb_bytes<TY>() / 8;
   int r = blockIdx.x * kWarps + warp;
   Y* out = y + (int64_t)p * N;
   if (e < 0) {
@@ -437,7 +497,10 @@ __global__ void __launch_bounds__(kWarps * 32) l8_routed_mv_kernel(
   RowFetch next;
   if (r < N) next.load(we + r * rb, bytes, lane);
   const StagedX xs = staged_x(smem + kWarps * row_smem, 1, K);
-  l8_stage_half<1>(xs, x + (int64_t)(p / per_x) * K, 1, K, K);
+  if constexpr (std::is_same_v<X, float>)
+    l8_stage_gated(xs, x + (int64_t)p * 2 * K, K);
+  else
+    l8_stage_half<1>(xs, x + (int64_t)(p / per_x) * K, 1, K, K);
   while (r < N) {
     const gguf_iq::SmemRow row = next.store(smem + warp * row_smem, lane);
     const int at = r;
@@ -531,6 +594,88 @@ void gguf_l8_relu2_moe_run(
   launch(
       l8_routed_mv_kernel<TY2, float>,
       (const __half*)upp,
+      w2,
+      static_cast<const float*>(weights.data_ptr()),
+      dnp,
+      1,
+      h,
+      i,
+      (int64_t)B2.unwrap());
+  route_sum_kernel<<<dim3((h + 127) / 128, (int)T.unwrap()), 128, 0, st>>>(
+      dnp, static_cast<__half*>(out.data_ptr()), top_k, h);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+/// Gated SiLU experts of top_k routes a token: x [T, H] fp16, w1 [E, 2 I, bytes] of type TY1 (gate rows, then up
+/// rows), w2 [E, H, bytes] of type TY2, ids and weights [T, top_k], out [T, H] fp16. H % 256 == 0; I may end inside a
+/// super-block where TY2's blocks allow it. up [T * top_k, 2 I] and down [T * top_k, H] fp32 are scratch.
+template <int TY1, int TY2>
+void gguf_l8_silu_moe_run(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView w1,
+    tvm::ffi::TensorView w2,
+    tvm::ffi::TensorView ids,
+    tvm::ffi::TensorView weights,
+    tvm::ffi::TensorView up,
+    tvm::ffi::TensorView down,
+    tvm::ffi::TensorView out,
+    int64_t blocks) {
+  using namespace host;
+  using namespace gguf_l8_mv;
+  auto device = SymbolicDevice{};
+  auto T = SymbolicSize{"tokens"}, H = SymbolicSize{"hidden"}, I2 = SymbolicSize{"gate and up rows"};
+  auto E = SymbolicSize{"experts"}, R = SymbolicSize{"top_k"}, P = SymbolicSize{"routes"};
+  auto B1 = SymbolicSize{"up row bytes"}, B2 = SymbolicSize{"down row bytes"};
+  TensorMatcher({T, H}).with_dtype<fp16_t>().template with_device<kDLGPU>(device).ensure_alignment(8).verify(x).verify(
+      out);
+  TensorMatcher({E, I2, B1}).with_dtype<uint8_t>().verify(w1);  // may be host memory mapped for the GPU
+  TensorMatcher({E, H, B2}).with_dtype<uint8_t>().verify(w2);
+  TensorMatcher({T, R}).with_dtype<int32_t>().with_device(device).verify(ids);
+  TensorMatcher({T, R}).with_dtype<fp32_t>().with_device(device).verify(weights);
+  TensorMatcher({P, I2}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(up);
+  TensorMatcher({P, H}).with_dtype<fp32_t>().with_device(device).verify(down);
+  const int h = (int)H.unwrap(), i = (int)I2.unwrap() / 2, top_k = (int)R.unwrap(), routes = (int)P.unwrap();
+  const int block2 = TY2 == 42 ? 64 : TY2 == 20 ? 32 : 256;
+  CHECK_HOST(routes == T.unwrap() * top_k && I2.unwrap() == 2 * i && h % 256 == 0 && i % block2 == 0 && i <= 2048)
+      << "gguf_l8_silu_moe: shapes";
+  CHECK_HOST(
+      B1.unwrap() == h / 256 * gguf_iq::sb_bytes<TY1>() && B2.unwrap() == i / 32 * gguf_iq::sb_bytes<TY2>() / 8)
+      << "gguf_l8_silu_moe: row bytes";
+  if (routes == 0) return;
+  const auto st = LaunchKernel::resolve_device(device.unwrap());
+  const auto* idp = static_cast<const int32_t*>(ids.data_ptr());
+  auto* upp = static_cast<float*>(up.data_ptr());
+  auto* dnp = static_cast<float*>(down.data_ptr());
+  const auto launch = [&](auto kernel,
+                          const auto* in,
+                          const tvm::ffi::TensorView& w,
+                          const float* wts,
+                          float* y,
+                          int per_x,
+                          int n,
+                          int k,
+                          int64_t rb) {
+    const int row_smem = (int)(rb + 15) / 16 * 16 + 16;
+    const size_t smem = (size_t)kWarps * row_smem + staged_x_bytes(1, k);
+    CHECK_HOST(row_smem <= 512 * kRowLoads && smem <= 48 * 1024) << "gguf_l8_silu_moe: rows too long";
+    const int g = (int)std::max<int64_t>(1, std::min<int64_t>(blocks / routes, (n + kWarps - 1) / kWarps));
+    kernel<<<dim3(g, routes), kWarps * 32, smem, st>>>(
+        in, static_cast<const uint8_t*>(w.data_ptr()), idp, wts, y, per_x, n, k, rb, row_smem, 1.f);
+    CHECK_CUDA(cudaGetLastError());
+  };
+  launch(
+      l8_routed_mv_kernel<TY1, float>,
+      static_cast<const __half*>(x.data_ptr()),
+      w1,
+      (const float*)nullptr,
+      upp,
+      top_k,
+      2 * i,
+      h,
+      (int64_t)B1.unwrap());
+  launch(
+      l8_routed_mv_kernel<TY2, float, float>,
+      (const float*)upp,
       w2,
       static_cast<const float*>(weights.data_ptr()),
       dnp,

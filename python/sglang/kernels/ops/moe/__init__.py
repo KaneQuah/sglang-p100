@@ -34,6 +34,7 @@ del _ep_op
 
 _register_op("moe.moe_finalize_gate_add", KernelBackend.TRITON, capabilities=CUDA_ONLY)
 _register_op("moe.gguf_l8_relu2_moe", KernelBackend.JIT, capabilities=CUDA_ONLY)
+_register_op("moe.gguf_l8_silu_moe", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op("moe.gguf_relu2_moe_prefill", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op(
     "moe.situ_moe",
