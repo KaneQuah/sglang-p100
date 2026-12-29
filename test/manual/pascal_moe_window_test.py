@@ -80,6 +80,24 @@ def run_block(x, plan):
     return torch.cat([moe_block.run(part.contiguous(), *a) for part in x.split(4)])
 
 
+def stream_rows(x, plan, rows, want, il, failed):
+    """The streamed kernel: error, padding, and the same bits every time, also after other window sizes."""
+    if not moe_window.stream_takes(1, plan, x.device):
+        return ""
+    got = moe_window.run_stream(x, plan)
+    e, win, block = err(got, want), err(moe_window.run(x, plan), want), err(run_block(x, plan), want)
+    bad = not (e < MAX_ERROR and e < MAX_VS_BLOCK * max(block, win))
+    for n in (1, 3, 8, 2, 5):  # the launches share a list and a buffer of two halves
+        moe_window.run_stream(x[:1].expand(n, -1).contiguous(), plan)
+        bad |= not torch.equal(moe_window.run_stream(x, plan), got)
+    for n in range(rows):
+        part = moe_window.run_stream(x, plan, torch.tensor([n], dtype=torch.int32, device=d))
+        bad |= bool(part[n:].any()) or not torch.equal(part[:n], got[:n])
+    if bad:
+        failed.append((il, rows, e, block))
+    return f"; stream error {e:.1e}, {per_call(lambda: moe_window.run_stream(x, plan)):4.0f} us" + (" FAILED" if bad else "")
+
+
 def main():
     tensors, failed = {t.name: t for t in gguf.GGUFReader(sys.argv[1]).tensors}, []
     for il in [int(a) for a in sys.argv[2:] if a.isdigit()] or [5]:
@@ -94,6 +112,8 @@ def main():
             e, block = err(got, want), err(run_block(x, plan), want)
             note = f"{rows:2d} rows, {len(ids.unique()):3d} experts: window error {e:.1e}, {per_call(lambda: moe_window.run(x, plan)):4.0f} us"
             note += f"; block error {block:.1e}, {per_call(lambda: run_block(x, plan)):4.0f} us"
+            if rows <= 8:
+                note += stream_rows(x, plan, rows, want, il, failed)
             print(note, flush=True)
             if not (e < MAX_ERROR and e < MAX_VS_BLOCK * block):
                 failed.append((il, rows, e, block))
