@@ -113,9 +113,6 @@ class NemoChonkForConditionalGeneration(nn.Module):
     def get_input_embeddings(self) -> nn.Module:
         return self.language_model.get_input_embeddings()
 
-    def get_embed_and_head(self) -> tuple[None, None]:
-        return self.language_model.get_embed_and_head()
-
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 

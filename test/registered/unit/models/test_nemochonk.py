@@ -25,15 +25,11 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.configs.nemochonk import (  # noqa: E402
-    NemoChonkConfig,
-    mtp_draft_config,
-)
+from sglang.srt.configs.nemochonk import NemoChonkConfig  # noqa: E402
 from sglang.srt.hf_transformers.gguf_native import (  # noqa: E402
     _PRE_TOKENIZER_REGEX,
     build_gguf_tokenizer,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor  # noqa: E402
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa: E402
 from sglang.srt.layers.quantization.gguf import GGUFConfig  # noqa: E402
 from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
@@ -45,10 +41,7 @@ from sglang.srt.model_loader.gguf_name_maps import (  # noqa: E402
 from sglang.srt.model_loader.weight_utils import (  # noqa: E402
     gguf_quant_weights_iterator,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models.nemochonk import NemoChonkForCausalLM  # noqa: E402
-from sglang.srt.models.nemochonk_mtp import NemoChonkForCausalLMMTP  # noqa: E402
-from sglang.srt.pascal.moe_gguf import repack_mxfp4  # noqa: E402
 from sglang.srt.runtime_context import get_flags, get_parallel  # noqa: E402
 
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
@@ -70,8 +63,7 @@ def _write_gguf(path: Path) -> None:
     writer = gguf.GGUFWriter(str(path), "nemochonk")
     prefix = "nemochonk."
     for key, value in {
-        "block_count": len(KV_HEADS) + 1,
-        "nextn_predict_layers": 1,
+        "block_count": len(KV_HEADS),
         "context_length": 4096,
         "embedding_length": HIDDEN,
         "attention.head_count": HEADS,
@@ -96,9 +88,9 @@ def _write_gguf(path: Path) -> None:
     writer.add_float32(prefix + "expert_weights_scale", SCALE)
     writer.add_bool(prefix + "expert_weights_norm", True)
     writer.add_string(prefix + "router_bias_space", "score")
-    writer.add_array(prefix + "attention.head_count_kv", KV_HEADS + [1])
-    writer.add_array(prefix + "feed_forward_length", DENSE_FF + [0])
-    writer.add_array(prefix + "expert_feed_forward_length", EXPERT_FF + [FF])
+    writer.add_array(prefix + "attention.head_count_kv", KV_HEADS)
+    writer.add_array(prefix + "feed_forward_length", DENSE_FF)
+    writer.add_array(prefix + "expert_feed_forward_length", EXPERT_FF)
     writer.add_token_list([f"t{i}" for i in range(VOCAB)])
 
     def matrix(name, *shape, dtype=np.float16):
@@ -117,15 +109,10 @@ def _write_gguf(path: Path) -> None:
     vector("output_norm.weight", HIDDEN)
     matrix("output.weight", VOCAB, HIDDEN)
     vector("hc_head_read.weight", 3)
-    # The last block is the draft's: attention, the MoE and a plain residual.
-    blocks = zip(KV_HEADS + [1], DENSE_FF + [0], EXPERT_FF + [FF])
-    for i, (kv, dense, expert) in enumerate(blocks):
+    for i, (kv, dense, expert) in enumerate(zip(KV_HEADS, DENSE_FF, EXPERT_FF)):
         blk = f"blk.{i}."
-        trunk = i < len(KV_HEADS)
 
-        def residual(kind, trunk=trunk):
-            if not trunk:
-                return
+        def residual(kind):
             vector(f"{blk}hc_{kind}_read.weight", 3)
             vector(f"{blk}hc_{kind}_write.weight", 3)
             mix = np.diag(rng.uniform(0.5, 1.0, 3)).astype(np.float32)
@@ -167,8 +154,7 @@ def _write_gguf(path: Path) -> None:
             matrix(blk + "ffn_down.weight", HIDDEN, FF)
         if expert:
             vector(blk + "ffn_pre_exp_norm.weight", HIDDEN)
-            if trunk:
-                vector(blk + "hc_moe_read.weight", 3)
+            vector(blk + "hc_moe_read.weight", 3)
             matrix(blk + "ffn_gate_inp.weight", EXPERTS, HIDDEN, dtype=np.float32)
             vector(blk + "exp_probs_b.bias", EXPERTS, low=-0.4, high=0.4)
             matrix(blk + "ffn_latent_down.weight", LATENT, HIDDEN)
@@ -178,10 +164,8 @@ def _write_gguf(path: Path) -> None:
             matrix(blk + "ffn_down_exps.weight", EXPERTS, LATENT, FF)
             matrix(blk + "ffn_up_shexp.weight", FF, HIDDEN)
             matrix(blk + "ffn_down_shexp.weight", HIDDEN, FF)
-    nextn = f"blk.{len(KV_HEADS)}.nextn."
-    matrix(nextn + "eh_proj.weight", HIDDEN, 2 * HIDDEN)
-    for name in ("enorm", "hnorm", "shared_head_norm"):
-        vector(nextn + name + ".weight", HIDDEN)
+    # A draft block the loader has to skip.
+    matrix(f"blk.{len(KV_HEADS)}.nextn.eh_proj.weight", HIDDEN, 2 * HIDDEN)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -308,18 +292,6 @@ class _Reference:
         )
         return x @ self.tensors["output.weight"].T
 
-    def draft(self, input_ids, hidden):
-        def w(name):
-            return self.tensors[f"blk.{len(KV_HEADS)}.{name}"]
-
-        e = _rms(self.tensors["token_embd.weight"][input_ids], w("nextn.enorm.weight"))
-        h = _rms(hidden, w("nextn.hnorm.weight"))
-        x = torch.cat([e, h], dim=1) @ w("nextn.eh_proj.weight").T
-        residual = x + self._mqa(w, _rms(x, w("attn_norm.weight")))
-        routed = _rms(x, w("ffn_pre_exp_norm.weight"))
-        out = residual + self._moe(w, _rms(residual, w("ffn_norm.weight")), routed)
-        return _rms(out, w("nextn.shared_head_norm.weight"))
-
 
 # ---------------------------------------------------------------------------
 # Stand-ins for the GPU attention backends
@@ -363,9 +335,7 @@ class _TinyFile(CustomTestCase):
         cls.config = NemoChonkConfig.from_gguf(str(cls.path))
 
     @contextmanager
-    def _loaded(self, tp_size=1, tp_rank=0, dtype=torch.float32, draft=False):
-        config = mtp_draft_config(self.config) if draft else self.config
-        model_class = NemoChonkForCausalLMMTP if draft else NemoChonkForCausalLM
+    def _loaded(self, tp_size=1, tp_rank=0, dtype=torch.float32):
         group = SimpleNamespace(
             world_size=tp_size, rank_in_group=tp_rank, cpu_group=None
         )
@@ -381,11 +351,11 @@ class _TinyFile(CustomTestCase):
         ):
             torch.set_default_dtype(dtype)
             try:
-                model = model_class(config, GGUFConfig())
-                name_map = GGUF_HF_NAME_MAP_BUILDERS["nemochonk"](config)
+                model = NemoChonkForCausalLM(self.config, GGUFConfig())
+                name_map = GGUF_HF_NAME_MAP_BUILDERS["nemochonk"](self.config)
                 weights = gguf_quant_weights_iterator(str(self.path), name_map)
                 transform = GGUF_WEIGHT_TRANSFORMS["nemochonk"]
-                model.load_weights(transform(config, weights))
+                model.load_weights(transform(self.config, weights))
             finally:
                 torch.set_default_dtype(previous)
             for module in model.modules():
@@ -416,46 +386,6 @@ class TestAgainstReference(_TinyFile):
         # The reference's routing and streams move the logits by far more than
         # the tolerance, so an ignored tensor cannot pass.
         self.assertGreater(expected.std().item(), 0.2)
-
-
-class TestDraft(_TinyFile):
-    def test_matches_llama_cpp_graph(self):
-        input_ids = torch.tensor([3, 1, 4, 1, 5, 9, 2])
-        # As large as the target's normalized output
-        hidden = torch.randn(len(input_ids), HIDDEN, generator=torch.manual_seed(1))
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-            contains_mm_inputs=lambda: False,
-            spec_info=SimpleNamespace(hidden_states=hidden.half()),
-        )
-        with (
-            self._loaded(dtype=torch.float16) as target,
-            self._loaded(dtype=torch.float16, draft=True) as draft,
-            patch.object(RadixAttention, "forward", _dense_attention),
-            patch.object(LogitsProcessor, "forward", lambda self, ids, x, *_: x),
-        ):
-            draft.set_embed_and_head(*target.get_embed_and_head())
-            draft.set_embed_module_from_target(target.model.embed_tokens)
-            draft.set_lm_head_from_target(target.lm_head)
-            out = draft(input_ids, None, batch).float()
-        expected = _Reference(self.path).draft(input_ids, hidden)
-        torch.testing.assert_close(out, expected, rtol=0.02, atol=0.02)
-        self.assertGreater(expected.std().item(), 0.2)
-
-    def test_mxfp4_repack_keeps_the_values(self):
-        rng = np.random.default_rng(3)
-        blocks = rng.integers(0, 256, (2, 3, 16, 17), dtype=np.uint8)
-        blocks[..., 0] = rng.integers(110, 135, blocks.shape[:-1])
-        rows = torch.from_numpy(blocks.reshape(2, 3, -1))
-        repacked = repack_mxfp4(rows).view(2, 3, 2, 136)
-        # As lane8_raw<139> reads it: exponents first, then each block's nibbles
-        nibbles = repacked[..., 8:].reshape(2, 3, 2, 8, 16)
-        nibbles = torch.cat([nibbles & 15, nibbles >> 4], dim=-1).long()
-        halves = torch.tensor([0, 1, 2, 3, 4, 6, 8, 12]).float()
-        values = torch.where(nibbles < 8, 1.0, -1.0) * halves[nibbles % 8]
-        got = values * torch.exp2(repacked[..., :8, None].float() - 128)
-        want = gguf.dequantize(blocks.reshape(6, -1), gguf.GGMLQuantizationType.MXFP4)
-        np.testing.assert_array_equal(got.reshape(6, -1).numpy(), want)
 
 
 class TestTensorParallelShards(_TinyFile):

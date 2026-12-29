@@ -1624,14 +1624,6 @@ class ModelConfig:
             self.hf_text_config = get_hf_text_config(self.hf_config)
             self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
 
-        if is_draft_model and self.hf_config.architectures[0] in (
-            "NemoChonkForCausalLM",
-            "NemoChonkForConditionalGeneration",
-        ):
-            from sglang.srt.configs.nemochonk import mtp_draft_config
-
-            self.hf_config = self.hf_text_config = mtp_draft_config(self.hf_config)
-
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "NemotronH_Omni_Reasoning_V3"

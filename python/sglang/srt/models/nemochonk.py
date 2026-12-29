@@ -356,7 +356,7 @@ class NemoChonkIndexer(nn.Module):
 
 
 class NemoChonkAttention(nn.Module):
-    """MQA without position embeddings, over the keys the indexer picks if ``sparse``."""
+    """Sparse MQA without position embeddings."""
 
     def __init__(
         self,
@@ -364,7 +364,6 @@ class NemoChonkAttention(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
-        sparse: bool = True,
     ):
         super().__init__()
         head_dim = config.head_dim
@@ -400,11 +399,9 @@ class NemoChonkAttention(nn.Module):
             parallel_group="attn_tp",
             prefix=add_prefix("o_proj", prefix),
         )
-        self.indexer = None
-        if sparse:
-            self.indexer = NemoChonkIndexer(
-                config, quant_config, prefix=add_prefix("indexer", prefix)
-            )
+        self.indexer = NemoChonkIndexer(
+            config, quant_config, prefix=add_prefix("indexer", prefix)
+        )
         self.attn = RadixAttention(
             config.num_attention_heads // get_parallel().attn_tp_size,
             head_dim,
@@ -413,23 +410,21 @@ class NemoChonkAttention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
         )
-        keys, self.key_sizes = [self.k_proj, self.v_proj], [head_dim, head_dim]
-        if sparse:
-            keys.append(self.indexer.k_proj)
-            self.key_sizes.append(self.indexer.head_dim)
-        self.keys = merged_steps.LinearGroup(*keys)
+        self.keys = merged_steps.LinearGroup(
+            self.k_proj, self.v_proj, self.indexer.k_proj
+        )
+        self.key_sizes = [head_dim, head_dim, self.indexer.head_dim]
 
     def forward(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         q = self.q_proj(x)[0]
         merged = self.keys(x)
         if merged is not None:
-            k, v, *index_k = (
+            k, v, index_k = (
                 part.contiguous() for part in merged.split(self.key_sizes, dim=1)
             )
         else:
-            k, v, index_k = self.k_proj(x)[0], self.v_proj(x)[0], []
-        index = self.indexer(x, *index_k) if self.indexer is not None else {}
-        out = self.attn(q, k, v, forward_batch, **index)
+            k, v, index_k = self.k_proj(x)[0], self.v_proj(x)[0], None
+        out = self.attn(q, k, v, forward_batch, **self.indexer(x, index_k))
         return self.o_proj(out)[0]
 
 
@@ -728,50 +723,6 @@ _EXPERT_WEIGHT = re.compile(
 _EXPERT_PARAMS = {"up": ("w13", "w1"), "down": ("w2", "w2")}
 
 
-def load_nemochonk_weights(
-    model: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
-) -> None:
-    """Every parameter of ``model`` must be among ``weights``, by its name."""
-    params = dict(model.named_parameters())
-    row_blocks = {
-        f"{prefix}.{name}": blocks
-        for prefix, module in model.named_modules()
-        if isinstance(module, NemoChonkGDPMixer)
-        for name, blocks in module.row_blocks.items()
-    }
-    loaded = set()
-    for name, weight in weights:
-        expert = _EXPERT_WEIGHT.fullmatch(name)
-        if expert:
-            param_name, shard_id = _EXPERT_PARAMS[expert["proj"]]
-            name = f"{expert['experts']}.{param_name}_{expert['kind']}"
-            params[name].weight_loader(
-                params[name],
-                weight,
-                name,
-                shard_id=shard_id,
-                expert_id=int(expert["id"]),
-            )
-        else:
-            param = params[name]
-            if name in row_blocks:
-                weight = _shard_head_rows(name, weight, row_blocks[name])
-            loader = getattr(param, "weight_loader", default_weight_loader)
-            loader(param, weight)
-        loaded.add(name)
-    missing = sorted(set(params) - loaded)
-    if missing:
-        raise ValueError(
-            f"The GGUF lacks {len(missing)} NemoChonk weights, e.g. {missing[:8]}"
-        )
-
-
-def check_serving_layout(quant_config: Optional[QuantizationConfig]) -> None:
-    if quant_config is None or quant_config.get_name() != "gguf":
-        raise ValueError("NemoChonk is served from a GGUF (--quantization gguf).")
-    _check_parallel_layout()
-
-
 class NemoChonkForCausalLM(nn.Module):
     def __init__(
         self,
@@ -780,7 +731,9 @@ class NemoChonkForCausalLM(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        check_serving_layout(quant_config)
+        if quant_config is None or quant_config.get_name() != "gguf":
+            raise ValueError("NemoChonk is served from a GGUF (--quantization gguf).")
+        _check_parallel_layout()
         self.config = config
         self.quant_config = quant_config
         self.model = NemoChonkModel(
@@ -797,10 +750,6 @@ class NemoChonkForCausalLM(nn.Module):
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens
 
-    def get_embed_and_head(self) -> tuple[None, None]:
-        # An MTP draft takes both modules: the head is quantized, the table may be in RAM.
-        return None, None
-
     @torch.no_grad()
     def forward(
         self,
@@ -816,7 +765,38 @@ class NemoChonkForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
-        load_nemochonk_weights(self, weights)
+        params = dict(self.named_parameters())
+        row_blocks = {
+            f"{prefix}.{name}": blocks
+            for prefix, module in self.named_modules()
+            if isinstance(module, NemoChonkGDPMixer)
+            for name, blocks in module.row_blocks.items()
+        }
+        loaded = set()
+        for name, weight in weights:
+            expert = _EXPERT_WEIGHT.fullmatch(name)
+            if expert:
+                param_name, shard_id = _EXPERT_PARAMS[expert["proj"]]
+                name = f"{expert['experts']}.{param_name}_{expert['kind']}"
+                params[name].weight_loader(
+                    params[name],
+                    weight,
+                    name,
+                    shard_id=shard_id,
+                    expert_id=int(expert["id"]),
+                )
+            else:
+                param = params[name]
+                if name in row_blocks:
+                    weight = _shard_head_rows(name, weight, row_blocks[name])
+                loader = getattr(param, "weight_loader", default_weight_loader)
+                loader(param, weight)
+            loaded.add(name)
+        missing = sorted(set(params) - loaded)
+        if missing:
+            raise ValueError(
+                f"The GGUF lacks {len(missing)} NemoChonk weights, e.g. {missing[:8]}"
+            )
         self._host_token_embedding()
 
     def _host_token_embedding(self) -> None:

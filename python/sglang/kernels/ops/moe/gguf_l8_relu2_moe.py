@@ -1,7 +1,7 @@
 """Ungated squared-ReLU GGUF experts of every route: a CUDA JIT kernel for Pascal.
 
 Two launches of routed mat-vecs that fetch each weight row ahead, and one that adds a token's routes.
-Q4_K, MXFP4 and the IQ types, down rows of 256 to 2,048 staged bytes.
+Q4_K and the IQ types, down rows of 256 to 2,048 staged bytes.
 """
 
 from __future__ import annotations
@@ -18,12 +18,7 @@ if TYPE_CHECKING:
 
 # IQ3_S rows repacked for 16-byte loads (srt/pascal/moe_gguf.repack_iq3s)
 _IQ3S_REPACKED = 121
-# MXFP4 rows with aligned nibbles (srt/pascal/moe_gguf.repack_mxfp4)
-_MXFP4_REPACKED = 139
-_ROW_BYTES = {t: b for t, b in ROW_BYTES.items() if t != 1} | {
-    _IQ3S_REPACKED: 112,
-    _MXFP4_REPACKED: 136,
-}
+_ROW_BYTES = {t: b for t, b in ROW_BYTES.items() if t != 1} | {_IQ3S_REPACKED: 112}
 _MAX_STAGED = 2048
 _CHUNK = 128  # tokens a pass: bounds the scratch to 9 MB at 10 routes, 768 -> 2048
 

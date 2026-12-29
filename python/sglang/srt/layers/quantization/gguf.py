@@ -946,12 +946,6 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                         # prefill +6% (read 1060 vs 1000 tok/s), decode -2%, so off by default
                         w.data = _pm.repack_iq3s(w.data)
                         tp.weight_type = _pm.IQ3SR
-            if _pm.enabled():
-                for wn, tn in (("w13_qweight", "w13_qweight_type"), ("w2_qweight", "w2_qweight_type")):
-                    w, tp = getattr(layer, wn), getattr(layer, tn)
-                    if tp.weight_type == _pm.MXFP4 and w.shape[-1] % (17 * 8) == 0:
-                        w.data = _pm.repack_mxfp4(w.data)
-                        tp.weight_type = _pm.MXFP4R
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

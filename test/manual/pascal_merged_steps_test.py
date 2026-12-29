@@ -4,7 +4,6 @@ Usage: SGLANG_PASCAL=1 CUDA_VISIBLE_DEVICES=0 python test/manual/pascal_merged_s
 Times are of a step that walks over 64 MB of weights, so that none are in the 4 MB L2.
 """
 
-import sys
 import time
 
 import torch
@@ -395,69 +394,6 @@ def check_experts_prefill_range() -> None:
     )
 
 
-def check_experts_mxfp4() -> None:
-    """The draft head's experts, from ggml's own blocks to both kernels, against ggml's values."""
-    import gguf
-
-    from sglang.kernels.ops.moe.gguf_l8_relu2_moe import gguf_l8_relu2_moe
-    from sglang.kernels.ops.moe.gguf_relu2_moe_prefill import gguf_relu2_moe_prefill
-    from sglang.srt.pascal.moe_gguf import MXFP4R, repack_mxfp4
-
-    def weight(rows, cols):
-        blocks = torch.randint(0, 256, (512 * rows, cols // 32, 17), dtype=torch.uint8)
-        blocks[..., 0] = torch.randint(118, 124, blocks.shape[:-1])
-        return blocks.view(512, rows, -1)
-
-    raw = weight(2048, 768), weight(768, 2048)
-    w1, w2 = (repack_mxfp4(w.cuda()) for w in raw)
-
-    def exact(x, weights, ids):
-        out = torch.zeros(x.shape, dtype=torch.float64)
-        x, weights = x.cpu().double(), weights.cpu().double()
-        for token, route in (ids >= 0).nonzero().tolist():
-            up, down = (
-                torch.from_numpy(
-                    gguf.dequantize(
-                        w[ids[token, route]].numpy(), gguf.GGMLQuantizationType.MXFP4
-                    )
-                ).double()
-                for w in raw
-            )
-            hidden = 16 * torch.tanh(up @ x[token] / 16)
-            out[token] += weights[token, route] * (down @ hidden.relu().square())
-        return out
-
-    for tokens in (1, 2, 3, 100, 1024):
-        x = torch.randn(tokens, 768, device="cuda").half() * 0.5
-        lists = [
-            torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
-            for _ in range(8)
-        ]
-        lists[0][0, 3] = -1
-        weights = torch.rand(tokens, 10, device="cuda") / 10
-
-        def run(fn, ids):
-            args = (MXFP4R, MXFP4R, 16.0, torch.empty_like(x))
-            return fn(x, w1, w2, weights, ids, *args)
-
-        outs = [
-            run(fn, lists[0]).double().cpu()
-            for fn in (gguf_l8_relu2_moe, gguf_relu2_moe_prefill)
-        ]
-        want = exact(x, weights, lists[0].cpu()) if tokens <= 3 else outs[0]
-        off = [float((out - want).norm() / want.norm()) for out in outs]
-        assert want.any() and max(off) < 5e-3, (tokens, off)
-        times = [
-            queued_us([lambda ids=ids: run(fn, ids) for ids in lists], 5)
-            for fn in (gguf_l8_relu2_moe, gguf_relu2_moe_prefill)
-        ]
-        print(
-            f"MXFP4 experts, {tokens} tokens: per route {times[0]:.0f} us, grouped "
-            f"{times[1]:.0f} us, off {off[0]:.1e} and {off[1]:.1e}",
-            flush=True,
-        )
-
-
 def check_experts_in_ram() -> None:
     """Experts in pinned RAM: through 128 VRAM slots in pieces, and read in place."""
     from sglang.srt.pascal import host_experts
@@ -634,80 +570,6 @@ def check_gdp_step(heads: int = 12, eps: float = 1e-5) -> None:
         print(f"gdp step x{rows}: {t0:.1f} -> {t1:.1f} us", flush=True)
 
 
-def check_gdp_verify(heads: int = 12, eps: float = 1e-5) -> None:
-    """Chained tokens in one launch against as many decode steps, bit for bit."""
-    from sglang.kernels.ops.attention.gdp_step_pascal import (
-        gdp_step,
-        gdp_verify,
-        supports_verify,
-    )
-
-    channels, values = 704 * heads, 64 * heads
-    weights = (
-        torch.randn(channels, 4, device="cuda") * 0.5,
-        torch.rand(heads, device="cuda") * 2,
-        torch.rand(heads, device="cuda") * 4 - 6,
-    )
-    norm_w = torch.rand(values, device="cuda") + 0.5
-    conv = torch.randn(8, channels, 3, device="cuda").half()
-    state = torch.randn(8, heads, 64, 128, device="cuda") * 0.2
-    for slots, tokens in (([2], 2), ([4, 0], 2), ([1, -1, 3], 2), ([5, 6], 4)):
-        rows = len(slots)
-        at = torch.tensor(slots, dtype=torch.int32, device="cuda")
-        # Scratch rows need not follow the batch.
-        scratch_rows = torch.arange(rows, 0, -1, dtype=torch.int32, device="cuda")
-        scratch = torch.zeros(rows + 1, tokens, heads, 64, 128, device="cuda")
-        flat = torch.zeros(
-            rows + 1, channels, 2 + tokens, device="cuda", dtype=torch.float16
-        )
-        windows = flat.as_strided(
-            (rows + 1, tokens, channels, 3),
-            (channels * (2 + tokens), 1, 2 + tokens, 1),
-        )
-        assert supports_verify(scratch, windows)
-        x = torch.randn(rows, tokens, 772 * heads, device="cuda").half() * 2
-        conv0, state0 = conv.clone(), state.clone()
-
-        def verify():
-            return gdp_verify(
-                x.flatten(0, 1), conv, *weights, state, at, norm_w, eps,
-                scratch, windows, scratch_rows,
-            )  # fmt: skip
-
-        got = verify().view(rows, tokens, -1)
-        assert torch.equal(conv, conv0) and torch.equal(state, state0)
-        worst = 0.0
-        for t in range(tokens):
-            want = gdp_step(
-                x[:, t].contiguous(), conv0, *weights, state0, at, norm_w, eps
-            )
-            for n, slot in enumerate(slots):
-                if slot < 0:
-                    continue
-                row = int(scratch_rows[n])
-                pairs = (
-                    (got[n, t], want[n]),
-                    (scratch[row, t], state0[slot]),
-                    (windows[row, t], conv0[slot]),
-                )
-                for name, (a, b) in zip(("output", "state", "window"), pairs):
-                    off = float((a.float() - b.float()).norm() / b.float().norm())
-                    assert off < 1e-6, (slots, t, name, off)
-                    worst = max(worst, off)
-        one = queued_us(
-            [
-                lambda: gdp_step(
-                    x[:, 0].contiguous(), conv, *weights, state, at, norm_w, eps
-                )
-            ]
-        )
-        print(
-            f"gdp verify slots {slots}, {tokens} tokens: off {worst:.1e}, "
-            f"{queued_us([verify]):.0f} us, one step {one:.0f} us",
-            flush=True,
-        )
-
-
 def check_sparse_mqa(slots: int = 20480, topk: int = 2048) -> None:
     """Contexts below, at and above topk, full ones, and scores with many ties."""
     keys, values = (
@@ -820,21 +682,15 @@ def check_sparse_mqa_prompt(slots: int = 20480, topk: int = 2048) -> None:
 
 if __name__ == "__main__":
     torch.manual_seed(0)
-    if len(sys.argv) > 1:  # names of single checks
-        for name in sys.argv[1:]:
-            globals()[name]()
-        sys.exit()
     check_experts()
     check_experts_prefill()
     check_experts_prefill_range()
     check_experts_in_ram()
-    check_experts_mxfp4()
     check_group()
     check_streams()
     check_router()
     check_layer_norm()
     check_gdp_step()
-    check_gdp_verify()
     check_sparse_mqa()
     check_sparse_mqa_prompt()
     check_mat_vecs()

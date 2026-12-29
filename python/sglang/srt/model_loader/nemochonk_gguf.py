@@ -20,8 +20,7 @@ llama.cpp's converter stores these tensors differently from the model classes:
 * A stream mix is a full matrix although the model only scales each stream.
 * BF16 tensors become FP16, which GPUs without BF16 arithmetic multiply directly.
 
-The multi-token-prediction block (``blk.{num_hidden_layers}``) is the draft model's: the
-target skips it, and the draft skips the rest.
+The multi-token-prediction block (``blk.{num_hidden_layers}``) is skipped.
 """
 
 from __future__ import annotations
@@ -31,8 +30,6 @@ from typing import Dict, Iterable, Iterator, Tuple
 import gguf
 import torch
 from transformers import PretrainedConfig
-
-from sglang.srt.configs.nemochonk import MTP_ARCH
 
 _GLOBAL = {
     "token_embd.weight": "model.embed_tokens.weight",
@@ -102,24 +99,7 @@ _MOE = {
 }
 
 
-# The draft's block has a plain residual, and its attention is dense: no indexer.
-_MTP = {
-    **{k: v for k, v in _ATTENTION.items() if not k.startswith("indexer.")},
-    **{k: v for k, v in _MOE.items() if v.startswith("mlp.")},
-    "attn_norm.weight": "mixer_norm.weight",
-    "ffn_norm.weight": "ffn_norm.weight",
-    "ffn_pre_exp_norm.weight": "routed_input_norm.weight",
-    "nextn.eh_proj.weight": "eh_proj.weight",
-    "nextn.enorm.weight": "embed_norm.weight",
-    "nextn.hnorm.weight": "hidden_norm.weight",
-    "nextn.shared_head_norm.weight": "final_norm.weight",
-}
-
-
 def build_nemochonk_name_map(config: PretrainedConfig) -> Dict[str, str]:
-    if config.architectures == [MTP_ARCH]:
-        block = config.num_hidden_layers
-        return {f"blk.{block}.{k}": f"block.{v}" for k, v in _MTP.items()}
     name_map = dict(_GLOBAL)
     for i, (mixer, ffn) in enumerate(zip(config.layer_types, config.ffn_types)):
         tensors = {**_MIXER, **(_GDP if mixer == "linear_attention" else _ATTENTION)}
@@ -146,20 +126,6 @@ def _stream_retention(name: str, mix: torch.Tensor) -> torch.Tensor:
     return retention
 
 
-def _own_experts(
-    config: PretrainedConfig, weights: Iterable[Tuple[str, torch.Tensor]]
-) -> Iterator[Tuple[str, torch.Tensor]]:
-    """The GGUF iterator yields every block's experts, whatever the name map holds."""
-    draft = config.architectures == [MTP_ARCH]
-    draft_block = f"model.layers.{config.num_hidden_layers}."
-    for name, tensor in weights:
-        if name.startswith(draft_block):
-            if draft:
-                yield "block." + name.removeprefix(draft_block), tensor
-        elif not draft or name.startswith("block."):
-            yield name, tensor
-
-
 def nemochonk_gguf_weights(
     config: PretrainedConfig, weights: Iterable[Tuple[str, torch.Tensor]]
 ) -> Iterator[Tuple[str, torch.Tensor]]:
@@ -167,7 +133,7 @@ def nemochonk_gguf_weights(
     f16 = int(gguf.GGMLQuantizationType.F16)
     # The iterator yields every tensor's type before the first tensor.
     types: Dict[str, int] = {}
-    for name, tensor in _own_experts(config, weights):
+    for name, tensor in weights:
         if name.endswith(".qweight_type"):
             base = name.removesuffix(".qweight_type")
             types[base] = int(tensor)
