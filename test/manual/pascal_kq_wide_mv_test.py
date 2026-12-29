@@ -13,6 +13,7 @@ import sglang  # noqa: F401  (installs the Pascal shim)
 from sglang.kernels.ops.gemm import gguf_kq_wide_mv as wide
 from sglang.kernels.ops.gemm.gguf_fma_mv import gguf_fma_dense
 from sglang.kernels.ops.gemm.gguf_mmvq import gguf_mmvq_a8
+from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as _k
 
 torch.manual_seed(0)
 rng = np.random.default_rng(0)
@@ -43,6 +44,27 @@ def ms(f, copies, n=5):
     torch.cuda.synchronize()
     return (time.perf_counter() - t) / n / len(copies) * 1e3
 
+
+# prompts read Q6R rows through dequantize
+for cols in (2048, 5120, 6656, 8704):
+    raw = packed(T.Q6_K, 512, cols)
+    want = torch.from_numpy(gguf.quants.dequantize(raw, T.Q6_K)).half()
+    q6r = wide.q6r_rows(torch.from_numpy(raw).to(d))
+    assert torch.equal(_k.dequantize(q6r, _k.Q6R_DENSE, 512, cols, torch.float16).cpu(), want), cols
+
+# 96-row Q8_0 gates
+for cols, rows in ((5120, 96), (6656, 96), (5120, 500)):
+    raw = gguf.quants.quantize(rng.standard_normal((rows, cols), dtype=np.float32) * 0.05, T.Q8_0)
+    dense = torch.from_numpy(gguf.quants.dequantize(raw, T.Q8_0)).double()
+    w = _k.repack_q8_0(torch.from_numpy(raw).to(d))
+    for m in (1, 2, 3):
+        x = torch.randn(m, cols, device=d).half()
+        y = _k.matmul(w, x, _k.Q8_0R, rows).double().cpu()
+        want = x.double().cpu() @ dense.T
+        err = float((y - want).norm() / want.norm())
+        assert err < 1e-3, (cols, rows, m, err)
+        t = ms(lambda c: _k.matmul(c, x, _k.Q8_0R, rows), [w.clone() for _ in range(48)])
+        print(f"Q8_0 {rows:5d} x {cols:5d}, {m} tokens: error {err:.1e}, {t * 1e3:5.0f} us", flush=True)
 
 for kind in (T.Q6_K, T.Q5_K, T.Q4_K):
     for cols, rows in ((5120, 8704), (8704, 5120), (5120, 6144), (3072, 5120), (6656, 4096), (12288, 512), (4352, 77)):

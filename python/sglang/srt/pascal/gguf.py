@@ -48,6 +48,10 @@ def _repack_wide_q6k(w: torch.Tensor) -> torch.Tensor:
     from sglang.kernels.ops.gemm.gguf_kq_wide_mv import q6r_row_bytes, q6r_rows
 
     width = q6r_row_bytes(w.shape[1] // 210 * 256)
+    if w.is_cuda:
+        # The weights freed so far go back to the card first: the allocator would cut the new
+        # matrix out of one of them, and the rest of that one would be lost to the KV cache.
+        torch.cuda.empty_cache()
     out = w if width == w.shape[1] and w.is_contiguous() else w.new_empty(w.shape[0], width)
     for s in range(0, w.shape[0], 8192):
         out[s : s + 8192] = q6r_rows(w[s : s + 8192])

@@ -8,7 +8,6 @@ import torch
 
 from sglang.kernels.ops.gemm import gguf_kq_wide_mv as wide
 from sglang.srt.pascal import gguf as pascal_gguf
-from sglang.srt.pascal.moe_gguf import unpack_q6r_dense
 from sglang.srt.pascal.sgl_kernel_shim import _gguf_kernels as kernels
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -18,6 +17,13 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 def _rows(rows, cols):
     return torch.randint(0, 256, (rows, cols // 256 * 210), dtype=torch.uint8)
+
+
+def _file_rows(w):
+    """Q6R rows back in the file's order."""
+    n, sb = w.shape[0], w.shape[1] // 210
+    parts = w[:, : 192 * sb], w[:, 192 * sb : 208 * sb], w[:, 208 * sb : 210 * sb]
+    return torch.cat([p.reshape(n, sb, -1) for p in parts], dim=-1).reshape(n, -1)
 
 
 class TestWideQ6KRows(CustomTestCase):
@@ -39,7 +45,7 @@ class TestWideQ6KRows(CustomTestCase):
                         blocks[..., 208:].reshape(3, -1),
                     )
                 )
-                self.assertTrue(torch.equal(unpack_q6r_dense(out), packed))
+                self.assertTrue(torch.equal(_file_rows(out), packed))
 
     def test_fp32_models_keep_the_file_layout(self):
         packed = _rows(3, 5120)
@@ -62,7 +68,7 @@ class TestWideQ6KRows(CustomTestCase):
         )
         for layer in (plain, merged):
             pascal_gguf.repack_linear_weights(layer, wide=True)
-            self.assertTrue(torch.equal(unpack_q6r_dense(layer.qweight.data), packed))
+            self.assertTrue(torch.equal(_file_rows(layer.qweight.data), packed))
         self.assertEqual(plain.qweight_type.weight_type, kernels.Q6R_DENSE)
         self.assertEqual(
             merged.qweight.shard_offset_map, {0: (0, 2, 4208), 1: (2, 6, 4208)}

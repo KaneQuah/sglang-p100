@@ -180,19 +180,6 @@ def repack_q6k_dense(w: torch.Tensor) -> torch.Tensor:
     ).contiguous()
 
 
-def unpack_q6r_dense(w: torch.Tensor) -> torch.Tensor:
-    """Back to Q6_K rows, from any number of super-blocks (rows may be padded to 16 bytes)."""
-    n, sb = w.shape[0], w.shape[1] // 210
-    return torch.cat(
-        [
-            w[:, : 192 * sb].reshape(n, sb, 192),
-            w[:, 192 * sb : 208 * sb].reshape(n, sb, 16),
-            w[:, 208 * sb : 210 * sb].reshape(n, sb, 2),
-        ],
-        dim=-1,
-    ).reshape(n, 210 * sb)
-
-
 _SM_BLOCKS: dict = {}
 
 
