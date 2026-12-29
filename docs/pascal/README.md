@@ -399,6 +399,49 @@ Several pictures at once with the 8k settings, all answers right. Separate chats
 With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
 context: the server refuses the request with a clear error and goes on.
 
+### Qwen3.8 Flash Next
+
+ISTA-DASLab's `Qwen3.8-Flash-Next-GSQ-RCO` in IQ3_XXS (two files, 75.8 GB), text only, on 2 cards. 28.8 GB of it is
+the n-gram table, which stays on the SSD. The rest, 47 GB, is shared between the cards and system RAM: the most used
+experts of every layer stay in VRAM, and the others (18.7 GiB) in RAM. Which ones stay is decided by a plan file:
+
+```bash
+# 1. once: count which experts the model picks, on a server started with --enable-return-routed-experts,
+#    with whole layers in RAM: the launch below without SGLANG_PASCAL_EXPERT_PLAN, but with SGLANG_PASCAL_EXPERT_SLOTS=16
+#    SGLANG_PASCAL_HOST_EXPERTS="0,2,4,28,29,30,32,34,35,37,38,39,42,43,44,46,47"
+python -m sglang.srt.pascal.expert_plan record --out use.npy
+# 2. write the plan: 12,160 MiB of experts and slots a card
+python -m sglang.srt.pascal.expert_plan plan --model Qwen3.8-Flash-Next-IQ3_XXS-00001-of-00002.gguf \
+  --use use.npy --cards 2 --slots 32 --vram-mb 12160 --out plan.json
+# 3. serve
+SGLANG_PASCAL_EXPERT_PLAN=plan.json SGLANG_PASCAL_EXPERT_SLOTS=32 SGLANG_PASCAL_HX_STAGE=0 \
+SGLANG_QWEN4_GGUF_HOST_EMBED=1 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 \
+MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072 python -m sglang.launch_server \
+  --model-path Qwen3.8-Flash-Next-IQ3_XXS-00001-of-00002.gguf \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --max-total-tokens 9216 \
+  --chunked-prefill-size 1024 --max-running-requests 1 --max-mamba-cache-size 5 --cuda-graph-max-bs-decode 1 \
+  --disable-prefill-cuda-graph --mem-fraction-static 0.98
+```
+
+- It needs about 25 GB of free RAM. On a PC with 32 GB, 2.5 GB stay free while it serves: close other programs, and give
+  the server a memory limit of its own (`systemd-run --user --scope -p MemoryMax=26G`), so that running out stops only the server.
+- Each layer has 32 places in VRAM for the RAM experts it used last. Fewer places take less RAM: a
+  simulation gave 29 missing experts a token with 32 and 42 with 16, against 109 with 19 whole layers in RAM.
+- The hyper-connection weights (BF16 in the file) are kept as Q8_0, and the token table stays in RAM in the file's format.
+- KV in RAM (`SGLANG_PASCAL_KV_HOST`) has no VRAM cache for this model.
+
+Run on 2x P100 16GB, one of them on PCIe 3.0 x4 (one chat, plan from 8 short texts):
+
+| Layout | Write | Read, about 3,740 tokens | First token, 155 tokens | Free RAM |
+|---|---|---|---|---|
+| Plan (above), commit 70dac465 | 32 tok/s; two texts not in the plan 32 and 35 | 368 tok/s | 1.5 to 1.6 s | 2.5 GB |
+| 17 whole layers in RAM, 16 slots, commit de1e3e59 | 16 tok/s | 370 tok/s | 1.6 to 1.8 s | 4.3 GB |
+
+Short questions: 4 of 5 right, and a fact in a 3,300-token prompt was found. The miss is a sum whose deciding digit is a
+near tie (0.60 to 0.39), so it comes out right in some runs. GSM8K, first questions, with sgl-eval 0.1.3 (thinking off, temperature 0.7, top-p 0.8,
+top-k 20, presence penalty 1.5, 512 tokens), before the plan existed: 28 of 32, the other four cut off at the token limit.
+Not run: several chats at once, contexts above 8k, pictures.
+
 ### Inkling 2 Mini
 
 unsloth's `Inkling-2-Mini-UD-Q8_K_XL.gguf` (22.9 GB; NVFP4 and BF16 inside, no Q8) on 2 cards, text only. It needs
