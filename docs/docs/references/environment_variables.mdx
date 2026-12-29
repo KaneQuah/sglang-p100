@@ -294,6 +294,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR` | Storage directory for the HiCache `file` and `fast_file` backends. | Not set |
 | `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` | Max size for HiCache file-backend LRU eviction (accepts SI/IEC suffixes; `0` disables eviction). | Not set (eviction off) |
 | `SGLANG_HICACHE_FILE_BACKEND_EVICTION_RATIO` | Target fraction to evict down to when the file-backend max size is reached. | `0.9` |
+| `SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB` | Host RAM in GiB that HiCache leaves free for the OS and other processes when it sizes its pools. A low value risks running out of host memory. | `10` |
 | `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE` | Minimum free space to keep on the file-backend volume (accepts SI/IEC suffixes). | `0` |
 | `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR` | Storage directory for the HiCache NIXL backend. | Not set |
 
