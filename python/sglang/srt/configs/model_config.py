@@ -40,6 +40,7 @@ from sglang.srt.configs.ernie55 import (
     to_nextn_draft_config,
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.configs.inkling2_gguf import ARCH as INKLING2_GGUF_ARCH
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.nemotron_decision import (
@@ -1688,6 +1689,7 @@ class ModelConfig:
             "InklingForConditionalGeneration",
             "InklingForConditionalGenerationMTP",
             *INKLING2_ARCHS,
+            INKLING2_GGUF_ARCH,
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
@@ -2118,6 +2120,7 @@ class ModelConfig:
         self.token_id_vocab_size = self.vocab_size
         if _hf_arch(self.hf_config) in {
             *INKLING2_ARCHS,
+            INKLING2_GGUF_ARCH,
             "Inkling2ForConditionalGenerationMTP",
         }:
             self.vocab_size = self.hf_text_config.padded_vocab_size

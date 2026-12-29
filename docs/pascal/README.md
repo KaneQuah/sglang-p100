@@ -399,6 +399,44 @@ Several pictures at once with the 8k settings, all answers right. Separate chats
 With the large pictures 12 MiB of VRAM was free at the lowest point. Five of them in one message do not fit the 8k
 context: the server refuses the request with a clear error and goes on.
 
+### Inkling 2 Mini
+
+unsloth's `Inkling-2-Mini-UD-Q8_K_XL.gguf` (22.9 GB; NVFP4 and BF16 inside, no Q8) on 2 cards, text only. It needs
+`pip install tml-renderers`, which writes the chat prompts.
+
+```bash
+NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASCAL_PREFILL_OVERLAP=1 \
+  python -m sglang.launch_server --model-path Inkling-2-Mini-UD-Q8_K_XL.gguf \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.90 \
+  --max-running-requests 4 --cuda-graph-max-bs-decode 4 --chunked-prefill-size 2048 \
+  --max-mamba-cache-size 20 --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
+```
+
+- The file's BF16 matrices are kept in FP16, its NVFP4 experts packed (rearranged for a cheaper
+  decode, `pack_nvfp4`); residuals, mixes and norms run in FP32.
+- The 12 core layers run three times, so a token makes 48 layer visits, each with its own KV and convolution state.
+- Up to 8 chats at once write through merged kernels (`srt/pascal/inkling2_step.py`);
+  `SGLANG_PASCAL_MERGED_STEPS=0` runs the separate operations.
+- With `SGLANG_PASCAL_PREFILL_OVERLAP=1` the cards swap a prompt chunk's outputs through host memory on their copy
+  engines instead of NCCL (`srt/pascal/host_exchange.py`), and a chunk of 1,024 rows or more is computed in two halves:
+  one is worked on while the other crosses the link.
+- `--chunked-prefill-size 1024` needs 460 MiB less a card but reads at about 780 tok/s. With either size a chat that is
+  being written waits while a chunk of another chat's prompt is read; the longer chunks should make that wait longer
+  (not measured).
+- Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
+  because the file's merges do. Chats do not.
+
+Run on 2x P100 16GB (commit 313d5c00, 256 tokens out):
+
+| Prompt chunk | Write, 1 chat | Write, 4 chats total | Read, 3,689 tokens | Peak memory a card | Right answers |
+|---|---|---|---|---|---|
+| 2,048 (above) | 83 tok/s | not run | 880 tok/s (first prompt after the start: 731) | 15,681 MiB | not run |
+| 1,024 | 84.6 tok/s | 167.7 tok/s | 774 to 783 tok/s | 15,221 MiB | 5 of 5 |
+
+At commit 8b794490 the log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
+(`test/manual/inkling2_gguf_reference.py`, about 8 minutes on the CPU). A fact in the long prompt was found in 3 of 3
+runs. Not run: an accuracy benchmark, contexts above 8k, pictures, drafting.
+
 ## Chat history in RAM and on disk (HiCache)
 
 HiCache keeps the KV of idle chats and shared prompts in RAM and, with a storage backend, on disk, so the cards need

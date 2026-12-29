@@ -960,7 +960,8 @@ class Envs:
     # (pascal/draft_head.py).
     SGLANG_PASCAL_DRAFT_VOCAB = EnvInt(98304)
     # Two cards: read a prompt chunk in two halves, so that one half computes while
-    # the other half's outputs are summed over the cards (pascal/prefill_overlap.py).
+    # the other half's outputs are summed over the cards (pascal/prefill_overlap.py), or, for
+    # models without that, sum over the cards by copy engine (pascal/host_exchange.py).
     SGLANG_PASCAL_PREFILL_OVERLAP = EnvBool(False)
     # Pascal: VRAM slots per SGLANG_PASCAL_HOST_EXPERTS layer for the experts it used
     # last; 0 reads every routed expert from system RAM (pascal/host_experts.py).

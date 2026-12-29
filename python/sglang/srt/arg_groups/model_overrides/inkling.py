@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.configs.inkling2_gguf import ARCH as INKLING2_GGUF_ARCH
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
@@ -36,6 +37,7 @@ def _mega_moe_fits(text_config: Any) -> bool:
 @_register_for(
     "InklingForConditionalGeneration",
     *INKLING2_ARCHS,
+    INKLING2_GGUF_ARCH,
     "InklingForConditionalGenerationMTP",
 )
 def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
@@ -55,6 +57,12 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
 
     overrides: Dict[str, Any] = {}
     inkling2 = any(arch in INKLING2_ARCHS for arch in hf_config.architectures)
+    if INKLING2_GGUF_ARCH in hf_config.architectures:
+        # Its experts are split by width, so ep_size stays 1.
+        if cfg.tool_call_parser is None:
+            overrides["tool_call_parser"] = "inkling2"
+        if cfg.reasoning_parser is None:
+            overrides["reasoning_parser"] = "inkling"
     if inkling2:
         # Fails before any scheduler launches; models/inkling2.py keeps the same check.
         if attn_dp_enabled_of(cfg) and not cfg.encoder_only:

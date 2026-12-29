@@ -38,6 +38,7 @@ def resolve_chat_encoding_spec(
         return "kimi_k3"
 
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+    from sglang.srt.configs.inkling2_gguf import ARCH as INKLING2_GGUF_ARCH
 
     architectures = hf_config.architectures
     arch = architectures[0] if architectures else ""
@@ -54,7 +55,7 @@ def resolve_chat_encoding_spec(
     # Inkling has no Jinja chat_template and uses a tiktoken base + a special-token
     # overlay + negative MM placeholders, so it can't go through apply_chat_template;
     # render input_ids directly via the Inkling renderer (serving_chat._encode_messages).
-    if arch in INKLING2_ARCHS:
+    if arch in (*INKLING2_ARCHS, INKLING2_GGUF_ARCH):
         return "inkling2"
     if "InklingForConditionalGeneration" in arch:
         return "inkling"
