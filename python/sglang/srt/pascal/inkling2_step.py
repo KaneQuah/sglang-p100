@@ -14,6 +14,7 @@ import torch
 from sglang.kernels.ops.attention import inkling2_step_pascal as step
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.pascal import merged_steps
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -216,7 +217,7 @@ class _Step:
         )
         out = radix(q, k, v, self.forward_batch, rel_bias=bias, gate_sink=(gate, sinks))
         out = step.inkling2_dense(out[:, None], tables.output)
-        if layer.mlp.tp_size > 1:
+        if get_parallel().attn_tp_size > 1:
             out = tensor_model_parallel_all_reduce(out)
         self._leave_pending(out, layer.attn_conv, radix.layer_id)
 
