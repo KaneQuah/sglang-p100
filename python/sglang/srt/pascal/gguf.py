@@ -35,7 +35,27 @@ def _repack_embedding(layer: torch.nn.Module) -> None:
     layer.qweight_type.weight_type = _k.Q8_0R
 
 
-def repack_linear_weights(layer: torch.nn.Module) -> None:
+def _wide_q6k(w: torch.Tensor, qt: int) -> bool:
+    """Q6_K rows of more than 2,048 columns, which gguf_kq_wide_mv takes as Q6R."""
+    return (
+        qt == _k.Q6_K and w.dim() == 2 and w.shape[1] % 210 == 0 and w.shape[1] > Q6R_DENSE_ROW
+        and os.environ.get("SGLANG_PASCAL_Q6R_MV", "1") != "0"
+    )
+
+
+def _repack_wide_q6k(w: torch.Tensor) -> torch.Tensor:
+    """By chunks: in place where the row keeps its size, else into a new tensor."""
+    from sglang.kernels.ops.gemm.gguf_kq_wide_mv import q6r_row_bytes, q6r_rows
+
+    width = q6r_row_bytes(w.shape[1] // 210 * 256)
+    out = w if width == w.shape[1] and w.is_contiguous() else w.new_empty(w.shape[0], width)
+    for s in range(0, w.shape[0], 8192):
+        out[s : s + 8192] = q6r_rows(w[s : s + 8192])
+    return out
+
+
+def repack_linear_weights(layer: torch.nn.Module, wide: bool = False) -> None:
+    """``wide``: the layer's inputs are fp16, so Q6_K rows of more than 2,048 columns are rearranged too."""
     if _is_embedding(layer):
         _repack_embedding(layer)
         return
@@ -43,6 +63,15 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
     qtype = layer.qweight_type
     offsets = getattr(qweight, "shard_offset_map", None)
     if getattr(qweight, "shard_id", None) and offsets:
+        if (
+            wide and all(_wide_q6k(qweight.data, qtype.shard_weight_type.get(idx)) for idx in offsets)
+            and all(size == qweight.shape[1] for _, _, size in offsets.values())
+        ):
+            qweight.data = _repack_wide_q6k(qweight.data)
+            for idx, (start, end, _) in list(offsets.items()):
+                offsets[idx] = (start, end, qweight.shape[1])
+                qtype.shard_weight_type[idx] = _k.Q6R_DENSE
+            return
         for idx, (start, end, size) in offsets.items():
             new = neo.take_dense(qweight.data[start:end, :size], qtype.shard_weight_type.get(idx) or 0)
             if new is not None:
@@ -76,11 +105,14 @@ def repack_linear_weights(layer: torch.nn.Module) -> None:
             chunk = qweight.data[s : s + 16384]
             chunk.copy_(repack_q6k_dense(chunk))
         qtype.weight_type = _k.Q6R_DENSE
+    elif wide and _wide_q6k(qweight.data, qtype.weight_type):
+        qweight.data = _repack_wide_q6k(qweight.data)
+        qtype.weight_type = _k.Q6R_DENSE
 
 
-def repack_matrix(w: torch.Tensor, qt: int):
+def repack_matrix(w: torch.Tensor, qt: int, wide: bool = False):
     """(w, type) of one packed GGUF matrix in the Pascal layouts: Q8_0 -> Q8_0R, Q6_K rows of
-    K = 2048 -> Q6R; other types unchanged."""
+    K = 2048 (``wide``: or more) -> Q6R; other types unchanged."""
     new = neo.take_dense(w, qt)
     if new is not None:
         return new
@@ -95,6 +127,8 @@ def repack_matrix(w: torch.Tensor, qt: int):
             chunk = w[s : s + 16384]
             chunk.copy_(repack_q6k_dense(chunk))
         return w, _k.Q6R_DENSE
+    if wide and _wide_q6k(w, qt):
+        return _repack_wide_q6k(w), _k.Q6R_DENSE
     return w, qt
 
 

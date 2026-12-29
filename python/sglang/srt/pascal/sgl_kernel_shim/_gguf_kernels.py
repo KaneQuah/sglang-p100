@@ -441,7 +441,13 @@ def matmul(weight: torch.Tensor, x: torch.Tensor, quant_type: int, rows: int) ->
     _check(weight, quant_type, N)
     if x.stride(-1) != 1:
         x = x.contiguous()
-    if quant_type == Q6R_DENSE and 0 < M <= 16 and x.dtype == torch.float16:
+    if N > 2048 and 0 < M <= (16 if quant_type == Q6R_DENSE else _KQ_MAX_M) and quant_type in (Q4_K, Q5_K, Q6R_DENSE):
+        from sglang.kernels.ops.gemm import gguf_kq_wide_mv as wide
+
+        kind = wide.Q6R if quant_type == Q6R_DENSE else quant_type
+        if wide.supports(x, weight, kind):
+            return wide.gguf_kq_wide_mv(x, weight, kind, rows)
+    if quant_type == Q6R_DENSE and N == 2048 and 0 < M <= 16 and x.dtype == torch.float16:
         from sglang.srt.pascal.moe_gguf import q6r_mv
 
         return q6r_mv(x, weight, rows)
