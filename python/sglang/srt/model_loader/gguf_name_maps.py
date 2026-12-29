@@ -30,8 +30,10 @@ import torch
 from transformers import PretrainedConfig
 
 from sglang.srt.model_loader.gemma4_gguf import (
+    build_gemma4_mm_name_map,
     build_gemma4_name_map,
     gemma4_gguf_weights,
+    gemma4_mm_gguf_weights,
 )
 from sglang.srt.model_loader.legacy_gguf import (
     LEGACY_NAME_MAP_BUILDERS,
@@ -90,6 +92,7 @@ def build_muse_glimmer_name_map(config: PretrainedConfig) -> Dict[str, str]:
 # not the GGUF ``general.architecture`` that GGUF_NATIVE_CONFIG_BUILDERS uses:
 # llama.cpp spells the arch "muse-glimmer" while the HF config says "muse_glimmer".
 GGUF_HF_NAME_MAP_BUILDERS: Dict[str, Callable[[PretrainedConfig], Dict[str, str]]] = {
+    "gemma4": build_gemma4_mm_name_map,
     "gemma4_text": build_gemma4_name_map,
     "muse_glimmer": build_muse_glimmer_name_map,
     "nemochonk": build_nemochonk_name_map,
@@ -104,6 +107,7 @@ GGUF_WEIGHT_TRANSFORMS: Dict[
     str,
     Callable[[PretrainedConfig, Iterable[Tuple[str, torch.Tensor]]], Iterator[Tuple[str, torch.Tensor]]],
 ] = {
+    "gemma4": gemma4_mm_gguf_weights,
     "gemma4_text": gemma4_gguf_weights,
     "nemochonk": nemochonk_gguf_weights,
     "qwen3_5_text": qwen35_gguf_weights,

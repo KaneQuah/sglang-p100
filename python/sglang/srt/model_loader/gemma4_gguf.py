@@ -137,6 +137,19 @@ def gemma4_gguf_weights(
             yield f"{module}.{suffix}", like.new_zeros(heads * head_dim, like.shape[1])
 
 
+def build_gemma4_mm_name_map(config: PretrainedConfig) -> Dict[str, str]:
+    """For the model with its vision tower. The names are the text model's until
+    ``gemma4_mm_gguf_weights`` has read them."""
+    return build_gemma4_name_map(config.text_config)
+
+
+def gemma4_mm_gguf_weights(
+    config: PretrainedConfig, weights: Weights
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    for name, t in gemma4_gguf_weights(config.text_config, weights):
+        yield re.sub(r"^model\.", "model.language_model.", name), t
+
+
 def gemma4_gguf_config_kwargs(gguf_path: str) -> Dict[str, Any]:
     """The Gemma4TextConfig fields a GGUF states and transformers' reader drops.
 

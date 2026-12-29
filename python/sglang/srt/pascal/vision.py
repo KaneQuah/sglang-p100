@@ -103,6 +103,36 @@ def encode_in_groups(
     return torch.cat(features)
 
 
+def encode_without_padding(
+    tower: nn.Module,
+    pixel_values: torch.Tensor,
+    position_ids: torch.Tensor,
+    max_patches: int = MAX_PATCHES,
+) -> List[torch.Tensor]:
+    """The tokens of each row of a Gemma 4 batch, whose processor pads every image to
+    the largest size with patches at position -1. Attention time grows with the square
+    of the patches, so rows go through the tower at their own size, and rows of one size
+    (the frames of a video) go together."""
+    sizes = (position_ids[..., 0] >= 0).sum(-1).tolist()
+    position_ids = position_ids.to(pixel_values.device)
+    tokens, start = [], 0
+    while start < len(sizes):
+        size, end = sizes[start], start + 1
+        while (
+            end < len(sizes)
+            and sizes[end] == size
+            and (end + 1 - start) * size <= max_patches
+        ):
+            end += 1
+        rows = slice(start, end)
+        encoded, _ = tower(
+            pixel_values[rows, :size], position_ids[rows, :size], padded=False
+        )
+        tokens.extend(encoded)
+        start = end
+    return tokens
+
+
 def media_defaults(token_pixels: int) -> Dict[str, Dict[str, Any]]:
     """Pixel limits for ``--mm-process-config``, given the pixels one token covers."""
     return {
