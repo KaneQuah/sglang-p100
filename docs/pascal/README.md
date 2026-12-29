@@ -187,6 +187,22 @@ For images, put the model's `mmproj-F16.gguf` next to the `.gguf`, with the orig
 - 26B A4B lets all parts of an image see each other only if one prefill chunk holds the whole image. An image that is
   split over two chunks is read in order, like text, and the server log says so. E4B always reads that way.
 
+Run on 2x P100 16GB (commit 30be6044, the launch command above with an mmproj, one run a model):
+
+| | E4B Q8_0 | 26B A4B UD-Q4_K_XL |
+|---|---|---|
+| Text in 21 simple drawings, two questions each | 41 of 42 right | 42 of 42 |
+| First token, new picture | 0.6 s | 1.8 s |
+| First token, same picture again | 0.2 s | 0.2 s |
+| First token, two pictures in one message | 1.1 s | 3.1 s |
+| First token, four chats with a picture at once | 0.7-3.5 s | 6.2-7.9 s |
+| Writing, 1 chat, text only | 81.0 tok/s | 78.6 tok/s |
+| Peak memory, card 0 | 14,357 MiB | 14,387 MiB |
+
+E4B's one miss was a zero for the letter O. A list in small print on a 3000x2000 picture is too small at the default
+280 tokens: both models gave wrong numbers rather than say so. With 1,120 tokens 26B A4B read all of it, with the first
+token after 5.5 s and a peak of 14,733 MiB. Not run: video, longer contexts with pictures, other sizes.
+
 On commit 9735eff8 (26B A4B in float16 with the `q8_gemm_half` row check added), all four also found a fact in a
 3,800-token prompt, and 26B A4B in float16 in a 24,380-token one (32k context).
 
