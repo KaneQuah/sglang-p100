@@ -58,7 +58,7 @@ from sglang.srt.models.inkling_common.sconv import (
     ShortConvolution as InklingShortConvolution,
 )
 from sglang.srt.models.nemochonk import RMSNorm32, route_score_space
-from sglang.srt.pascal import merged_steps
+from sglang.srt.pascal import inkling2_step, merged_steps
 from sglang.srt.runtime_context import get_parallel
 
 # A sharded expert row must stay a whole number of 64-column NVFP4 blocks.
@@ -418,6 +418,9 @@ class Inkling2MoE(nn.Module):
         logits = merged_steps.router_logits(x, self.gate)
         if logits is None:
             logits = torch.matmul(x.float(), self.gate.t())
+        return self.experts_of(x, logits)
+
+    def experts_of(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
         weights, ids = route_score_space(
             hidden_states=x,
             gating_output=logits,
@@ -515,6 +518,8 @@ class Inkling2Layer(nn.Module):
         self.loop = None
         if in_loop:
             self.loop = LayerLoop(config, quant_config, add_prefix("loop", prefix))
+        # Made by srt/pascal/inkling2_step.py
+        self.merged_tables = None
 
     def _attention_inputs(self, x, states, messages):
         """The normalized inputs of the query, key and value projections."""
@@ -597,6 +602,8 @@ class Inkling2GGUFModel(nn.Module):
         )
         self.res_query = _fp32(config.hidden_size)
         self.norm = RMSNorm32(config.hidden_size, config.rms_norm_eps)
+        # Whether srt/pascal/inkling2_step.py takes this model; None: not checked yet
+        self.merges_steps: Optional[bool] = None
 
     def _tau(self, positions: torch.Tensor) -> torch.Tensor:
         """The full-attention layers' growing scale of queries, [T, 1, 1]."""
@@ -618,6 +625,8 @@ class Inkling2GGUFModel(nn.Module):
         else:
             x = input_embeds.float()
         tau = self._tau(positions)
+        if inkling2_step.applies(self, x, forward_batch):
+            return inkling2_step.run(self, x, tau.view(-1), forward_batch)
         core = self.config.loop_core_layers
         blocks: list[torch.Tensor] = []
 

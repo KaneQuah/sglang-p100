@@ -53,7 +53,7 @@ def main() -> None:
             *make_matrix(kind, HIDDEN, INTER),
         )
         row = 2 * INTER * matrices[0][0, 0].nbytes + HIDDEN * matrices[2][0, 0].nbytes
-        for tokens in (1, 2, 4, 16, 17, 64, 256, 1024):
+        for tokens in (1, 2, 4, 40, 41, 256, 1024):
             x = (torch.randn(tokens, HIDDEN, device="cuda") * 2).half()
             weights, ids = routes(tokens)
             ids[-1, 1] = -1

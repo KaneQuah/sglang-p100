@@ -586,11 +586,11 @@ void situ_moe_routes_run(
   constexpr int kDownRow = TY2 == kF16 ? 0 : 16 * kJoin * ((row_bytes<TY2>(I) + 12 + 15) / 16);
   constexpr int kDownSmem = kWarps * kDownRow + (TOPK * 12 + 15) / 16 * 16 + staged_bytes(TOPK * I / 16);
   static_assert(kUpSmem <= 48 * 1024 && kDownSmem <= 48 * 1024);
-  up_kernel<TY1, K, I, TOPK><<<grid(I, a.S), kWarps * 32, kUpSmem, a.stream>>>(
-      a.x, a.w1, a.s1, a.ids, a.h, (float)beta, (float)linear_beta);
+  up_kernel<TY1, K, I, TOPK>
+      <<<grid(I, a.S), kWarps * 32, kUpSmem, a.stream>>>(a.x, a.w1, a.s1, a.ids, a.h, (float)beta, (float)linear_beta);
   CHECK_CUDA(cudaGetLastError()) << "situ_moe up";
-  down_kernel<TY2, K, I, TOPK><<<grid(K, a.T), kWarps * 32, kDownSmem, a.stream>>>(
-      a.h, a.w2, a.s2, a.ids, a.wts, a.out);
+  down_kernel<TY2, K, I, TOPK>
+      <<<grid(K, a.T), kWarps * 32, kDownSmem, a.stream>>>(a.h, a.w2, a.s2, a.ids, a.wts, a.out);
   CHECK_CUDA(cudaGetLastError()) << "situ_moe down";
 }
 

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 F16, NVFP4 = 1, 40  # ggml types
 
 # Above this many tokens, grouping by expert reads the weights fewer times.
-_MAX_ROUTED_TOKENS = 16
+_MAX_ROUTED_TOKENS = 40
 _CHUNK = 1024  # tokens a pass of the grouped path: bounds its scratch
 _WIDE_TILE_ROUTES = 128  # routes per expert from which tiles take 64
 _FILE = "moe/situ_moe_pascal.cuh"
