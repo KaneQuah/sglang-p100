@@ -124,7 +124,14 @@ _PLUS_ONE = (
 
 
 # tensors SGLang builds as plain (unquantized) modules: always load them dense fp16
-_DENSE = ("_hyper_connection.", "hyper_connection_mixer.", ".ple.conv1d.", "eh_proj__gguf.")
+_DENSE = (
+    "_hyper_connection.",
+    "hyper_connection_mixer.",
+    ".ple.conv1d.",
+    "eh_proj__gguf.",
+    ".mlp.gate.",
+    ".mlp.shared_expert_gate.",
+)
 
 # MTP block blk.{num_hidden_layers}: one full-attention layer plus the nextn tensors
 _NEXTN = {

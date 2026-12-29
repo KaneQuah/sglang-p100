@@ -7,12 +7,14 @@
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
 import fnmatch
 import glob
 import hashlib
 import itertools
 import json
 import logging
+import mmap
 import os
 import re
 import struct
@@ -1818,6 +1820,23 @@ def _gguf_tensor_data(tensor) -> np.ndarray:
     return data
 
 
+def _unmap_read_pages(data: np.ndarray) -> None:
+    """Take the pages of a tensor that has been read out of this process's mapping of its file.
+
+    They stay in the page cache, but as pages nobody maps, which the kernel frees first. Mapped ones it
+    keeps like the process's own memory: a server that puts experts in RAM was swapped out while it loaded.
+    """
+    if getattr(data, "_mmap", None) is None:  # not a view of the file: the advice would clear it
+        return
+    page = mmap.PAGESIZE
+    start = -(-data.ctypes.data // page) * page
+    size = (data.ctypes.data + data.nbytes) // page * page - start
+    if size <= 0 or not hasattr(mmap, "MADV_DONTNEED"):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(size), mmap.MADV_DONTNEED)
+
+
 def gguf_quant_weights_iterator(
     gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
@@ -1910,6 +1929,7 @@ def gguf_quant_weights_iterator(
                             hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.weight"
 
                         yield hf_name, torch.tensor(expert_weight)
+                    _unmap_read_pages(weight)
         elif tensor_name in gguf_to_hf_name_map:
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
@@ -1931,6 +1951,8 @@ def gguf_quant_weights_iterator(
                 # gguf-py exposes BF16 data as raw bytes (a view: no copy).
                 param = param.view(torch.bfloat16)
             yield name, param
+            if weight.nbytes < 1 << 30:
+                _unmap_read_pages(weight)
 
 
 def supports_quantized_rl_reload(func: Callable) -> Callable:

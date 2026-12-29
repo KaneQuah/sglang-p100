@@ -451,10 +451,12 @@ def fused_moe_gguf(
             return moe_gguf(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out=out_hidden_states
             )
+    if _is_pascal_gguf() and x.shape[0] <= 128 and activation == "silu":
         from sglang.kernels.ops.moe import gguf_l8_silu_moe as silu_moe
 
         if silu_moe.supports(x, w1, w2, qweight_type, qweight_type2):
-            # other widths (Qwen3.8 Flash Next: 2560 -> 640), and Q2_0 down
+            # Other widths (Qwen3.8 Flash Next: 2560 -> 640), and Q2_0 down. About 80 us a token at 320 a
+            # card; the prompt kernel below takes 8-27 ms from 65 tokens on, as it reads each expert once.
             return silu_moe.gguf_l8_silu_moe(
                 x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, out_hidden_states
             )

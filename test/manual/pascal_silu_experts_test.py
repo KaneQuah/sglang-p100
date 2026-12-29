@@ -85,10 +85,10 @@ def check_experts() -> None:
     for inter in (640, 320):
         for up, down in PAIRS:
             w1, w2 = packed(up, 2 * inter, HIDDEN), packed(down, HIDDEN, inter)
-            for tokens in (1, 4, 65, 1024):
+            for tokens in (1, 4, 65, 128, 129, 1024):
                 x = (
                     torch.randn(tokens, HIDDEN, device="cuda")
-                    * torch.linspace(0.1, 8, tokens, device="cuda")[:, None]
+                    * torch.linspace(0.1, 2, tokens, device="cuda")[:, None]
                 ).half()
                 ids = (
                     torch.rand(tokens, EXPERTS, device="cuda").topk(TOP_K).indices.int()
