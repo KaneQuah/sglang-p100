@@ -63,6 +63,12 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.gemma4_validation import (
     validate_gemma4_vision_inputs,
 )
+from sglang.srt.pascal import is_pascal
+from sglang.srt.pascal.vision import (
+    encode_without_padding,
+    keep_stream_in_fp32,
+    stream_from_host,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import cpu_has_amx_support, flatten_nested_list, is_cpu, is_xpu
 
@@ -84,6 +90,8 @@ class Gemma4MultimodalEmbedder(nn.Module):
     ):
         super().__init__()
 
+        # The weight's dtype is not the activations' once it is quantized.
+        self.dtype = torch.get_default_dtype()
         self.eps = multimodal_config.rms_norm_eps
         self.text_hidden_size = text_config.hidden_size
 
@@ -114,7 +122,7 @@ class Gemma4MultimodalEmbedder(nn.Module):
     ) -> torch.Tensor:
         """Project soft tokens from a multimodal tower into LM space."""
         embs_normed = self.embedding_pre_projection_norm(inputs_embeds)
-        embs_proj, _ = self.embedding_projection(embs_normed)
+        embs_proj, _ = self.embedding_projection(embs_normed.to(self.dtype))
         return embs_proj
 
 
@@ -200,17 +208,27 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             self.audio_tower = None
             self.embed_audio = None
         elif self.pp_group.is_first_rank:
+            # llama.cpp's mmproj file holds the tower, and it is loaded unpacked.
+            is_gguf = quant_config is not None and quant_config.get_name() == "gguf"
+            vision_quant_config = None if is_gguf else quant_config
             self.vision_tower = Gemma4VisionEncoder(
                 config=config.vision_config,
-                quant_config=quant_config,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("vision_tower", prefix),
             )
             self.embed_vision = Gemma4MultimodalEmbedder(
                 config.vision_config,
                 config.text_config,
-                quant_config=quant_config,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("embed_vision", prefix),
             )
+            if is_pascal():
+                layers = self.vision_tower.encoder.layers
+                if self.vision_dtype == torch.float16:
+                    keep_stream_in_fp32(
+                        layers, ("input_layernorm", "pre_feedforward_layernorm")
+                    )
+                stream_from_host([self.vision_tower.patch_embedder, *layers])
             if getattr(config, "audio_config", None) is not None:
                 self.audio_tower = Gemma4AudioEncoder(
                     config=config.audio_config,
@@ -493,9 +511,27 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 sliding_layers_only
             )
 
-    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        vt = self.vision_tower
+    @property
+    def vision_dtype(self) -> torch.dtype:
+        return self.vision_tower.patch_embedder.input_proj.weight.dtype
 
+    def _encode_pixels(
+        self, pixel_values: torch.Tensor, position_ids: torch.Tensor
+    ) -> List[torch.Tensor]:
+        """LM-space embeddings of each image or frame, without its padding."""
+        vt = self.vision_tower
+        pixel_values = pixel_values.to(device=vt.device, dtype=self.vision_dtype)
+        if is_pascal():
+            encoded = encode_without_padding(vt, pixel_values, position_ids)
+        else:
+            pooled, pooler_mask = vt(pixel_values, position_ids.to(device=vt.device))
+            encoded = [hs[mask] for hs, mask in zip(pooled, pooler_mask)]
+        return [
+            self.embed_vision(inputs_embeds=tokens.unsqueeze(0)).squeeze(0)
+            for tokens in encoded
+        ]
+
+    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         all_embeds = []
         for item in items:
             all_pixel_values = flatten_nested_list([item.feature])
@@ -526,18 +562,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 if pp.dim() == 2:
                     pp = pp.unsqueeze(0)
 
-                pv = pv.to(device=vt.device, dtype=self.language_model.dtype())
-                pp = pp.to(device=vt.device)
-
-                pooled, pooler_mask = vt(pv, pp)
-
-                for hs, mask in zip(pooled, pooler_mask):
-                    real_tokens = hs[mask]
-                    all_embeds.append(
-                        self.embed_vision(
-                            inputs_embeds=real_tokens.unsqueeze(0)
-                        ).squeeze(0)
-                    )
+                all_embeds.extend(self._encode_pixels(pv, pp))
 
         if all_embeds:
             return torch.cat(all_embeds, dim=0)
@@ -557,8 +582,6 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         the batch dimension so each frame is encoded independently, then pooled
         dynamically based on the input patch count and pooling_kernel_size.
         """
-        vt = self.vision_tower
-
         all_embeds = []
         for item in items:
             all_pixel_values = flatten_nested_list([item.feature])
@@ -589,18 +612,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 if pp.dim() == 4:
                     pp = pp.reshape(-1, pp.shape[-2], pp.shape[-1])
 
-                pv = pv.to(device=vt.device, dtype=self.language_model.dtype())
-                pp = pp.to(device=vt.device)
-
-                pooled, pooler_mask = vt(pv, pp)
-
-                for hs, mask in zip(pooled, pooler_mask):
-                    real_tokens = hs[mask]
-                    all_embeds.append(
-                        self.embed_vision(
-                            inputs_embeds=real_tokens.unsqueeze(0)
-                        ).squeeze(0)
-                    )
+                all_embeds.extend(self._encode_pixels(pv, pp))
 
         if all_embeds:
             return torch.cat(all_embeds, dim=0)

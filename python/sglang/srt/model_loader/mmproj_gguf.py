@@ -20,6 +20,9 @@ llama.cpp keeps the vision tower of a multimodal model out of the model's own
   frame of the temporal patch; the values stay as they are.
 * ``pixtral``: NemoChonk (Mistral 5 Nano). ggml rotates neighbouring rows of the
   queries and keys, ``PixtralVisionModel`` the two halves of each head.
+* ``gemma4v``: Gemma 4 up to 31B, except the 12B. The converter turns the linear
+  patch projection into a convolution. The file of an E2B or E4B also holds the
+  audio tower, which is not loaded.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from transformers import PretrainedConfig
 
 QWEN3VL = "qwen3vl_merger"
 PIXTRAL = "pixtral"
+GEMMA4 = "gemma4v"
 
 _PATCH_KERNEL = re.compile(r"v\.patch_embd\.weight(?:\.(\d+))?")
 
@@ -74,6 +78,28 @@ _PIXTRAL_BLOCK = {
     "ffn_gate": "feed_forward.gate_proj",
     "ffn_up": "feed_forward.up_proj",
     "ffn_down": "feed_forward.down_proj",
+}
+
+_GEMMA4_GLOBAL = {
+    "v.position_embd.weight": "vision_tower.patch_embedder.position_embedding_table",
+    "v.std_bias": "vision_tower.std_bias",
+    "v.std_scale": "vision_tower.std_scale",
+    "mm.input_projection.weight": "embed_vision.embedding_projection.weight",
+}
+_GEMMA4_BLOCK = {
+    "ln1": "input_layernorm",
+    "attn_post_norm": "post_attention_layernorm",
+    "ln2": "pre_feedforward_layernorm",
+    "ffn_post_norm": "post_feedforward_layernorm",
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_out": "self_attn.o_proj",
+    "attn_q_norm": "self_attn.q_norm",
+    "attn_k_norm": "self_attn.k_norm",
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
 }
 
 
@@ -124,6 +150,16 @@ def mmproj_vision_config(mmproj_path: str, projector_type: str) -> Dict[str, Any
             },
         }
     tensors = {tensor.name: tensor for tensor in reader.tensors}
+    if projector == GEMMA4:
+        return {
+            "num_hidden_layers": key("vision.block_count"),
+            "hidden_size": key("vision.embedding_length"),
+            "intermediate_size": key("vision.feed_forward_length"),
+            "num_attention_heads": key("vision.attention.head_count"),
+            "patch_size": key("vision.patch_size"),
+            "position_embedding_size": int(tensors["v.position_embd.weight"].shape[1]),
+            "standardize": "v.std_bias" in tensors,
+        }
     deepstack = key("vision.is_deepstack_layers") or []
     return {
         "depth": key("vision.block_count"),
@@ -215,6 +251,31 @@ def qwen3vl_mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor
     )
 
 
+def gemma4_mmproj_weights(mmproj_path: str) -> Iterator[Tuple[str, torch.Tensor]]:
+    """``(model.*, tensor)`` pairs under the checkpoint's own names, as float32."""
+    import gguf
+
+    for tensor in gguf.GGUFReader(mmproj_path).tensors:
+        if tensor.name.startswith(("a.", "mm.a.")):
+            continue  # audio
+        value = _dense(tensor)
+        block = re.fullmatch(r"v\.blk\.(\d+)\.(\w+)\.(\w+)", tensor.name)
+        if block and block[2] in _GEMMA4_BLOCK:
+            if block[3] != "weight":
+                value = value.reshape(())  # the bounds of a clipped linear
+            name = f"{_GEMMA4_BLOCK[block[2]]}.{block[3]}"
+            yield f"model.vision_tower.encoder.layers.{block[1]}.{name}", value
+        elif tensor.name == "v.patch_embd.weight":
+            yield (
+                "model.vision_tower.patch_embedder.input_proj.weight",
+                value.permute(0, 2, 3, 1).flatten(1),
+            )
+        elif tensor.name in _GEMMA4_GLOBAL:
+            yield f"model.{_GEMMA4_GLOBAL[tensor.name]}", value
+        else:
+            raise ValueError(f"Unexpected tensor {tensor.name!r} in the mmproj file.")
+
+
 def mmproj_weights(
     local_model_path: str, config: PretrainedConfig
 ) -> Optional[Iterator[Tuple[str, torch.Tensor]]]:
@@ -223,6 +284,7 @@ def mmproj_weights(
     if architecture not in (
         "Qwen4ExpForConditionalGeneration",
         "NemoChonkForConditionalGeneration",
+        "Gemma4ForConditionalGeneration",
     ):
         return None
     if config.language_model_only:
@@ -230,4 +292,6 @@ def mmproj_weights(
     mmproj = find_mmproj(local_model_path)
     if architecture == "Qwen4ExpForConditionalGeneration":
         return qwen3vl_mmproj_weights(mmproj)
+    if architecture == "Gemma4ForConditionalGeneration":
+        return gemma4_mmproj_weights(mmproj)
     return pixtral_mmproj_weights(mmproj, config.vision_config.num_attention_heads)

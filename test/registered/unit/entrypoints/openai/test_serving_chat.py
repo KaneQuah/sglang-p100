@@ -1822,6 +1822,37 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertEqual(adapted.text, "rendered prompt")
                     self.assertIsNone(adapted.input_ids)
 
+    def test_text_only_prompt_of_a_multimodal_model_has_one_bos(self):
+        self.tm.model_config.is_multimodal = True
+        self.tm.model_config.hf_config.architectures = [
+            "Gemma4ForConditionalGeneration"
+        ]
+        self.tm.tokenizer.bos_token_id = 2
+        _use_chat_encoding(self.chat, None)
+        self.template_manager.chat_template_name = None
+        self.chat._tokenizer_auto_adds_specials = True
+        self.chat._prompt_text_round_trip_is_lossy = False
+        # Encoding the text again would add a BOS: wanted only if there is none.
+        for prompt_ids, reuses_ids in (([2, 22, 33], True), ([22, 33], False)):
+            with self.subTest(prompt_ids=prompt_ids):
+                processed = MessageProcessingResult(
+                    prompt="rendered prompt",
+                    prompt_ids=prompt_ids,
+                    image_data=None,
+                    audio_data=None,
+                    video_data=None,
+                    modalities=[],
+                    stop=[],
+                )
+                with patch.object(
+                    self.chat, "_process_messages", return_value=processed
+                ):
+                    adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
+                self.assertEqual(adapted.input_ids, prompt_ids if reuses_ids else None)
+                self.assertEqual(
+                    adapted.text, None if reuses_ids else "rendered prompt"
+                )
+
     def test_chat_applies_pd_header_overrides(self):
         request = ChatCompletionRequest(
             model="x",

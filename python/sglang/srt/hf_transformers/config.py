@@ -94,6 +94,32 @@ def _set_gguf_vision_config(config, gguf_path):
     config.vision_config = type(config.vision_config)(**vision_config)
 
 
+def _set_gemma4_gguf_vision(config, gguf_path) -> bool:
+    """Keep a Gemma 4 GGUF multimodal if its vision tower is in an mmproj file next to
+    it. The settings come from the config.json; the file has to agree with them."""
+    from sglang.srt.model_loader.mmproj_gguf import (
+        GEMMA4,
+        find_mmproj,
+        mmproj_vision_config,
+    )
+
+    if config.model_type != "gemma4" or config.vision_config is None:
+        return False
+    mmproj = find_mmproj(gguf_path)
+    if mmproj is None:
+        logger.info("No mmproj file next to %s: serving text only.", gguf_path)
+        return False
+    for key, value in mmproj_vision_config(mmproj, GEMMA4).items():
+        expected = getattr(config.vision_config, key)
+        if expected != value:
+            raise ValueError(
+                f"{mmproj} has {key} {value}, but the config.json says {expected}."
+            )
+    config.audio_config = None  # not loaded: requests with audio are refused
+    _set_architectures(config, "Gemma4ForConditionalGeneration")
+    return True
+
+
 def _apply_deepseek_ocr_overrides(config, model):
     _override_v_head_dim_if_zero(config)
     _set_architectures(config, "DeepseekOCRForCausalLM")
@@ -518,7 +544,11 @@ def get_config(
         _set_architectures(config, "Qwen3_5ForCausalLM")
         POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
 
-    if gguf_has_sidecar_config and config.model_type in _GGUF_TEXT_MODELS:
+    if (
+        gguf_has_sidecar_config
+        and config.model_type in _GGUF_TEXT_MODELS
+        and not _set_gemma4_gguf_vision(config, gguf_path)
+    ):
         # llama.cpp keeps the vision tower in a separate mmproj file, so the
         # model file of a multimodal Gemma is its language model.
         architecture = _GGUF_TEXT_MODELS[config.model_type]
