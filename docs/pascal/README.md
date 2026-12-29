@@ -408,7 +408,7 @@ unsloth's `Inkling-2-Mini-UD-Q8_K_XL.gguf` (22.9 GB; NVFP4 and BF16 inside, no Q
 NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASCAL_PREFILL_OVERLAP=1 \
   python -m sglang.launch_server --model-path Inkling-2-Mini-UD-Q8_K_XL.gguf \
   --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 8192 --disable-prefill-cuda-graph --mem-fraction-static 0.90 \
-  --max-running-requests 4 --cuda-graph-max-bs-decode 4 --chunked-prefill-size 2048 \
+  --max-running-requests 4 --cuda-graph-max-bs-decode 4 --chunked-prefill-size 2048 --prefill-decode-interval 16 \
   --max-mamba-cache-size 20 --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
 ```
 
@@ -420,17 +420,19 @@ NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 SGLANG_PASCAL_HOST_AR=1 SGLANG_PASC
 - With `SGLANG_PASCAL_PREFILL_OVERLAP=1` the cards swap a prompt chunk's outputs through host memory on their copy
   engines instead of NCCL (`srt/pascal/host_exchange.py`), and a chunk of 1,024 rows or more is computed in two halves:
   one is worked on while the other crosses the link.
-- `--chunked-prefill-size 1024` needs 460 MiB less a card but reads at about 780 tok/s. With either size a chat that is
-  being written waits while a chunk of another chat's prompt is read; the longer chunks should make that wait longer
-  (not measured).
+- `--chunked-prefill-size 1024` needs 460 MiB less a card but reads at about 780 tok/s.
+- `--prefill-decode-interval 16` lets running chats write about 16 tokens between two chunks of another chat's prompt.
+  Without it they wait until the whole prompt is read. Longest pause of one running chat while a prompt of 7,000 tokens
+  is read: 2.2 to 2.6 s instead of 6.3 to 6.5 s; the new chat's first token comes 0.6 s later. One chat alone keeps
+  its speed. Only 16 was tried.
 - Raw `/generate` text can split a few strings (`" ===="`, `"_kwargs"`) differently from the original tokenizer,
   because the file's merges do. Chats do not.
 
-Run on 2x P100 16GB (commit 313d5c00, 256 tokens out):
+Run on 2x P100 16GB (commit f561b90f for chunks of 2,048, without the interval, and 313d5c00 for 1,024; 256 tokens out):
 
 | Prompt chunk | Write, 1 chat | Write, 4 chats total | Read, 3,689 tokens | Peak memory a card | Right answers |
 |---|---|---|---|---|---|
-| 2,048 (above) | 83 tok/s | not run | 880 tok/s (first prompt after the start: 731) | 15,681 MiB | not run |
+| 2,048 (above) | 83 tok/s | 168 tok/s | 870 to 880 tok/s | 15,665 MiB | 5 of 5 |
 | 1,024 | 84.6 tok/s | 167.7 tok/s | 774 to 783 tok/s | 15,221 MiB | 5 of 5 |
 
 At commit 8b794490 the log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
