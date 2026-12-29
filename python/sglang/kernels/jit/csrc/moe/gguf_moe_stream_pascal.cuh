@@ -38,15 +38,16 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "../pascal_flow.cuh"
 #include "gguf_moe_window_neo.cuh"
 
 namespace sglang {
 namespace gguf_moe_stream {
 
+using namespace pascal_flow;
+
 constexpr int N = 2048, LEAP_T = 8, SMS = 56;     // columns; most rows a launch takes; blocks
 constexpr int T_Q4_K = 12, T_Q5_K = 13, T_Q6_KX = 114;
-constexpr unsigned XNONE = 0xFFFFFFFFu;           // a word nobody has written yet (a NaN no operation of the card makes)
-constexpr unsigned FLOW_TRIES = 1u << 25;         // half a minute: a block is missing
 constexpr float XP_24 = 16777216.f, XP_44 = 17592186044416.f, XP_48 = 281474976710656.f;   // 2^24, 2^44, 2^48
 template <int TY> struct KSB { static constexpr int B = TY == T_Q4_K ? 144 : 176; };       // bytes of a superblock
 
@@ -62,11 +63,6 @@ struct Args {
                                     // they stand at the start of an even and of an odd launch (58, 59: group 0; 60, 61: group 1)
     int T, sdn_rb;                  // rows; bytes a row of sdn
 };
-
-__device__ __forceinline__ bool come(const uint4& u) { return u.x != XNONE && u.y != XNONE && u.z != XNONE && u.w != XNONE; }
-__device__ __forceinline__ float4 as_f4(const uint4& u) {
-    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
-}
 
 // two integers below 1024, in v's halves, as floats times 2^-24 (f16 subnormals; an HADD2.F32 each)
 __device__ __forceinline__ float2 xp_h2(uint32_t v) { return __half22float2(*(const __half2*) &v); }
@@ -119,90 +115,12 @@ __device__ __forceinline__ int xp_ticket(unsigned* c) {
     return (int) r;
 }
 
-// the same address, but known only when v has landed (z: 0). (A MEMBAR does not hold a load back that ptxas knows to be of memory nobody writes)
-template <class T>
-__device__ __forceinline__ const T* m2_after(const T* p, uint32_t v, uint32_t z) {
-    const uint64_t a = (uint64_t) p;
-    return (const T*) ((a & 0xFFFFFFFF00000000ull) | (uint64_t) ((uint32_t) a | (v & z)));
-}
-// (ptxas takes such an address for one of any memory and makes the slower LD of it: so by hand)
-template <int OFF>
-__device__ __forceinline__ int4 m2_ld4(const void* p) {
-    int4 v;
-    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4 + %5];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "n"(OFF));
-    return v;
-}
-template <int OFF>
-__device__ __forceinline__ uint2 m2_ld2(const void* p) {
-    uint2 v;
-    asm volatile("ld.global.v2.u32 {%0, %1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "l"(p), "n"(OFF));
-    return v;
-}
-// a word that another block writes: asked for anew every time. (28 Dec, on the card: ptxas took __ldcv out of a loop that did nothing but ask, pause and ask again, so it looked at the same
-// old words for ever)
-__device__ __forceinline__ uint4 m2_cv(const uint4* p) {
-    uint4 v;
-    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-    return v;
-}
-__device__ __forceinline__ unsigned m2_cv(const unsigned* p) {
-    unsigned v;
-    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-}
-
-__device__ __forceinline__ unsigned m2_clock() {   // (clock() reads both halves and looks whether the upper one has moved: 12 instructions)
-    unsigned c;
-    asm volatile("mov.u32 %0, %%clock;" : "=r"(c));
-    return c;
-}
-// f(0), f(1), .., f(K - 1) with the number as a type
-template <int K, int I = 0, class F>
-__device__ __forceinline__ void m2_each(F f) {
-    if constexpr (I < K) f(std::integral_constant<int, I>{}), m2_each<K, I + 1>(f);
-}
-
-__device__ __forceinline__ void m2_pause(unsigned clocks) {
-    const unsigned t0 = m2_clock();
-#pragma unroll 1
-    while (m2_clock() - t0 < clocks) {}
-}
-
-template <int OFF>
-__device__ __forceinline__ uint32_t m5_ld1(const void* p) {
-    uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1 + %2];" : "=r"(v) : "l"(p), "n"(OFF));
-    return v;
-}
-// stands here until v has come, and gives 0 (z: 0). ptxas counts the loads that are under way and lets a use wait until few enough are left (DEPBAR.LE SB5, n); behind a load that only some warps
-// make (an if, a predicate) it can not know the count and lets everybody wait for the new load too. So: outside of any if, and for all that has been asked for before, ahead of such a load. And
-// everybody must need the 0 for something (the place of x), or ptxas moves the wait into the if
-__device__ __forceinline__ uint32_t m5_here(int v, uint32_t z) {
-    uint32_t r;
-    asm volatile("and.b32 %0, %1, %2;" : "=r"(r) : "r"(v), "r"(z));
-    return r;
-}
-
 __device__ __forceinline__ uint32_t my_ld2b(const void* p) {   // 2 bytes
     uint32_t v;
     asm volatile("ld.global.u16 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t my_of(const int4& v, int i) { return (uint32_t) (i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w); }
-// silu(v) o with the bits of nvcc's v / d (correctly rounded: the same sum of steps), without its slow way unless a lane needs it
-__device__ __forceinline__ float my_silu(float v) {
-    const float d = 1.f + __expf(-v);
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
-    r = fmaf(r, fmaf(-d, r, 1.f), r);
-    float q = __fmul_rn(v, r);
-    q = fmaf(fmaf(-d, q, v), r, q);
-    q = fmaf(fmaf(-d, q, v), r, q);
-    const float a = fabsf(v);
-    if (__builtin_expect(!(d < 0x1p90f && a > 0x1p-30f && a < 0x1p90f), 0)) q = v / d;
-    return q;
-}
-
 struct MoezPlan { int T0, NB0; };   // the first group's tokens and blocks
 inline MoezPlan moez_plan(int T, int blocks) {
     MoezPlan p; p.T0 = T <= 4 ? T : (T + 1) / 2, p.NB0 = T <= 4 ? blocks : (blocks * p.T0 + T / 2) / T;
@@ -642,7 +560,15 @@ inline void launch(const Args& a, cudaStream_t st) {
 inline int64_t gguf_moe_stream_state() { return gguf_moe_stream::kState; }
 inline int64_t gguf_moe_stream_ones() { return gguf_moe_stream::kH; }
 
+/// where the first two launches leave [T] shared gates (0), [T * 8] routing weights (1) and experts (2), [T * 256] shared gate|up
+/// products (3) in scr
+inline int64_t gguf_moe_stream_slot(int64_t i) {
+  using S = gguf_moe_window::Scr;
+  return i == 0 ? S::sg : i == 1 ? S::wt : i == 2 ? S::order : S::hsh;
+}
+
 /// gguf_moe_window_run for 1-8 rows on a card with 56 SMs: the same arguments, without the numbers of blocks of gu and dn.
+/// blocks_in = 0: scr holds the first two launches' results already (hc_step_pascal_moe), only `stream` runs.
 /// scr: gguf_moe_window_scratch() words; state: see above, kept between calls and used by one stream at a time.
 inline void gguf_moe_stream_run(tvm::ffi::TensorView x, tvm::ffi::TensorView rw, tvm::ffi::TensorView sgw, tvm::ffi::TensorView sgu, tvm::ffi::TensorView sdn,
                                 tvm::ffi::TensorView w1, tvm::ffi::TensorView w2, tvm::ffi::TensorView ntok, tvm::ffi::TensorView scr, tvm::ffi::TensorView state,
@@ -678,8 +604,10 @@ inline void gguf_moe_stream_run(tvm::ffi::TensorView x, tvm::ffi::TensorView rw,
   const win::In p{X, static_cast<const __half*>(rw.data_ptr()), static_cast<const __half*>(sgw.data_ptr()), static_cast<const uint8_t*>(sgu.data_ptr()),
                   (long)sgu.stride(0), F + win::Scr::lg, F + win::Scr::hsh, F + win::Scr::sg, T};
   int* sel = I + win::Scr::order;  // the window kernel's list of pairs is not needed here
-  win::in_kernel<<<dim3((int)blocks_in, (T + 3) / 4), 256, 0, st>>>(p);
-  win::route_kernel<true><<<1, max(T, 4) * 32, 0, st>>>(p.lg, nt, T, F + win::Scr::wt, sel, nullptr, nullptr, p.sg);
+  if (blocks_in > 0) {
+    win::in_kernel<<<dim3((int)blocks_in, (T + 3) / 4), 256, 0, st>>>(p);
+    win::route_kernel<true><<<1, max(T, 4) * 32, 0, st>>>(p.lg, nt, T, F + win::Scr::wt, sel, nullptr, nullptr, p.sg);
+  }
   const Args a{static_cast<const uint8_t*>(w1.data_ptr()), static_cast<const uint8_t*>(w2.data_ptr()), static_cast<const uint8_t*>(sdn.data_ptr()), sel,
                F + win::Scr::wt, p.hsh, p.sg, X, reinterpret_cast<float*>(Z), static_cast<__half*>(out.data_ptr()), Z + kH, T, (int)sdn.stride(0)};
   if (type1 == T_Q4_K) {

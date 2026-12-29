@@ -971,6 +971,9 @@ class Envs:
     # Pascal: most rows of a decode or verify step whose MoE block runs in the streamed
     # kernel, up to 8; 0 turns it off (pascal/moe_window.py).
     SGLANG_PASCAL_MOE_STREAM_ROWS = EnvInt(8)
+    # Pascal: most rows of a step whose hyper-connection combine, mix and next products run
+    # as one kernel, up to 4; 0 turns it off (pascal/hc_step.py).
+    SGLANG_PASCAL_HC_STEP_ROWS = EnvInt(4)
     # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
     # torch ones (kernels/ops/attention/qsa_select_blocks.py).
     SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
