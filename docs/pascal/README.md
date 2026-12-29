@@ -261,7 +261,7 @@ one chat, a different real document each time, 256 tokens written, nothing cache
 | 4,000 tokens | 9.3-11.1 s | 362-432 tok/s | 57-62 tok/s |
 | 7,500 tokens | 17.8-18.2 s | 412-422 tok/s | 61-64 tok/s |
 
-After a short prompt it writes 70-73 tok/s. Peak VRAM is 16,071 MiB a card, which leaves 198 MiB, and at least 8 GB of a
+After a short prompt it writes 71-73 tok/s; experts missing from the VRAM slots are copied while the card computes. Peak VRAM is 16,071 MiB a card, which leaves 198 MiB, and at least 8 GB of a
 31 GB PC's RAM stayed free. llama.cpp (9c6a37d) with the same file and texts there wrote 18-20 tok/s and read 259-294. Twenty documents
 of 3,000 to 5,800 tokens read at about 390 tok/s, against about 100 with `SGLANG_PASCAL_MERGED_STEPS=0` on an earlier
 commit, which turns the merged kernels below off; all 80 answers were right with both. Time reading with real text:

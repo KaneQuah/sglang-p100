@@ -364,6 +364,49 @@ __global__ void paged_experts_gather_kernel(
   });
 }
 
+// The same copy for one block that takes all registers of its SM: a block that waits for host memory
+// stalls the blocks that share its SM, and a kernel beside the copy ends with its slowest block.
+// kNarrowDepth loads held at once by kNarrowThreads threads (68 registers, allotted in eights) fill the registers. One
+// SM has little time per load, so there is no division: dividing for every load, as the kernel above
+// does, copied at 1.6 GB/s instead of 2.8 (P100, x4).
+// Two P100s, 4 MiB beside a 199 us mat-vec stand-in: it took 443 us with such a copy (308 at x8),
+// 1,675 us (836) with 32 blocks of 256 threads.
+constexpr int kNarrowDepth = 12;
+constexpr int kNarrowThreads = 896;
+
+__global__ void paged_experts_gather_narrow_kernel(
+    const int64_t* hosts,
+    const int64_t* gpus,
+    const int64_t* row_bytes,
+    int P,
+    const int32_t* src,
+    const int32_t* dst,
+    const int32_t* count) {
+  const int n = *count;
+  for (int i = 0; i < n; ++i) {
+    const long from = src[i], to = dst[i];
+    for_each_tensor(hosts, gpus, row_bytes, P, [&](auto* host, auto* gpu, long row) {
+      const auto* __restrict__ in = host + from * row + threadIdx.x;
+      auto* __restrict__ out = gpu + to * row + threadIdx.x;
+      int left = static_cast<int>(row) - static_cast<int>(threadIdx.x);
+      if constexpr (sizeof(*host) == 16) {
+        constexpr int kStep = kNarrowThreads * kNarrowDepth;
+        for (; left > kStep - kNarrowThreads; left -= kStep, in += kStep, out += kStep) {
+          float4 held[kNarrowDepth];
+#pragma unroll
+          for (int d = 0; d < kNarrowDepth; ++d)
+            held[d] = in[d * kNarrowThreads];
+#pragma unroll
+          for (int d = 0; d < kNarrowDepth; ++d)
+            out[d * kNarrowThreads] = held[d];
+        }
+      }
+      for (; left > 0; left -= kNarrowThreads, in += kNarrowThreads, out += kNarrowThreads)
+        *out = *in;
+    });
+  }
+}
+
 // Copies host row ``rows[i]`` into GPU slot ``slots[i]`` element by element, one way: the row
 // keeps its expert and nothing is written back (inclusive host rows). Rows below zero are skipped.
 __global__ void paged_experts_rows_to_slots_kernel(
@@ -584,6 +627,18 @@ void paged_experts_gather(
   // An empty plan exits at once. A copy beside compute (pre-copy) takes a narrow grid: 32 blocks
   // overlap a layer's compute 0.88-0.95 at -1.6 % bandwidth, 256 blocks 0.32 (RTX 5070 Ti).
   RuntimeCheck(blocks >= 1 && blocks <= 4096, "paged_experts_gather: blocks out of range: ", blocks);
+  if (blocks == 1) {
+    LaunchKernel(1, kNarrowThreads, device_.unwrap())(
+        paged_experts_gather_narrow_kernel,
+        static_cast<const int64_t*>(hosts.data_ptr()),
+        static_cast<const int64_t*>(gpus.data_ptr()),
+        static_cast<const int64_t*>(row_bytes.data_ptr()),
+        static_cast<int>(P.unwrap()),
+        static_cast<const int32_t*>(src.data_ptr()),
+        static_cast<const int32_t*>(dst.data_ptr()),
+        static_cast<const int32_t*>(count.data_ptr()));
+    return;
+  }
   LaunchKernel(static_cast<int>(blocks), 256, device_.unwrap())(
       paged_experts_gather_kernel,
       static_cast<const int64_t*>(hosts.data_ptr()),

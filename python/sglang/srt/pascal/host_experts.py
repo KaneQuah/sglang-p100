@@ -107,6 +107,14 @@ def to_host_mapped(t: torch.Tensor, layer_id=None) -> torch.Tensor:
     return view
 
 
+# Blocks of a copy that runs beside compute: one that fills its SM, so no other waits with it.
+_BESIDE_COMPUTE_BLOCKS = 1
+
+
+def _route_key(topk_ids: torch.Tensor):
+    return topk_ids.data_ptr(), topk_ids.shape
+
+
 class ExpertSlots:
     """The experts a host layer used last, kept in VRAM (SGLANG_PASCAL_EXPERT_SLOTS).
 
@@ -161,17 +169,45 @@ class ExpertSlots:
         self._src = state(self.num_slots, 0)
         self._dst = state(self.num_slots, 0)
         self._count = state(1, 0)
+        self._begun = None  # ``begin``'s routes, until ``resident`` takes them
 
     def holds(self, topk_ids: torch.Tensor) -> bool:
         """Whether every routed expert of the batch is sure to get a slot."""
         return 0 < topk_ids.numel() <= self.num_slots
 
+    def begin(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> None:
+        """Start copying a small batch's missing experts beside the kernels that follow;
+        ``resident`` for the same routes then waits for the copies."""
+        self._finish_begun()
+        if not self.holds(topk_ids):
+            return
+        routes = self._decide(topk_weights, topk_ids)
+        streams = _Streams(topk_ids.device)
+        copied = streams.start(
+            streams.computed(), lambda: self._gather(_BESIDE_COMPUTE_BLOCKS)
+        )
+        self._begun = _route_key(topk_ids), routes, copied, streams
+
+    def _finish_begun(self):
+        """The routes begun last, once their copies are ordered before what follows."""
+        if self._begun is None:
+            return None, None
+        key, routes, copied, streams = self._begun
+        self._begun = None
+        streams.wait(copied)
+        return key, routes
+
     def resident(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor):
         """(w1, w2, weights, slot ids) of the batch; ids < 0 get weight 0."""
-        from sglang.kernels.ops.moe.paged_experts import (
-            paged_experts_decide,
-            paged_experts_gather,
-        )
+        key, routes = self._finish_begun()
+        if key != _route_key(topk_ids):
+            routes = self._decide(topk_weights, topk_ids)
+            self._gather()
+        return *self.tables, *routes
+
+    def _decide(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor):
+        """Plan the copies; (weights, slot ids) of the batch."""
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
 
         ids = topk_ids.to(torch.int32).contiguous().view(-1)
         weights = topk_weights.float().contiguous().view(-1)
@@ -189,6 +225,12 @@ class ExpertSlots:
             slot_ids,
             slot_weights,
         )
+        shape = topk_ids.shape
+        return slot_weights.view(shape), slot_ids.view(shape)
+
+    def _gather(self, blocks: int = 256) -> None:
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_gather
+
         paged_experts_gather(
             self._host_ptrs,
             self._table_ptrs,
@@ -196,9 +238,8 @@ class ExpertSlots:
             self._src,
             self._dst,
             self._count,
+            blocks=blocks,
         )
-        shape = topk_ids.shape
-        return *self.tables, slot_weights.view(shape), slot_ids.view(shape)
 
     def can_run_in_pieces(self) -> bool:
         """The plan is made on the CPU, which a captured graph cannot replay."""
@@ -213,6 +254,7 @@ class ExpertSlots:
         filled on a side stream while the experts in the other half compute. They end up
         holding the batch's most used experts, for the tokens that follow. Waits for the
         GPU once, for the routes."""
+        self._finish_begun()
         num_experts = self._expert_slot.numel()
         ids = topk_ids.to(torch.int32).clamp_min(-1)
         counts = torch.bincount(ids.flatten() + 1, minlength=num_experts + 1)[1:]
@@ -323,16 +365,32 @@ class _Streams:
     def computed(self):
         return torch.cuda.current_stream().record_event() if self._on else None
 
-    def copy(self, after, copy) -> None:
-        """Run ``copy`` once ``after`` has passed; later kernels wait for it."""
+    def start(self, after, copy):
+        """Run ``copy`` once ``after`` has passed; returns its end, for ``wait``."""
         if not self._on:
             copy()
-            return
+            return None
         self._side.wait_event(after)
         with torch.cuda.stream(self._side):
             copy()
-            done = self._side.record_event()
-        torch.cuda.current_stream().wait_event(done)
+            return self._side.record_event()
+
+    def wait(self, copied) -> None:
+        """Later kernels of the current stream wait for ``copied``."""
+        if self._on:
+            torch.cuda.current_stream().wait_event(copied)
+
+    def copy(self, after, copy) -> None:
+        """Run ``copy`` once ``after`` has passed; later kernels wait for it."""
+        self.wait(self.start(after, copy))
+
+
+def begin_experts(module, topk_output) -> None:
+    """Start a RAM layer's copies of the routed experts (``ExpertSlots.begin``), for a model
+    that knows a layer's routes before it needs the experts. Other layers: nothing."""
+    slots = getattr(module, "_pascal_expert_slots", None)
+    if slots is not None and _stager is None:
+        slots.begin(topk_output[0], topk_output[1])
 
 
 def finalize_host_module(module) -> None:
