@@ -84,7 +84,7 @@ del _mod, _fn
 _register_op("attention.qk_norm_rope", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op("attention.dcp_push_combine", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op("attention.qsa_select_blocks", KernelBackend.JIT, capabilities=CUDA_ONLY)
-for _fn in ("mix", "control", "heads", "dense", "router"):
+for _fn in ("mix", "heads", "dense", "router"):
     _register_op(
         f"attention.inkling2_{_fn}",
         KernelBackend.JIT,

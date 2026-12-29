@@ -92,32 +92,55 @@ struct MixParams {
   // Norms of the mixes: out [T, max(Q, 1), D] fp16
   const float4* norm;  // [max(Q, 1), D]
   uint2* out;
-  // Loop: C controller inputs. mixes [T, C, D], pairs [T, C, 2 D] fp16
-  int C;
+  // Loop: C controllers. inputs [T, C, D] = mix - tanh(forget h) mix + tanh(gain h) message, h = down (mix, message),
+  // where down reads both normalized. fp16: down [R, 2 D], gain and forget [D, R]
+  const uint4 *down[kMaxQueries], *gain[kMaxQueries], *forget[kMaxQueries];
   const float4* bank;             // [T, kBank, D]; null reads the messages of an earlier call
   const float4* message_queries;  // [kInputs, D]
   float4* messages;               // [T, kInputs, D]
-  float4* mixes;
-  uint2* pairs;
+  float* inputs;
   float mix_eps, norm_eps;
-  uint64_t* meeting;  // [T, kMeeting], see grid_sums
+  uint64_t* meeting;  // [T, meeting_size], see grid_sums
+  int first;          // token of the first blocks
 };
 
-constexpr int kMixThreads = 96;  // a block of mix_kernel
+constexpr int kMixThreads = 96;    // a block of mix_kernel
+constexpr int kLoopThreads = 256;  // of loop_kernel, whose first warp does the mixing
+constexpr int kRank = 64;          // of the loop controllers
 constexpr int kMaxSums = 64;
-// Room for a token's grid_sums, in 8 bytes: a counter, then the warps' sums
+// Where a token's blocks meet, in 8 bytes: a counter, a warp's sums, a loop_kernel block's part of the controllers
 template <int D>
 __device__ __host__ constexpr int meeting_size() {
-  return 8 + D / 4 / 32 * kMaxSums / 2;
+  return 8 + D / 4 / 32 * (kMaxSums + kMaxQueries * kRank) / 2;
 }
 
-// Adds up the columns of v over a token's blocks; every thread gets all sums, the same bits. The blocks wait for
-// each other, so they must all fit on the card at once. ``meeting`` counts the blocks that came, over all calls: it
-// starts at 0, and calls that share it run one after the other.
-template <int N>
+// One thread of each of a token's blocks: returns once all of them came. So they must all fit on the card at once.
+// The counter counts over all calls: it starts at 0, and calls that share it run one after the other. Kernels with
+// different numbers of blocks share it, so each block adds its ``share`` of a sum, ``all``, that they have in common.
+// What other threads wrote before is seen after it if they made a __threadfence and the block synchronized.
+__device__ __forceinline__ void meet(uint64_t* meeting, int share, int all) {
+  const uint64_t came = atomicAdd(reinterpret_cast<unsigned long long*>(meeting), (unsigned long long)share);
+  const uint64_t goal = (came / all + 1) * all;
+  while (*reinterpret_cast<const volatile uint64_t*>(meeting) < goal) {
+  }
+  __threadfence();
+}
+
+template <int THREADS>
+__device__ __forceinline__ void sync_first() {
+  if constexpr (THREADS == 32) {
+    __syncwarp();
+  } else {
+    __syncthreads();
+  }
+}
+
+// Adds up the columns of v over the first THREADS threads of a token's blocks; each of these gets all sums, the same
+// bits.
+template <int THREADS, int N>
 __device__ __forceinline__ void grid_sums(float (&v)[N], uint64_t* meeting, int block, int blocks) {
-  static_assert(N <= kMaxSums && N <= kMixThreads);
-  constexpr int kWarps = kMixThreads / 32;
+  static_assert(N <= kMaxSums);
+  constexpr int kWarps = THREADS / 32;
   const int tid = threadIdx.x, lane = tid & 31;
   auto* parts = reinterpret_cast<float*>(meeting + 8);
   float* mine = parts + (block * kWarps + (tid >> 5)) * kMaxSums;
@@ -130,23 +153,17 @@ __device__ __forceinline__ void grid_sums(float (&v)[N], uint64_t* meeting, int 
   for (int i = 0; i < N; ++i)
     if ((i & 31) == lane) mine[i] = v[i];
   __threadfence();
-  __syncthreads();
-  if (tid == 0) {
-    const uint64_t came = atomicAdd(reinterpret_cast<unsigned long long*>(meeting), 1ull);
-    const uint64_t all = (came / blocks + 1) * blocks;
-    while (*reinterpret_cast<const volatile uint64_t*>(meeting) < all) {
-    }
-    __threadfence();
-  }
-  __syncthreads();
+  sync_first<THREADS>();
+  if (tid == 0) meet(meeting, kWarps, blocks * kWarps);  // counts warps of 128 columns
+  sync_first<THREADS>();
   __shared__ float sums[N];
-  if (tid < N) {
+  for (int i = tid; i < N; i += THREADS) {
     float sum = 0.f;
     for (int w = 0; w < blocks * kWarps; ++w)
-      sum += __ldcg(parts + w * kMaxSums + tid);
-    sums[tid] = sum;
+      sum += __ldcg(parts + w * kMaxSums + i);
+    sums[i] = sum;
   }
-  __syncthreads();
+  sync_first<THREADS>();
 #pragma unroll
   for (int i = 0; i < N; ++i)
     v[i] = sums[i];
@@ -189,16 +206,22 @@ __device__ __forceinline__ void softmax(float* v, float scale) {
     v[i] *= inv;
 }
 
-// 4 columns a thread; grid (blocks of a token, tokens). The one meeting of a token's blocks takes all products of
-// two vectors that the softmaxes and the norms of the mixes need. N of the states are read, x is the next.
-template <int D, bool LOOP, int N>
-__global__ void __launch_bounds__(kMixThreads) mix_kernel(const MixParams p) {
+// The mixes of token t and with LOOP the messages, and their squares, in columns 4 tid .. 4 tid + 3; for the first
+// THREADS threads of a block. The one meeting of a token's blocks takes all products of two vectors that the
+// softmaxes and the norms of the mixes need. N of the states are read, x is the next.
+template <int D, bool LOOP, int N, int THREADS>
+__device__ __forceinline__ void mixes_of(
+    const MixParams& p,
+    int t,
+    float4 (&mix)[kMaxQueries],
+    float4 (&message)[kInputs],
+    float (&s)[kMaxQueries + kInputs]) {
   constexpr int D4 = D / 4, S = N + 1, kStatePairs = S * (S + 1) / 2, kBankPairs = kBank * (kBank + 1) / 2;
   constexpr int kScores = kStatePairs, kBankScores = kScores + kMaxQueries * S;
   constexpr int kBankProducts = kBankScores + kInputs * kBank, kMessage = kBankProducts + kBankPairs;
   constexpr int kSums = LOOP ? kMessage + 1 : kBankScores;
-  static_assert(D4 % kMixThreads == 0);
-  const int tid = blockIdx.x * kMixThreads + threadIdx.x, t = blockIdx.y;
+  static_assert(D4 % THREADS == 0);
+  const int tid = blockIdx.x * THREADS + threadIdx.x;
   const float per_column = 1.f / D;
 
   float4 x = zero4();
@@ -260,7 +283,7 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(const MixParams p) {
     if (!new_messages) last_message = p.messages[((int64_t)t * kInputs + kInputs - 1) * D4 + tid];
     v[kMessage] = dot(last_message, last_message);
   }
-  grid_sums<kSums>(v, p.meeting + (int64_t)t * meeting_size<D>(), blockIdx.x, gridDim.x);
+  grid_sums<THREADS>(v, p.meeting + (int64_t)t * meeting_size<D>(), blockIdx.x, gridDim.x);
 
   const float x_square = v[tri(N, N)];
   const float inv = rsqrtf(fmaf(x_square, per_column, p.mix_eps)), scale = rsqrtf((float)D);
@@ -271,8 +294,6 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(const MixParams p) {
 #pragma unroll
   for (int j = 0; j < S; ++j)
     v[tri(N, j)] *= j == N ? inv * inv : inv;
-  float4 mix[kMaxQueries], message[kInputs];
-  float s[kMaxQueries + kInputs];  // squares of the mixes, then of the messages
 #pragma unroll
   for (int q = 0; q < kMaxQueries; ++q) {
     float* w = v + kScores + q * S;
@@ -304,111 +325,128 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(const MixParams p) {
       }
     }
   }
+}
 
-  const int Q = max(p.Q, 1);
-  if constexpr (!LOOP) {
+// 4 columns a thread; grid (blocks of a token, tokens)
+template <int D, int N>
+__global__ void __launch_bounds__(kMixThreads) mix_kernel(const MixParams p) {
+  constexpr int D4 = D / 4;
+  const int tid = blockIdx.x * kMixThreads + threadIdx.x, t = blockIdx.y + p.first, Q = max(p.Q, 1);
+  float4 mix[kMaxQueries], message[kInputs];
+  float s[kMaxQueries + kInputs];
+  mixes_of<D, false, N, kMixThreads>(p, t, mix, message, s);
 #pragma unroll
-    for (int q = 0; q < kMaxQueries; ++q) {
-      if (q >= Q || p.norm == nullptr) break;
-      const float unit = rsqrtf(fmaf(s[q], per_column, p.norm_eps));
-      const float4 w = p.norm[q * D4 + tid];
-      p.out[((int64_t)t * Q + q) * D4 + tid] = to_half4(fma4(unit, mul4(mix[q], w), zero4()));
-    }
-  } else {
-#pragma unroll
-    for (int c = 0; c < kMaxQueries; ++c) {
-      if (c >= p.C) break;
-      const int q = c < Q ? c : 0, i = p.C == 1 ? kInputs - 1 : c;
-      float4 m = mix[0], other = message[0];
-      float mix_sum = s[0], other_sum = s[kMaxQueries];
-#pragma unroll
-      for (int k = 1; k < kMaxQueries; ++k) {
-        if (k == q) {
-          m = mix[k];
-          mix_sum = s[k];
-        }
-      }
-#pragma unroll
-      for (int k = 1; k < kInputs; ++k) {
-        if (k == i) {
-          other = message[k];
-          other_sum = s[kMaxQueries + k];
-        }
-      }
-      const int64_t row = (int64_t)t * p.C + c;
-      p.mixes[row * D4 + tid] = m;
-      p.pairs[2 * row * D4 + tid] = to_half4(fma4(rsqrtf(fmaf(mix_sum, per_column, p.mix_eps)), m, zero4()));
-      p.pairs[(2 * row + 1) * D4 + tid] =
-          to_half4(fma4(rsqrtf(fmaf(other_sum, per_column, p.mix_eps)), other, zero4()));
-    }
+  for (int q = 0; q < kMaxQueries; ++q) {
+    if (q >= Q || p.norm == nullptr) break;
+    const float unit = rsqrtf(fmaf(s[q], 1.f / D, p.norm_eps));
+    const float4 w = p.norm[q * D4 + tid];
+    p.out[((int64_t)t * Q + q) * D4 + tid] = to_half4(fma4(unit, mul4(mix[q], w), zero4()));
   }
 }
 
-// hidden [T, C, R] = pairs [T, C, 2 D] @ down[c]^T; a block a row of a controller's matrix.
-template <int D, int R>
-__global__ void __launch_bounds__(192) controller_down_kernel(
-    const uint4* const* __restrict__ down, const uint4* __restrict__ pairs, float* __restrict__ hidden, int C) {
-  constexpr int kLoads = 2 * D / 8 / 192;
-  static_assert(kLoads * 192 * 8 == 2 * D, "whole 16-byte loads for every thread");
-  const int tid = threadIdx.x, c = blockIdx.x / R, r = blockIdx.x % R, t = blockIdx.y;
-  const uint4* row = down[c] + r * (2 * D / 8);
-  const uint4* x = pairs + ((int64_t)t * C + c) * (2 * D / 8);
-  uint4 w[kLoads];
+// The mixes and their C controllers; grid (blocks of 128 columns of a token, tokens). The first warp makes the block's
+// columns of the mixes. Then all multiply: ``down`` in the block's columns, whose sums over the blocks take a second
+// meeting, and the block's rows of ``gain`` and ``forget``.
+template <int D, int N, int C>
+__global__ void __launch_bounds__(kLoopThreads) loop_kernel(const MixParams p) {
+  constexpr int kColumns = 128, kWarps = kLoopThreads / 32, kRows = kRank / kWarps;
+  static_assert(D % kColumns == 0 && kRank == 64);
+  __shared__ __align__(16) float4 raw[C][2][kColumns / 4];  // mix and message
+  __shared__ float unit[C][2];
+  __shared__ __align__(16) float hidden[C * kRank];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, b = blockIdx.x, t = blockIdx.y + p.first;
+  uint64_t* meeting = p.meeting + (int64_t)t * meeting_size<D>();
+
+  // Rows warp + 8 i of a controller; lanes 0-15 the mix's columns, 16-31 the message's
+  uint4 w[kRows];
+  const auto fetch_down = [&](int c) {
+    const uint4* from = p.down[c] + warp * (D / 4) + (lane >> 4) * (D / 8) + b * (kColumns / 8) + (lane & 15);
 #pragma unroll
-  for (int i = 0; i < kLoads; ++i)
-    w[i] = __ldcg(row + i * 192 + tid);
-  float sum = 0.f;
+    for (int i = 0; i < kRows; ++i)
+      w[i] = __ldcg(from + i * kWarps * (D / 4));
+  };
+  // 16 lanes a row of the block, 8 for each matrix: rows (tid >> 4) + 16 i
+  const int part = lane & 7, group = tid >> 4;
+  const auto fetch_up = [&](int c) {
+    const uint4* from = ((lane & 8) ? p.forget[c] : p.gain[c]) + (b * kColumns + group) * (kRank / 8) + part;
 #pragma unroll
-  for (int i = 0; i < kLoads; ++i) {
-    const uint4 v = __ldcg(x + i * 192 + tid);
-    sum += dot(half4(make_uint2(w[i].x, w[i].y)), half4(make_uint2(v.x, v.y)));
-    sum += dot(half4(make_uint2(w[i].z, w[i].w)), half4(make_uint2(v.z, v.w)));
+    for (int i = 0; i < kRows; ++i)
+      w[i] = __ldcg(from + i * 2 * kWarps * (kRank / 8));
+  };
+
+  fetch_down(0);
+  if (warp == 0) {
+    float4 mix[kMaxQueries], message[kInputs];
+    float s[kMaxQueries + kInputs];
+    mixes_of<D, true, N, 32>(p, t, mix, message, s);
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const bool own = c < p.Q;  // or all take the first mix
+      const int i = C == 1 ? kInputs - 1 : c;
+      const float4 m = own ? mix[c] : mix[0];
+      raw[c][0][lane] = m;
+      raw[c][1][lane] = message[i];
+      if (lane == 0) {
+        unit[c][0] = rsqrtf(fmaf(own ? s[c] : s[0], 1.f / D, p.mix_eps));
+        unit[c][1] = rsqrtf(fmaf(s[kMaxQueries + i], 1.f / D, p.mix_eps));
+      }
+    }
   }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
-    sum += __shfl_xor_sync(0xffffffffu, sum, o);
-  __shared__ float parts[6];
-  if ((tid & 31) == 0) parts[tid >> 5] = sum;
   __syncthreads();
-  if (tid == 0) hidden[((int64_t)t * C + c) * R + r] = parts[0] + parts[1] + parts[2] + parts[3] + parts[4] + parts[5];
-}
 
-// out [T, C, D] = x - tanh(forget[c] h) x + tanh(gain[c] h) message; 16 lanes an output, 8 for each matrix.
-template <int D, int R>
-__global__ void __launch_bounds__(256) controller_up_kernel(
-    const uint4* const* __restrict__ gain,
-    const uint4* const* __restrict__ forget,
-    const float* __restrict__ hidden,
-    const float* __restrict__ mixes,
-    const float* __restrict__ messages,
-    float* __restrict__ out,
-    int C) {
-  static_assert(R == 64, "a row is 8 loads of 16 bytes");
-  const int tid = threadIdx.x, c = blockIdx.y, t = blockIdx.z, lane = tid & 15, part = lane & 7;
-  const bool is_gain = lane < 8;
-  const uint4* w = is_gain ? gain[c] : forget[c];
-  const int64_t row = (int64_t)t * C + c;
-  const float4* h = reinterpret_cast<const float4*>(hidden + row * R) + 2 * part;
-  const float4 h0 = h[0], h1 = h[1];
-  uint4 v[2];
-  int d[2];
+  float* parts = reinterpret_cast<float*>(meeting + 8) + D / 128 * kMaxSums;
 #pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    d[i] = blockIdx.x * 32 + i * 16 + (tid >> 4);
-    v[i] = __ldcg(w + d[i] * (R / 8) + part);
+  for (int c = 0; c < C; ++c) {
+    float sums[kRows];
+    const float4 *x = raw[c][lane >> 4] + 2 * (lane & 15), x0 = x[0], x1 = x[1];
+    const float scale = unit[c][lane >> 4];
+#pragma unroll
+    for (int i = 0; i < kRows; ++i)
+      sums[i] = scale * (dot(half4(make_uint2(w[i].x, w[i].y)), x0) + dot(half4(make_uint2(w[i].z, w[i].w)), x1));
+    if (c + 1 < C)
+      fetch_down(c + 1);
+    else
+      fetch_up(0);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+      for (int i = 0; i < kRows; ++i)
+        sums[i] += __shfl_xor_sync(0xffffffffu, sums[i], o);
+#pragma unroll
+    for (int i = 0; i < kRows; ++i)
+      if (i == lane) parts[b * kMaxQueries * kRank + c * kRank + warp + i * kWarps] = sums[i];
   }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) meet(meeting, 1, gridDim.x);
+  __syncthreads();
+  if (tid < C * kRank) {
+    float sum = 0.f;
+    for (int i = 0; i < (int)gridDim.x; ++i)
+      sum += __ldcg(parts + i * kMaxQueries * kRank + tid);
+    hidden[tid] = sum;
+  }
+  __syncthreads();
+
 #pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    float sum = dot(half4(make_uint2(v[i].x, v[i].y)), h0) + dot(half4(make_uint2(v[i].z, v[i].w)), h1);
+  for (int c = 0; c < C; ++c) {
+    const float4 *h = reinterpret_cast<const float4*>(hidden + c * kRank) + 2 * part, h0 = h[0], h1 = h[1];
+    float sums[kRows];
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1)
-      sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    sum = tanhf(sum);
-    const float other = __shfl_xor_sync(0xffffffffu, sum, 8);
-    if (lane == 0) {
-      const float x = mixes[row * D + d[i]];
-      const float m = messages[((int64_t)t * kInputs + (C == 1 ? kInputs - 1 : c)) * D + d[i]];
-      out[row * D + d[i]] = fmaf(sum, m, fmaf(-other, x, x));
+    for (int i = 0; i < kRows; ++i)
+      sums[i] = dot(half4(make_uint2(w[i].x, w[i].y)), h0) + dot(half4(make_uint2(w[i].z, w[i].w)), h1);
+    if (c + 1 < C) fetch_up(c + 1);
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1)
+        sums[i] += __shfl_xor_sync(0xffffffffu, sums[i], o);
+      const float gain = tanhf(sums[i]), forget = __shfl_xor_sync(0xffffffffu, gain, 8);
+      if ((lane & 15) == 0) {
+        const int d = group + i * 2 * kWarps;
+        const float x = reinterpret_cast<const float*>(raw[c][0])[d], m = reinterpret_cast<const float*>(raw[c][1])[d];
+        p.inputs[((int64_t)t * C + c) * D + b * kColumns + d] = fmaf(gain, m, fmaf(-forget, x, x));
+      }
     }
   }
 }
@@ -728,7 +766,9 @@ inline ConvState conv_state(
 
 /// The next inputs of a layer. x [T, D]; delta [T, D] fp16 goes through the convolution (taps, cache) and becomes
 /// x_new with x added if add. states [T, 5, D]: rows below n are read, row n written. Without a loop, out
-/// [T, max(Q, 1), D] fp16 gets the normalized mixes, if norm is given; with controllers, mixes, pairs and messages.
+/// [T, max(Q, 1), D] fp16 gets the normalized mixes, if norm is given. In a loop, inputs [T, C, D] gets the mixes
+/// after their controllers. controllers: int64 [3, C] on the CPU, the addresses of the fp16 matrices down [64, 2 D],
+/// gain and forget [D, 64], which the caller checked and keeps alive.
 template <int D>
 void inkling2_mix_run(
     tvm::ffi::TensorView x,
@@ -749,8 +789,8 @@ void inkling2_mix_run(
     inkling2_step::OptionalTensor bank,
     inkling2_step::OptionalTensor message_queries,
     inkling2_step::OptionalTensor messages,
-    inkling2_step::OptionalTensor mixes,
-    inkling2_step::OptionalTensor pairs,
+    inkling2_step::OptionalTensor controllers,
+    inkling2_step::OptionalTensor inputs,
     tvm::ffi::TensorView meeting,
     double mix_eps,
     double norm_eps) {
@@ -789,20 +829,24 @@ void inkling2_mix_run(
   p.queries = at<const float4>(queries);
   p.mix_eps = static_cast<float>(mix_eps);
   p.norm_eps = static_cast<float>(norm_eps);
-  const bool loop = pairs.has_value();
+  const bool loop = inputs.has_value();
   const int rows = std::max(p.Q, 1);
   if (loop) {
-    check(pairs.value(), {T, C, 2 * D}, true);
-    check(mixes.value(), {T, C, D}, false);
+    check(inputs.value(), {T, C, D}, false);
     check(messages.value(), {T, kInputs, D}, false);
-    p.C = static_cast<int>(C.unwrap());
-    CHECK_HOST(p.C == 1 || p.C == kMaxQueries) << "inkling2_mix: " << p.C << " controllers";
+    TensorMatcher({3, C}).with_dtype<int64_t>().with_device<kDLCPU>().verify(controllers.value());
+    CHECK_HOST(C.unwrap() == 1 || C.unwrap() == kMaxQueries) << "inkling2_mix: " << C.unwrap() << " controllers";
+    const auto* table = static_cast<const int64_t*>(controllers.value().data_ptr());
+    for (int c = 0; c < C.unwrap(); ++c) {
+      p.down[c] = reinterpret_cast<const uint4*>(table[c]);
+      p.gain[c] = reinterpret_cast<const uint4*>(table[C.unwrap() + c]);
+      p.forget[c] = reinterpret_cast<const uint4*>(table[2 * C.unwrap() + c]);
+    }
     if (bank.has_value()) {
       check(bank.value(), {T, kBank, D}, false);
       check(message_queries.value(), {kInputs, D}, false);
     }
-    p.pairs = at<uint2>(pairs);
-    p.mixes = at<float4>(mixes);
+    p.inputs = at<float>(inputs);
     p.messages = at<float4>(messages);
     p.bank = at<const float4>(bank);
     p.message_queries = at<const float4>(message_queries);
@@ -818,12 +862,19 @@ void inkling2_mix_run(
   TensorMatcher({most, meeting_size<D>()}).with_dtype<int64_t>().with_device(device).verify(meeting);
   CHECK_HOST(tokens <= most.unwrap()) << "inkling2_mix: " << tokens << " tokens at once";
   p.meeting = static_cast<uint64_t*>(meeting.data_ptr());
-  LaunchKernel launch(dim3(D / 4 / kMixThreads, tokens), kMixThreads, device.unwrap());
+  // The blocks of a few tokens at a time, which certainly fit on the card together
+  constexpr uint32_t kAtOnce = 4;
   const auto run = [&]<int N>() {
-    if (loop) {
-      launch(mix_kernel<D, true, N>, p);
-    } else {
-      launch(mix_kernel<D, false, N>, p);
+    for (uint32_t first = 0; first < tokens; first += kAtOnce) {
+      p.first = static_cast<int>(first);
+      const uint32_t some = std::min(kAtOnce, tokens - first);
+      if (!loop) {
+        LaunchKernel(dim3(D / 4 / kMixThreads, some), kMixThreads, device.unwrap())(mix_kernel<D, N>, p);
+      } else if (C.unwrap() == 1) {
+        LaunchKernel(dim3(D / 128, some), kLoopThreads, device.unwrap())(loop_kernel<D, N, 1>, p);
+      } else {
+        LaunchKernel(dim3(D / 128, some), kLoopThreads, device.unwrap())(loop_kernel<D, N, kMaxQueries>, p);
+      }
     }
   };
   static_assert(kMaxStates == 5);
@@ -832,43 +883,6 @@ void inkling2_mix_run(
   if (n == 2) run.template operator()<2>();
   if (n == 3) run.template operator()<3>();
   if (n == 4) run.template operator()<4>();
-}
-
-/// The controllers of a loop: out [T, C, D] = mixes overwritten by messages. table: device addresses of the fp16
-/// matrices, int64 [3, C]: down [R, 2 D], gain [D, R], forget [D, R]; the caller checked them.
-template <int D, int R>
-void inkling2_control_run(
-    tvm::ffi::TensorView pairs,
-    tvm::ffi::TensorView mixes,
-    tvm::ffi::TensorView messages,
-    tvm::ffi::TensorView table,
-    tvm::ffi::TensorView hidden,
-    tvm::ffi::TensorView out) {
-  using namespace host;
-  using namespace inkling2_step;
-  auto device = SymbolicDevice{};
-  auto T = SymbolicSize{"tokens"}, C = SymbolicSize{"controllers"};
-  TensorMatcher({T, C, 2 * D}).with_dtype<fp16_t>().with_device<kDLGPU>(device).ensure_alignment(16).verify(pairs);
-  TensorMatcher({T, C, D}).with_dtype<fp32_t>().with_device(device).verify(mixes).verify(out);
-  TensorMatcher({T, kInputs, D}).with_dtype<fp32_t>().with_device(device).verify(messages);
-  TensorMatcher({3, C}).with_dtype<int64_t>().with_device(device).verify(table);
-  TensorMatcher({T, C, R}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(hidden);
-  const auto tokens = static_cast<uint32_t>(T.unwrap()), c = static_cast<uint32_t>(C.unwrap());
-  CHECK_HOST(c == 1 || c == 3) << "inkling2_control: " << c << " controllers";
-  if (tokens == 0) return;
-  const auto* matrices = static_cast<const uint4* const*>(table.data_ptr());
-  auto* h = static_cast<float*>(hidden.data_ptr());
-  LaunchKernel(dim3(c * R, tokens), 192, device.unwrap())(
-      controller_down_kernel<D, R>, matrices, static_cast<const uint4*>(pairs.data_ptr()), h, static_cast<int>(c));
-  LaunchKernel(dim3(D / 32, c, tokens), 256, device.unwrap())(
-      controller_up_kernel<D, R>,
-      matrices + c,
-      matrices + 2 * c,
-      h,
-      static_cast<const float*>(mixes.data_ptr()),
-      static_cast<const float*>(messages.data_ptr()),
-      static_cast<float*>(out.data_ptr()),
-      static_cast<int>(c));
 }
 
 /// From the projections of a token to what attention reads: the convolutions of keys and values, the clips, the

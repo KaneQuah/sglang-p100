@@ -91,14 +91,20 @@ __device__ __forceinline__ float top2(uint32_t v, float top) {
   return fmaxf(top, fmaxf(fabsf(f.x), fabsf(f.y)));
 }
 
-// Ends with a barrier.
-template <int GROUPS>
-__device__ __forceinline__ void stage(Staged s, const __half* __restrict__ x) {
+// Ends with a barrier. ``meanwhile`` runs while the first inputs are on their way.
+template <int GROUPS, typename F>
+__device__ __forceinline__ void stage(Staged s, const __half* __restrict__ x, F meanwhile) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const uint4* from = reinterpret_cast<const uint4*>(x) + 2 * threadIdx.x;
+  uint4 p, q;
+  if (threadIdx.x < GROUPS) p = __ldcg(from), q = __ldcg(from + 1);
+  meanwhile();
   float top = 0.f;
   for (int g = threadIdx.x; g < GROUPS; g += blockDim.x) {
-    const uint4* from = reinterpret_cast<const uint4*>(x) + 2 * g;
-    const uint4 p = from[0], q = from[1];
+    if (g != threadIdx.x) {
+      from += 2 * blockDim.x;
+      p = __ldcg(from), q = __ldcg(from + 1);
+    }
     top = top2(p.w, top2(p.z, top2(p.y, top2(p.x, top))));
     top = top2(q.w, top2(q.z, top2(q.y, top2(q.x, top))));
     s.a[g] = p;
@@ -189,20 +195,18 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_nvfp4_kernel(
   Routes<TOPK>& routes = *reinterpret_cast<Routes<TOPK>*>(smem);
   const Staged xs = staged(smem + (sizeof(Routes<TOPK>) + 15) / 16 * 16, G);
   const int lane = threadIdx.x & 31, warps = blockDim.x >> 5, stride = gridDim.x * warps, t = blockIdx.y;
-  if (threadIdx.x < TOPK) {
-    const int e = ids[t * TOPK + threadIdx.x];
-    routes.rows[threadIdx.x] = w + (int64_t)max(e, 0) * (2 * I) * RB;
-    routes.unit[threadIdx.x] = e < 0 ? 0.f : scales[e] * kScaleUnit;
-  }
-  __syncthreads();
+  int at = blockIdx.x * warps + (threadIdx.x >> 5);
+  // The first row is on its way before anything waits for the scales or the inputs.
+  const int mine = threadIdx.x < TOPK ? ids[t * TOPK + threadIdx.x] : 0;
+  const int first = at < TOPK * I ? ids[t * TOPK + at / I] : 0;
   struct Rows {
     uint4 quad[2 * QUADS + 1][2];
     uint32_t quad_scales[QUADS + 1][2];
     uint2 rest[STRIPS + 1];
     uint32_t rest_scale[STRIPS + 1];
   } next;
-  const auto fetch = [&](int at) {
-    const uint8_t* gate = routes.rows[at / I] + (int64_t)(at % I) * RB;
+  const auto fetch = [&](const uint8_t* matrix, int at) {
+    const uint8_t* gate = matrix + (int64_t)(at % I) * RB;
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
       const uint8_t* row = gate + r * I * RB;
@@ -223,14 +227,18 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_nvfp4_kernel(
       next.rest_scale[i] = __ldcg(row + 8 * G + g);
     }
   };
-  int at = blockIdx.x * warps + (threadIdx.x >> 5);
-  if (at < TOPK * I) fetch(at);
-  stage<G>(xs, x + (int64_t)t * K);
+  stage<G>(xs, x + (int64_t)t * K, [&]() {
+    if (at < TOPK * I) fetch(w + (int64_t)max(first, 0) * (2 * I) * RB, at);
+    if (threadIdx.x < TOPK) {
+      routes.rows[threadIdx.x] = w + (int64_t)max(mine, 0) * (2 * I) * RB;
+      routes.unit[threadIdx.x] = mine < 0 ? 0.f : scales[mine] * kScaleUnit;
+    }
+  });
   while (at < TOPK * I) {
     const Rows now = next;
     const int out = at;
     at += stride;
-    if (at < TOPK * I) fetch(at);
+    if (at < TOPK * I) fetch(routes.rows[at / I], at);
     float acc[2] = {0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < QUADS; ++i)
@@ -284,27 +292,19 @@ __global__ void __launch_bounds__(kDownWarps * 32) down_nvfp4_kernel(
   Routes<TOPK>& routes = *reinterpret_cast<Routes<TOPK>*>(smem);
   const Staged xs = staged(smem + (sizeof(Routes<TOPK>) + 15) / 16 * 16, TOPK * G);
   const int lane = threadIdx.x & 31, warps = blockDim.x >> 5, stride = gridDim.x * warps, t = blockIdx.y;
-  if (threadIdx.x < TOPK) {
-    const int e = ids[t * TOPK + threadIdx.x];
-    routes.rows[threadIdx.x] = w + (int64_t)max(e, 0) * N * RB;
-    routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[t * TOPK + threadIdx.x] * scales[e] * kScaleUnit;
-  }
-  __syncthreads();
   int n = blockIdx.x * warps + (threadIdx.x >> 5);
   const uint8_t* row[TOPK];
   const uint8_t* rest_row[STRIPS + 1];
   float unit[TOPK], rest_unit[STRIPS + 1];
 #pragma unroll
   for (int k = 0; k < TOPK; ++k) {
-    row[k] = routes.rows[k] + (int64_t)n * RB;
-    unit[k] = routes.unit[k];
+    row[k] = w + ((int64_t)max(__ldcg(ids + t * TOPK + k), 0) * N + n) * RB;
   }
   // Strip i of the rest: group 32 FULL + at % REST of expert at / REST
 #pragma unroll
   for (int i = 0; i < STRIPS; ++i) {
     const int at = 32 * i + lane, k = min(at / max(REST, 1), TOPK - 1);
-    rest_row[i] = routes.rows[k] + (int64_t)n * RB;
-    rest_unit[i] = at < TOPK * REST ? routes.unit[k] : 0.f;
+    rest_row[i] = w + ((int64_t)max(__ldcg(ids + t * TOPK + k), 0) * N + n) * RB;
   }
   struct Rows {
     uint2 q[TOPK * FULL + STRIPS];
@@ -325,8 +325,21 @@ __global__ void __launch_bounds__(kDownWarps * 32) down_nvfp4_kernel(
       next.scale[TOPK * FULL + i] = __ldcg(rest_row[i] + 8 * G + g);
     }
   };
-  if (n < N) fetch();
-  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I);
+  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I, [&]() {
+    if (n < N) fetch();
+    if (threadIdx.x < TOPK) {
+      const int r = t * TOPK + threadIdx.x, e = ids[r];
+      routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[r] * scales[e] * kScaleUnit;
+    }
+  });
+#pragma unroll
+  for (int k = 0; k < TOPK; ++k)
+    unit[k] = routes.unit[k];
+#pragma unroll
+  for (int i = 0; i < STRIPS; ++i) {
+    const int at = 32 * i + lane;
+    rest_unit[i] = at < TOPK * REST ? routes.unit[min(at / max(REST, 1), TOPK - 1)] : 0.f;
+  }
   while (n < N) {
     const Rows now = next;
     const int to = n;
@@ -380,7 +393,7 @@ __global__ void __launch_bounds__(kWarps * 32) up_fp16_kernel(
   }
   const uint4* we = reinterpret_cast<const uint4*>(w + (int64_t)e * (2 * I) * row_bytes<kF16>(K));
   const Staged xs = staged(smem, G);
-  stage<G>(xs, x + (int64_t)(p / TOPK) * K);
+  stage<G>(xs, x + (int64_t)(p / TOPK) * K, []() {});
   const float unit = scales[e] * xs.unit[0];
   for (; j < I; j += stride) {
     float sum[2];
@@ -418,7 +431,7 @@ __global__ void __launch_bounds__(kWarps * 32) down_fp16_kernel(
     routes.unit[threadIdx.x] = e < 0 ? 0.f : wts[t * TOPK + threadIdx.x] * scales[e];
   }
   __syncthreads();
-  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I);
+  stage<TOPK * G>(xs, h + (int64_t)t * TOPK * I, []() {});
   for (int n = blockIdx.x * kWarps + warp; n < N; n += stride) {
     float acc = 0.f;
 #pragma unroll 4
@@ -709,14 +722,15 @@ void situ_moe_routes_run(
     const int64_t most = (rows + kWarps - 1) / kWarps;
     return dim3((uint32_t)std::max<int64_t>(1, std::min<int64_t>(blocks / items, most)), (uint32_t)items);
   };
-  // The warps a block that leave the fewest without a row in the last round
+  // The warps a block that leave the fewest without a row in the last round, and of those the smallest: more rounds
+  // lose less to the wait for the first row and to the last ones.
   const auto warps = [&](int rows, int most) {
     int best = 1;
     double filled = 0;
     for (int n = 8; n <= most; n += 2) {
       const int64_t slots = sms * n;
       const double part = (double)rows / (double)((rows + slots - 1) / slots * slots);
-      if (part >= filled) best = n, filled = part;
+      if (part > filled) best = n, filled = part;
     }
     return best;
   };
