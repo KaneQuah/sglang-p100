@@ -28,13 +28,19 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     DevicePoolInfo,
     IndexKeyBufferInfo,
     IndexKeyLayout,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+from sglang.srt.mem_cache.memory_pool import (
+    GB,
+    HybridLinearKVPool,
+    MambaPool,
+    MHATokenToKVPool,
+)
 
 SDSA_INDEX_DTYPE = torch.bfloat16
 # FlashInfer's SDSA indexer reads keys in pages of 64.
@@ -98,7 +104,17 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         )
         self.sdsa_index_head_dim = sdsa_index_head_dim
         # Same slot space as the KV buffers (slot 0 is the padding slot).
-        num_slots = size + page_size
+        self._create_index_buffers(len(full_attention_layer_ids), size + page_size)
+        self.sdsa_index_k_buffer_pool = list(self.sdsa_index_k_flat.unbind(0))
+        k_size, v_size = self.get_kv_size_bytes()
+        self.mem_usage = (k_size + v_size) / GB
+
+    def _create_index_buffers(self, num_layers: int, num_slots: int) -> None:
+        self.sdsa_index_k_flat = self._index_zeros(
+            (num_layers, num_slots, self.sdsa_index_head_dim), self.index_dtype
+        )
+
+    def _index_zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         allocation_pool = self.full_kv_pool
         with (
             allocation_pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
@@ -108,14 +124,7 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
                 else nullcontext()
             ),
         ):
-            self.sdsa_index_k_flat = torch.zeros(
-                (len(full_attention_layer_ids), num_slots, sdsa_index_head_dim),
-                dtype=self.index_dtype,
-                device=device,
-            )
-        self.sdsa_index_k_buffer_pool = list(self.sdsa_index_k_flat.unbind(0))
-        k_size, v_size = self.get_kv_size_bytes()
-        self.mem_usage = (k_size + v_size) / GB
+            return torch.zeros(shape, dtype=dtype, device=self.device)
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         # Full KV is supplied by full_kv_pool.
@@ -165,7 +174,97 @@ class TokenSdsaTokenToKVPool(SdsaTokenToKVPool):
     index_page = 1
 
 
+class HostRowKVPool(MHATokenToKVPool):
+    """Keys and values as q8_0 or q4_0 rows in system RAM, one copy for the
+    tensor-parallel ranks (srt/pascal/kv_rows.py): uint8 ``[slots, 1, row_bytes]``."""
+
+    def _create_buffers(self):
+        from sglang.kernels.ops.attention.sdsa_host_pascal import row_bytes
+        from sglang.srt.pascal import kv_rows
+        from sglang.srt.runtime_context import get_parallel
+
+        if self.post_capture_active or self.is_quantized_kv_cache:
+            raise NotImplementedError(
+                "Keys and values in system RAM need plain KV sizing before capture."
+            )
+        self.store_dtype = torch.uint8
+        slots = self.size + self.page_size
+        shape = (slots, 1, row_bytes(envs.SGLANG_PASCAL_KV_HOST_BITS.get()))
+        buffers = 2 * self.layer_num
+        # Room to start every buffer at a multiple of 4 KiB.
+        stride = -(-(slots * shape[-1]) // 4096) * 4096
+        parallel = get_parallel()
+        shared = parallel.tp_size > 1
+        memory = kv_rows.allocate(
+            buffers * stride,
+            device=torch.device(self.device, torch.cuda.current_device())
+            if self.device == "cuda"
+            else torch.device(self.device),
+            group=parallel.tp_group.cpu_group if shared else None,
+            rank=parallel.tp_rank if shared else 0,
+        )
+        rows = [
+            memory[i * stride : i * stride + slots * shape[-1]].view(shape)
+            for i in range(buffers)
+        ]
+        self.k_buffer, self.v_buffer = rows[: self.layer_num], rows[self.layer_num :]
+        self._kv_buffer_descs = self._build_kv_buffer_descs()
+        self._init_data_ptrs_and_strides()
+
+    def _get_key_buffer(self, layer_id: int):
+        return self.k_buffer[layer_id - self.start_layer]
+
+    def _get_value_buffer(self, layer_id: int):
+        return self.v_buffer[layer_id - self.start_layer]
+
+    def set_kv_buffer(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Keys, values and index keys are stored together (HostSparseMQA.put)."
+        )
+
+
+class HostSdsaTokenToKVPool(TokenSdsaTokenToKVPool):
+    """Keys and values in system RAM (``HostRowKVPool``); in VRAM only the index
+    keys, as INT8 with an FP16 scale a key."""
+
+    index_dtype = torch.int8
+
+    def __init__(self, *, full_kv_pool_class: Optional[type] = None, **kwargs):
+        if full_kv_pool_class not in (None, MHATokenToKVPool):
+            raise ValueError(
+                f"Keys and values in system RAM do not work with {full_kv_pool_class}."
+            )
+        super().__init__(full_kv_pool_class=HostRowKVPool, **kwargs)
+
+    def _create_index_buffers(self, num_layers: int, num_slots: int) -> None:
+        super()._create_index_buffers(num_layers, num_slots)
+        self.index_scales = self._index_zeros((num_layers, num_slots), torch.float16)
+
+    def get_device_pool_infos(self):
+        raise NotImplementedError(
+            "HiCache does not work with NemoChonk's keys and values in system RAM "
+            "(SGLANG_PASCAL_KV_HOST=0 keeps them in VRAM)."
+        )
+
+    def rows(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer's key and value rows in system RAM."""
+        i = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.k_buffer[i], self.full_kv_pool.v_buffer[i]
+
+    def index(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer's index keys and their scales."""
+        i = self._transfer_full_attention_id(layer_id)
+        return self.sdsa_index_k_buffer_pool[i], self.index_scales[i]
+
+    def get_kv_size_bytes(self):
+        k_size, v_size = super().get_kv_size_bytes()
+        scales = getattr(self, "index_scales", None)
+        return k_size + (0 if scales is None else scales.nbytes), v_size
+
+
 def sdsa_kv_pool_class(hf_config) -> type[SdsaTokenToKVPool]:
     if hf_config.get_text_config().model_type == "nemochonk":
-        return TokenSdsaTokenToKVPool
+        from sglang.srt.pascal import kv_rows
+
+        return HostSdsaTokenToKVPool if kv_rows.active() else TokenSdsaTokenToKVPool
     return SdsaTokenToKVPool

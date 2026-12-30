@@ -982,6 +982,10 @@ class Envs:
     # Pascal: choose a prompt chunk's attention blocks in one kernel instead of a chain of
     # torch ones (kernels/ops/attention/qsa_select_blocks.py).
     SGLANG_PASCAL_QSA_SELECT = EnvBool(True)
+    # Pascal, NemoChonk with its keys and values in system RAM (pascal/kv_rows.py): bits a
+    # value, 8 or 4, and the RAM in GiB that must stay available when the pool is sized.
+    SGLANG_PASCAL_KV_HOST_BITS = EnvInt(8)
+    SGLANG_PASCAL_KV_HOST_RESERVE_GB = EnvFloat(1.5)
     # Lookup drafting (speculative/lookup_drafter.py): most tokens one verify step
     # checks, all requests together. 0 is no cap.
     SGLANG_SPEC_LOOKUP_ROWS = EnvInt(0)

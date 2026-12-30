@@ -3096,9 +3096,20 @@ class KVCacheConfigurator:
             enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
             token_to_kv_pool_class=swa_pool_class,
             enable_memory_saver=get_exec().features.enable_memory_saver,
+            **self._tiered_pool_class(),
             **kwargs,
         )
         return token_to_kv_pool
+
+    @staticmethod
+    def _tiered_pool_class() -> dict:
+        from sglang.srt.pascal import kv_tiers
+
+        if not kv_tiers.active():
+            return {}
+        from sglang.srt.mem_cache.tiered_kv_pool import TieredKVPool
+
+        return {"full_kv_pool_class": TieredKVPool}
 
     def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
         from sglang.srt.configs.model_config import (
@@ -3343,9 +3354,9 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
             start_layer=self.layer_info.start_layer,
-            full_kv_pool_class=full_pool_class,
             quant_method=quant_method,
             post_capture_active=self.post_capture_kv_active and quant_method is None,
+            **{"full_kv_pool_class": full_pool_class, **self._tiered_pool_class()},
             **extra_args,
         )
         return token_to_kv_pool
@@ -3789,8 +3800,8 @@ class KVCacheConfigurator:
             need_gb = (kv_hot.GRAPHS_BYTES + max(chunk, 0) * kv_hot.activation_bytes_per_token()) / (1 << 30)
             short = need_gb + 0.4 - slack_gb  # 0.1 still OOMed at 128k
             hot = sparse and kv_hot.covers(self.model_config.hf_text_config)
-            if short > 0 and sparse and not hot:
-                # auto cannot move this model's KV to RAM: one context stays in VRAM first
+            if short > 0 and sparse and kv_hot.query_heads(self.model_config.hf_text_config) != 8:
+                # Flash Next: auto does not move the KV to RAM, so one context stays in VRAM first
                 all_bytes = int(rest_memory * (1 << 30))
                 tokens = self.config_from_budget(all_bytes).max_total_num_tokens
                 spare = 1 - 1.05 * int(self.model_config.context_len or 0) / max(tokens, 1)
@@ -3804,8 +3815,20 @@ class KVCacheConfigurator:
                 rest_memory -= short
 
         vram_bytes = int(rest_memory * (1 << 30))
-        # auto only for sparse attention on Pascal: the hot cache covers QSA decode
-        auto = kv_host.mode() == "auto" and hot
+        if pascal:
+            index_bytes = self._keys_and_values_in_ram(vram_bytes)
+            if index_bytes:
+                return index_bytes
+            tiered_bytes = self._keys_and_values_in_tiers(vram_bytes)
+            if tiered_bytes:
+                return tiered_bytes
+        # auto only for sparse attention on Pascal: the hot cache covers QSA decode.
+        # Flash Next (12 query heads a KV head) has not run that way: only when asked for.
+        auto = (
+            kv_host.mode() == "auto"
+            and hot
+            and kv_hot.query_heads(self.model_config.hf_text_config) == 8
+        )
         vram_tokens = self.config_from_budget(vram_bytes).max_total_num_tokens if auto else 0
         host = kv_host.decide(
             vram_bytes, vram_tokens, int(getattr(self.model_config, "context_len", 0)), auto=auto
@@ -3824,6 +3847,97 @@ class KVCacheConfigurator:
             )
             return host
         return int(rest_memory * (1 << 30))  # return in bytes
+
+    def _keys_and_values_in_ram(self, vram_bytes: int) -> int:
+        """NemoChonk on Pascal: VRAM for the index keys alone if the keys and values
+        go to system RAM (pascal/kv_rows.py), else 0. Collective over the ranks."""
+        from sglang.srt.pascal import kv_rows
+
+        parallel = get_parallel()
+        if self.is_draft_worker or not kv_rows.covers(
+            self.model_config.hf_text_config, parallel.tp_size
+        ):
+            return 0
+        if get_memory().enable_hierarchical_cache:
+            logger.info("HiCache is on: NemoChonk's keys and values stay in VRAM.")
+            return 0
+        layers = [
+            i
+            for i in self.mambaish_config.full_attention_layer_ids
+            if self.layer_info.start_layer <= i < self.layer_info.end_layer
+        ]
+        tokens = kv_rows.decide(
+            vram_bytes=vram_bytes,
+            vram_tokens=self.config_from_budget(vram_bytes).max_total_num_tokens,
+            layers=len(layers),
+            context_len=self.model_config.context_len,
+            max_total_tokens=get_schedule().max_total_tokens,
+            group=parallel.tp_group.cpu_group if parallel.tp_size > 1 else None,
+        )
+        return tokens * len(layers) * kv_rows.INDEX_BYTES
+
+    def _keys_and_values_in_tiers(self, vram_bytes: int) -> int:
+        """Models that read their whole history, on Pascal with SGLANG_PASCAL_KV_HOST=1:
+        the size of a pool of 8-bit rows in VRAM and system RAM (pascal/kv_tiers.py), or 0
+        for an ordinary one. Collective over the ranks."""
+        from sglang.srt.model_executor.pool_configurator import (
+            HybridSWAPoolConfigurator,
+            create_memory_pool_configurator,
+        )
+        from sglang.srt.pascal import kv_host, kv_tiers
+
+        parallel, memory = get_parallel(), get_memory()
+        if kv_host.mode() != "1" or not kv_tiers.covers(
+            self.model_config.hf_text_config
+        ):
+            return 0
+        refused = [
+            name
+            for name, used in (
+                ("speculative decoding", get_spec().speculative_algorithm is not None),
+                ("HiCache", memory.enable_hierarchical_cache),
+                ("--enable-unified-memory", memory.enable_unified_memory),
+                ("a quantized KV cache", self.kv_cache_dtype != torch.float16),
+                ("PD disaggregation", get_disagg().disaggregation_mode != "null"),
+                ("DCP", parallel.attn_dcp_size > 1),
+                ("pipeline parallelism", self.pp_size > 1),
+                (
+                    "data or context parallelism",
+                    parallel.attn_tp_size != parallel.tp_size,
+                ),
+            )
+            if used
+        ]
+        if refused:
+            raise ValueError(
+                "SGLANG_PASCAL_KV_HOST=1 does not work with "
+                f"{', '.join(refused)} for this model."
+            )
+        page = get_schedule().page_size
+        sliding = create_memory_pool_configurator(self)
+        if isinstance(sliding, HybridSWAPoolConfigurator):
+            layers = self.layer_info.full_attention_layer_ids
+        else:
+            sliding, layers = None, self.mambaish_config.full_attention_layer_ids
+
+        def other_bytes(tokens: int) -> int:
+            return 0 if sliding is None else sliding.swa_pool_bytes(tokens, page)
+
+        token_bytes = len(layers) * kv_tiers.layer_bytes(
+            self.model_config.get_num_kv_heads(parallel.attn_tp_size),
+            self.model_config.head_dim,
+        )
+        tokens = kv_tiers.decide(
+            vram_bytes=vram_bytes,
+            token_bytes=token_bytes,
+            other_bytes=other_bytes,
+            context_len=self.model_config.context_len,
+            max_total_tokens=get_schedule().max_total_tokens,
+            ranks=parallel.tp_size,
+            group=parallel.tp_group.cpu_group if parallel.tp_size > 1 else None,
+        )
+        # The pool configurator divides this again; part of it is in system RAM.
+        return create_memory_pool_configurator(self).bytes_for(tokens, page)
 
     def _calculate_mamba_ratio(self) -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:

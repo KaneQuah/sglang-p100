@@ -2131,7 +2131,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         heads = k_cache.shape[1]
         by_head = heads > 1 or self._hot_rows(layer) is not None
-        if _is_pascal() and fp4_kv is None and by_head and q.shape[1] == 8 * heads:
+        if _is_pascal() and fp4_kv is None and by_head and 8 * heads <= q.shape[1] <= 16 * heads:
             output = self._pascal_prefill_by_head(
                 layer, q, k_cache, v_cache, req_to_token, req_indices, cu_seqlens_k, sequence_lens,
                 max_seqlen, topk_indices, cu_seqlens_q, sequence_lens_tensor,
@@ -2203,11 +2203,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Pack and attend one KV head after the other: half the scratch of packing both. The
         scratch grows with the context, so its size is rounded up: a freed block then serves the
         next chunks too, instead of every chunk needing a slightly larger one."""
+        from sglang.srt.pascal.kv_hot import head_passes
         from sglang.srt.pascal.sparse_prefill import sparse_prefill, sparse_prefill_q8
 
         total, dim, heads = sum(sequence_lens), q.shape[-1], k_cache.shape[1]
         hot = self._hot_rows(layer) if dim == 256 else None
-        if hot is None and heads == 1:
+        per_kv = q.shape[1] // heads
+        if hot is None and (heads == 1 or per_kv != 8):
             return None
         one = (total * (272 if hot else dim * q.element_size()) + 255) // 256 * 256
         step = 16 << 20
@@ -2221,11 +2223,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         _log_pack_path("per-head", size)
         out = torch.empty_like(q)
         for g in range(heads):
-            kv, h = slice(g, g + 1), slice(8 * g, 8 * g + 8)
+            kv, h = slice(g, g + 1), slice(per_kv * g, per_kv * (g + 1))
             if hot:  # rows from the cache in VRAM, only the ones it has no room for from host RAM
-                q_ = q.contiguous()[:, h]
+                q_, out_ = q.contiguous()[:, h], out[:, h]
                 hot.pack(layer.layer_id, k_cache, v_cache, req_to_token, req_indices, cu_k, total, g, scratch)
-                sparse_prefill_q8(q_, scratch, total, indices, cu_q, cu_k, kv_lens, layer.scaling, out[:, h])
+                for p in head_passes(per_kv):
+                    sparse_prefill_q8(q_[:, p], scratch, total, indices, cu_q, cu_k, kv_lens, layer.scaling, out_[:, p])
                 continue
             packed_k, packed_v = pack_qsa_prefill_kv(
                 k=k_cache[:, kv], v=v_cache[:, kv], req_to_token=req_to_token, req_indices=req_indices,

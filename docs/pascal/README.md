@@ -434,7 +434,8 @@ MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072 python -m sglang.laun
 - Which experts are popular depends on the text, so record texts like the ones you will use (`PROMPTS` in
   `srt/pascal/expert_plan.py`).
 - The hyper-connection weights (BF16 in the file) are kept as Q8_0, and the token table stays in RAM in the file's format.
-- KV in RAM (`SGLANG_PASCAL_KV_HOST`) has no VRAM cache for this model.
+- With `SGLANG_PASCAL_KV_HOST=1` its history goes to system RAM behind the same VRAM cache as Qwen4 35B's. Not run on the
+  cards yet, see [below](#a-long-chats-history-in-system-ram).
 
 Run on 2x P100 16GB, one of them on PCIe 3.0 x4 (one chat, plan from 8 short texts):
 
@@ -487,6 +488,79 @@ Run on 2x P100 16GB (commit f561b90f for chunks of 2,048, without the interval, 
 At commit 8b794490 the log-probabilities of a 13-token prompt were within 0.005 of a plain PyTorch calculation from the same file
 (`test/manual/inkling2_gguf_reference.py`, about 8 minutes on the CPU). A fact in the long prompt was found in 3 of 3
 runs. Not run: an accuracy benchmark, contexts above 8k, pictures, drafting.
+
+## A long chat's history in system RAM
+
+The keys and values of the chat being worked on do not have to fit in VRAM. HiCache (next section) is something else: it
+parks the history of idle chats. The two do not work together.
+
+| Model | How a layer reads its history | What goes to RAM | Turned on by | Run on the cards |
+|---|---|---|---|---|
+| Qwen4 35B | sparse, about 2,048 tokens | all keys and values, fp16, with a VRAM cache of the most used | itself, when `--context-length` does not fit in VRAM | yes |
+| Mistral 5 Nano (NemoChonk) | sparse, 2,048 tokens | all keys and values, 8 bits, one copy for both cards | itself, when `--context-length` does not fit in VRAM | yes |
+| Qwen3.8 Flash Next | sparse, 2,048 tokens | as Qwen4 35B | `SGLANG_PASCAL_KV_HOST=1` | **no** |
+| Qwen3.8 27B, Ornith 1.5 35B and other Qwen3.5 types | every token, in every fourth layer | 8-bit keys and values that do not fit in VRAM | `SGLANG_PASCAL_KV_HOST=1` | **no** |
+| Muse Glimmer 1.5 30B | every token, in 13 of 52 layers | the same | `SGLANG_PASCAL_KV_HOST=1` | **no** |
+
+`SGLANG_PASCAL_KV_HOST=0` keeps everything in VRAM. `SGLANG_PASCAL_KV_HOST_RESERVE_GB` (1.5) is the RAM left free, except
+with the Qwen4 kind, which takes `SGLANG_PASCAL_KV_HOST_GB`.
+The rows marked "no" were checked with a CPU simulator of the kernels and unit tests only, except that Flash Next's
+attention kernels also ran on both cards with random data (`pascal_kv_hot_test.py`); the model itself did not.
+
+### Mistral 5 Nano with 1M tokens
+
+```bash
+SGLANG_PASCAL_HOST_EXPERTS="14,15,17,19,22,24,29,30,32,33" SGLANG_PASCAL_EXPERT_SLOTS=96 \
+SGLANG_PASCAL_HX_STAGE=0 SGLANG_PASCAL_HOST_AR=1 NCCL_P2P_DISABLE=1 SGLANG_PASCAL_CUSTOM_AR=0 \
+python -m sglang.launch_server --model-path NemoChonk-Nano-95B-A7B-IQ3_XXS.gguf \
+  --load-format gguf --quantization gguf --dtype float16 --tp 2 --context-length 1048576 \
+  --mem-fraction-static 0.97 --chunked-prefill-size 1024 --max-mamba-cache-size 10 --max-running-requests 1 \
+  --cuda-graph-max-bs-decode 1 --prefill-decode-interval 16 --reasoning-parser mistral --hybrid-cache-checkpoints-level 3 --mamba-track-interval 2048
+```
+
+The log then says `Keys and values in system RAM: 1049600 tokens`. They take 4.25 GiB of RAM (4,352 bytes a token), and the
+int8 index keys 1.02 GiB of VRAM a card. `SGLANG_PASCAL_KV_HOST_BITS=4` halves the RAM, with rows that are 9% off
+instead of 0.5%.
+
+One chat on two P100s (commit 550d4a1d) that grows from stage to stage, so that each one reads only what is new; three of the
+six-digit codes hidden in its text are asked for each time (`test/manual/pascal_long_context_test.py`):
+
+| Prompt | New tokens | First word | Reading | Writing | Codes found |
+|---|---|---|---|---|---|
+| 101,755 | 86,843 | 269 s | 323 tok/s | 47 tok/s | 3 of 3 |
+| 240,239 | 138,543 | 495 s | 280 tok/s | 44 tok/s | 3 of 3 |
+| 493,261 | 253,069 | 1,049 s | 241 tok/s | not measured (short answer) | 3 of 3 |
+| 1,012,214 | 519,094 | 2,989 s | 174 tok/s | 32-40 tok/s (later questions) | **0 of 3** |
+
+**At 1 million tokens the model runs, but its answers are not reliable.** Of nine more questions about the same text (eight
+codes and one sum), it got 4 right with temperature 0. With the end of the text marked ("=== END OF THE TEXT ===", then "do
+not continue it") and the maker's sampling (temperature 1.0, top_p 1.0, min_p 0.005) it got 6 right, and 2 with that sampling
+alone. Many of the wrong replies carried on writing the text instead of answering. So mark where a long text ends. The same
+kind of questions about the 493,261-token text got 8 of 9 right, marked or not; nothing in between was tested. Whether the
+drop comes from the model, its 3-bit weights or this code is not known: both lengths use the same path through RAM. Follow-up questions start after 4 to 6 s.
+
+At least 942 MiB of VRAM a card and 6.1 GB of RAM stayed free. Only one chat at a time was tried.
+
+### Models that read their whole history
+
+For Qwen3.5 types and Muse Glimmer there is no hot part to cache: every written token reads every earlier one. So the rows
+are kept with 8 bits instead of 16, which nearly doubles the tokens that fit in VRAM, and only the slots that still do not fit
+go to RAM. Muse Glimmer also needs a small `--swa-full-tokens-ratio`, or its sliding-window layers take the VRAM: they need
+only about 2,048 tokens a chat plus the prompt chunks being read.
+
+Estimates, not measurements, from the speeds in the table under
+[Older model families](#older-model-families) and PCIe as the kernels read it on that PC (about 2.8 GB/s for the card on x4;
+the other card has x8 and waits for it):
+
+| Model | VRAM a card for 262,144 tokens, 8 bits | Writes now | With 10,000 tokens in RAM | With 32,000 | With 100,000 |
+|---|---|---|---|---|---|
+| Ornith 1.5 35B | 1.3 GiB | 129 tok/s | 37 tok/s | 14 tok/s | 5 tok/s |
+| Qwen3.8 27B | 4.3 GiB | 32 tok/s | 11 tok/s | 4 tok/s | 1.5 tok/s |
+| Muse Glimmer 1.5 30B | 0.9 GiB | 31 tok/s | 22 tok/s | 13 tok/s | 6 tok/s |
+
+Prompts suffer much less, because a chunk of 1,024 tokens fetches those rows once: with 100,000 tokens in RAM that is 0.1 to
+0.6 s a chunk. No speculative decoding, HiCache, PD disaggregation, data or pipeline parallelism, or captured
+prompt graphs (`--disable-prefill-cuda-graph`).
 
 ## Chat history in RAM and on disk (HiCache)
 

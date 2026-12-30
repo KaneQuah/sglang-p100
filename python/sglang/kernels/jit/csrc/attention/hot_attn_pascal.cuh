@@ -8,7 +8,8 @@
 //   admit   a miss takes the least recently stamped line of its set (CAS on the stamp: one writer a line, never a
 //           line this step reads) and copies the row from the host; a set with no free line leaves ~slot.
 //   pack    prompts: every token of the batch's requests as q8_0 rows of one KV head, from its line, else the host.
-//   attend  8 query heads a KV head, 40 or 80 keys a CTA, K / V through cells; the last CTA of a row and KV head merges.
+//   attend  8 query heads, 40 or 80 keys a CTA, K / V through cells; the last CTA of a row and of its 8 heads merges.
+//           9 to 16 query heads a KV head (Qwen3.8 Flash Next: 12) take two passes, its first 8 and its last 8.
 #pragma once
 #include <cuda_fp16.h>
 #include <sgl_kernel/tensor.h>
@@ -241,8 +242,11 @@ template <int KC>
 __global__ void __launch_bounds__(256, 2) attend_kernel(
     const __half* __restrict__ q, const Lines ln, const __half* __restrict__ hk,
     const __half* __restrict__ hv, const int* __restrict__ cells, const int* __restrict__ nk, float* __restrict__ part,
-    float* __restrict__ ml, unsigned* __restrict__ tickets, __half* __restrict__ out, int topk, int G, float scale_log2) {
-  const int s = blockIdx.x, g = blockIdx.y, r = blockIdx.z, S = gridDim.x, rg = r * G + g;
+    float* __restrict__ ml, unsigned* __restrict__ tickets, __half* __restrict__ out, int topk, int G, float scale_log2,
+    int QG) {  // QG: query heads a KV head
+  const int s = blockIdx.x, r = blockIdx.z, S = gridDim.x, passes = QG == H ? 1 : 2;
+  const int g = blockIdx.y / passes, rg = r * G * passes + blockIdx.y;  // rg: these 8 heads in the scratch
+  const long head = ((long)r * G + g) * QG + (blockIdx.y - g * passes) * (QG - H);  // the first of them in q and out
   const int n = nk[r], splits = (n + KC - 1) / KC;
   if (s >= splits) return;
   const int t0 = s * KC, cnt = min(KC, n - t0), tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -252,7 +256,7 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(
   __shared__ int cs[KC];
   __shared__ bool last;
   for (int i = tid; i < KC; i += 256) cs[i] = i < cnt ? cells[(long)r * topk + t0 + i] : 0;
-  for (int i = tid; i < H * D; i += 256) qsm[i] = __half2float(q[(long)rg * H * D + i]) * scale_log2;
+  for (int i = tid; i < H * D; i += 256) qsm[i] = __half2float(q[head * D + i]) * scale_log2;
   __syncthreads();
   constexpr int KPW = KC / 8;
   // 8 values a lane of key warp + 8 c, first of K, then of V: from a line int8 (.xy) and its scale, from the host
@@ -389,15 +393,15 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(
 #pragma unroll
     for (int h = 0; h < H; ++h) num[h] = fmaf(wsm[h][j], __ldcg(pp + ((long)j * H + h) * D), num[h]);
 #pragma unroll
-  for (int h = 0; h < H; ++h) out[((long)rg * H + h) * D + tid] = __float2half(num[h]);
+  for (int h = 0; h < H; ++h) out[(head + h) * D + tid] = __float2half(num[h]);
   if (tid == 0) tickets[rg] = 0;
 }
 }  // namespace hot_attn_pascal
 
 /// idx [R, topk], r2t [*, ctx], req / nk [>= R] int32; k, v the pool (host or VRAM) [*, G, 256] fp16; ck, cv the cache
 /// [L, G, 256] int8, cks, cvs its scales [L, G, 8] fp16;
-/// cells [>= R * topk]; part [>= R * G * ceil(topk / 40) * 2048] and ml [.. * 16] fp32 scratch; tickets [>= R * G], zero
-/// before the first call and left zero; q, out [R, 8 G, 256] fp16.
+/// cells [>= R * topk]; part [>= R * G * passes * ceil(topk / 40) * 2048] and ml [.. * 16] fp32 scratch; tickets [>= R * G * passes], zero
+/// before the first call and left zero; q, out [R, QG * G, 256] fp16, QG 8 (one pass) to 16 (two).
 inline void hot_attn_pascal_run(
     tvm::ffi::TensorView q, tvm::ffi::TensorView k, tvm::ffi::TensorView v, tvm::ffi::TensorView ck, tvm::ffi::TensorView cv, tvm::ffi::TensorView cks, tvm::ffi::TensorView cvs,
     tvm::ffi::TensorView tags, tvm::ffi::TensorView stamp, tvm::ffi::TensorView clock, tvm::ffi::TensorView lock, tvm::ffi::TensorView idx,
@@ -429,7 +433,8 @@ inline void hot_attn_pascal_run(
   TensorMatcher({any4}).with_dtype(i32).with_device(device).verify(nk);
   const int R = (int)R_.unwrap(), G = (int)G_.unwrap(), topk = (int)K_.unwrap(), nsets = (int)(L.unwrap() / WAYS);
   const int S = (topk + kFewKeys - 1) / kFewKeys;
-  CHECK_HOST(QH.unwrap() == 8 * G && S <= kMaxSplits && any3.unwrap() >= R && any4.unwrap() >= R) << "hot attention shapes";
+  const int QG = (int)(QH.unwrap() / G), passes = QG == H ? 1 : 2;
+  CHECK_HOST(QH.unwrap() == QG * G && QG >= H && QG <= 2 * H && S <= kMaxSplits && any3.unwrap() >= R && any4.unwrap() >= R) << "hot attention shapes";
   if (R == 0) return;
   const auto st = LaunchKernel::resolve_device(device.unwrap());
   const auto I = [](tvm::ffi::TensorView& t) { return static_cast<int*>(t.data_ptr()); };
@@ -439,13 +444,13 @@ inline void hot_attn_pascal_run(
       static_cast<const uint4*>(k.data_ptr()), static_cast<const uint4*>(v.data_ptr()), ln, I(nk), I(tags), I(stamp), I(clock), I(cells), I(lock), topk, nsets, G);
   const auto attend = [&](auto kc) {
     constexpr int KC = decltype(kc)::value;
-    attend_kernel<KC><<<dim3((topk + KC - 1) / KC, G, R), 256, 0, st>>>(
+    attend_kernel<KC><<<dim3((topk + KC - 1) / KC, G * passes, R), 256, 0, st>>>(
         static_cast<const __half*>(q.data_ptr()), ln,
         static_cast<const __half*>(k.data_ptr()), static_cast<const __half*>(v.data_ptr()), I(cells), I(nk),
         static_cast<float*>(part.data_ptr()), static_cast<float*>(ml.data_ptr()), static_cast<unsigned*>(tickets.data_ptr()),
-        static_cast<__half*>(out.data_ptr()), topk, G, (float)(scale * 1.4426950408889634));
+        static_cast<__half*>(out.data_ptr()), topk, G, (float)(scale * 1.4426950408889634), QG);
   };
-  if (S * G * R <= kSlots) attend(std::integral_constant<int, kFewKeys>{});
+  if (S * G * passes * R <= kSlots) attend(std::integral_constant<int, kFewKeys>{});
   else attend(std::integral_constant<int, kManyKeys>{});
   CHECK_CUDA(cudaGetLastError());
 }

@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -133,6 +135,49 @@ class TestHybridSWAConfigurator(CustomTestCase):
         used = _actual_memory_used(mr, config)
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
+
+    def test_pascal_pool_in_vram_and_system_ram(self):
+        """8-bit rows of the full layers go on in RAM; window layers stay in VRAM."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.pascal import kv_host, kv_tiers
+
+        mr = self._make_swa_runner(full_layers=4, swa_layers=4, ratio=0.1)
+        mc = mr.model_config
+        mc.hf_text_config = SimpleNamespace(
+            model_type="muse_glimmer",
+            num_attention_heads=8 * mc.get_num_kv_heads(1),
+            num_key_value_heads=mc.get_num_kv_heads(1),
+            head_dim=mc.head_dim,
+        )
+        mc.context_len, mr.pp_size = 100_000, 1
+        mr.kv_cache_dtype = torch.float16
+        dims = patch("sglang.kernels.ops.attention.tiered_attn_pascal.DIMS", (64, 128))
+        with (
+            mock_cpu_env(),
+            dims,
+            patch.object(kv_tiers, "_cut", None),
+            patch.object(kv_host, "_ACTIVE", None),
+            patch.dict("os.environ", SGLANG_PASCAL_KV_HOST="1"),
+            patch.object(
+                kv_tiers.psutil,
+                "virtual_memory",
+                return_value=SimpleNamespace(available=1 << 40),
+            ),
+        ):
+            vram = 100 << 20
+            budget = KVCacheConfigurator._keys_and_values_in_tiers(mr, vram)
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            config = create_memory_pool_configurator(mr).calculate_pool_sizes(budget, 1)
+            cut = kv_tiers.cut()
+        self.assertEqual(config.full_max_total_num_tokens, 101_024)
+        row = 4 * kv_tiers.layer_bytes(mc.get_num_kv_heads(1), mc.head_dim)
+        window = config.swa_max_total_num_tokens * 4 * _swa_per_token(mr)
+        self.assertLess(cut, 101_024)
+        self.assertLessEqual(cut * row + window, vram)
+        self.assertGreater(cut * row + window, vram * 0.99)
 
     def test_step5_budget_leaves_room_for_request_slot_rings(self):
         from sglang.srt.configs.step5 import Step5Config
