@@ -1,7 +1,7 @@
 # Acknowledgements
 
 This repository is **SGLang ported to NVIDIA Pascal (Tesla P100, sm_60)**, tuned for
-Qwen4-35B-A3B GGUF on two P100 16 GB cards. It is a fork, not a new engine: almost all of
+GGUF models on two P100 16 GB cards, Qwen4-35B-A3B first. It is a fork, not a new engine: almost all of
 the serving stack is upstream SGLang. What is ours, what came from where, and which ideas
 we borrowed are listed below. Results and the run recipe are in
 [docs/pascal/README.md](docs/pascal/README.md).
@@ -21,17 +21,32 @@ listed next.
 
 ## Ported code
 
-The files carry the licence text of the project they come from.
+The files with another project's code carry its licence text.
 
-- **[Project Neo](https://github.com/JahadTK/Project-Neo)** (MIT, (c) 2026 JahadTK): the
-  expert window kernels (`kernels/jit/csrc/moe/gguf_moe_window_neo.cuh`) and the mat-vec for 3
-  to 8 inputs (`q8r_win` in `srt/pascal/sgl_kernel_shim/_q8r_cuda.py`).
+- **[Project Neo](https://github.com/JahadTK/Project-Neo)** (MIT, (c) 2026 JahadTK):
+  - the expert window kernels (`kernels/jit/csrc/moe/gguf_moe_window_neo.cuh`);
+  - the mat-vec for 3 to 8 inputs (`q8r_win` in `srt/pascal/sgl_kernel_shim/_q8r_cuda.py`);
+  - the prompt attention over selected keys (`spc_kernel` in `srt/pascal/sparse_prefill.py`, from
+    `k_qsa_attend_c`);
+  - the optional [Neo kernel library](docs/pascal/README.md#neo-kernels-optional-faster): Neo's own
+    kernels, cloned and built by `srt/pascal/neo_ops/build.sh` and called through `neo_ops.cu` and
+    `neo.py`. Its licence is in `srt/pascal/neo_ops/LICENSE.Neo`.
+
+  The Gated DeltaNet prompt recurrence (`kernels/jit/csrc/attention/gdn_prefill_pascal.cuh`) follows
+  Neo's `k_gdn_delta2`.
+- **[404 Engine](https://github.com/junkgpulab/404-engine)** (junkgpulab, MIT, (c) 2026 Niko1221 and
+  the Strata contributors, (c) 2026 Megla123), read at commit `373bc238`:
+  - the streamed expert kernel (`k_moe_z`, in `kernels/jit/csrc/moe/gguf_moe_stream_pascal.cuh`);
+  - the joined hyper-connection step (`k_w_mix5`, in `kernels/jit/csrc/gemm/hc_step_pascal.cuh`);
+  - what those two kernels share (`kernels/jit/csrc/pascal_flow.cuh`);
+  - the rule that weighs the chance of a draft against the price of its row
+    (`srt/speculative/lookup_drafter.py`; the idea, not the code).
 - **[Scream-P100](https://github.com/Megla123/Scream-P100)** (MIT, (c) 2026 Niko1221 and the
   Strata contributors, (c) 2026 Megla123): the fp16 prompt tiles of `engine-ds4`, in
   `kernels/jit/csrc/gemm/q8_gemm_half.cuh` and `kernels/jit/csrc/moe/gguf_moe_pf_half.cuh`.
 
 The way the cards exchange data and overlap a prompt's work (`pascal_host_ar.cuh`,
-`host_exchange.py`, `prefill_overlap.py`) follows these two projects; that code is new.
+`host_exchange.py`, `prefill_overlap.py`) follows Project Neo and Scream-P100; that code is new.
 
 ## Components used at run time
 
@@ -44,6 +59,7 @@ The way the cards exchange data and overlap a prompt's work (`pascal_host_ar.cuh
   Yu Zhang et al., MIT). Upstream SGLang vendors its Gated DeltaNet chunk kernels
   (`kernels/ops/attention/fla/`). This port retunes their tile sizes for sm_60, and lever 8
   replaces the decode and verify step with a CUDA kernel.
+- `tml-renderers`, which writes Inkling 2 Mini's chat prompts.
 - NVIDIA CUDA 12.9 toolkit (`nvcc`, Nsight Systems for profiling). CUDA 13 dropped sm_60.
 - Disabled on Pascal, because they need sm_75 or newer: FlashInfer, the `sgl-kernel` AOT
   wheel (replaced by an import-alias shim), DeepGEMM/DeepEP, FA3, FlashMLA, CUTLASS DSL and
@@ -58,6 +74,8 @@ The way the cards exchange data and overlap a prompt's work (`pascal_host_ar.cuh
 - **Model math:** Qwen4 (`qwen4exp`) follows llama.cpp's `src/models/qwen4exp.cpp`. That
   includes the GGUF tensor naming, the sigmoid GDN output gate and the per-stream `nextn.hnorm`
   of the MTP layer.
+- **Other models:** the GGUF loaders for NemoChonk, Inkling 2 and the `mmproj` vision files, and
+  the Q2_0 block layout, follow llama.cpp's converter and formats.
 - **Validation:** checked layer by layer against `llama-eval-callback` tensor sums.
 - **Baseline:** llama.cpp on the same two cards (52.7 tok/s for one stream) is the comparison
   in our results.
@@ -94,8 +112,11 @@ followed its design.
 
 ## Models (not included)
 
-- Qwen4-35B-A3B, by the Qwen team. Its license is theirs.
-- The UD-Q4_K_XL GGUF quantization, by Unsloth. Its license is theirs.
+- Qwen4-35B-A3B, Qwen3.8 27B and Qwen3.8 Flash Next (Qwen team), Ornith 1.5 35B, Muse Glimmer 1.5 30B,
+  GPT-OSS 20B, Gemma 4, Inkling 2 Mini and NemoChonk Nano 95B (Mistral 5 Nano). Each licence is its
+  authors'.
+- GGUF quantizations: Unsloth's UD files and ISTA-DASLab's GSQ-RCO files, among others. Their
+  licences are theirs.
 
 No model weights are in this repository.
 
