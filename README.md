@@ -1,9 +1,71 @@
 # SGLang for Pascal (Tesla P100, sm_60)
 
 > **This is a fork of [SGLang](https://github.com/sgl-project/sglang)** that runs on NVIDIA Pascal GPUs, which upstream does not support (it needs sm_75 or newer).
-> Qwen4-35B-A3B UD-Q4_K_XL GGUF on two Tesla P100 16 GB cards: **97 tok/s** for one chat, **118 tok/s on prose / 132 on code** with MTP drafting, **1,146 tok/s** reading a 16k prompt, and **241-249 tok/s** across 8 chats.
+> Qwen4-35B-A3B UD-Q4_K_XL GGUF on two Tesla P100 16 GB cards, one chat: **115 tok/s** writing (**189** with drafting) and **1,435 tok/s** reading a 4k prompt. Eight chats write **317 tok/s** in total. [Results for ten models](#benchmarks-on-two-p100s) are below.
 > Run recipe, measurements and the Pascal kernels are in **[docs/pascal/README.md](docs/pascal/README.md)**. Sources, components and inspiration (SGLang, llama.cpp/ggml, flash-linear-attention, Scream-P100, TK-P100) are in **[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)**.
 > Everything below this box is upstream SGLang's README.
+
+## Benchmarks on two P100s
+
+Measured on 2026-12-30 at commit `c852047d`, over the OpenAI chat endpoint with streaming, temperature 0 and thinking off where the model allows it. Prompts were slices of real documentation that the cache had not seen. Prompt reading is prompt tokens divided by time to first token. Lengths up to 4k are means of two or three runs, longer ones single runs. Each model also answered a few check questions; they are a smoke test, not an accuracy benchmark.
+
+| Part | Setup |
+|---|---|
+| GPUs | 2x Tesla P100 PCIe 16 GB, ECC on, 175 W limit each |
+| PCIe | GPU 0 on 3.0 x8 to the CPU, GPU 1 on 3.0 x4 through the chipset; no NVLink |
+| CPU | AMD Ryzen 5 3400G (4 cores, 8 threads) |
+| RAM | 32 GB at 3200 MHz |
+| Board | Consumer AM4 (Gigabyte B550M DS3H AC) |
+| Software | Ubuntu 24.04, NVIDIA driver 580, PyTorch 2.14 with CUDA 12.6 |
+
+Mixed load, in short:
+
+- With the default settings, writing almost stops while long prompts are being read.
+- `--prefill-decode-interval` (writing steps between prompt chunks) is the setting that helps. Try 16 to 32.
+- A 1024 chunk size usually shortens the pauses further, at the cost of reading speed.
+- `--enable-mixed-chunk` added nothing over the interval setting.
+
+### Qwen4 35B A3B
+
+![Qwen4 35B A3B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/qwen4-35b.png)
+
+### Qwen3.8 Flash Next
+
+![Qwen3.8 Flash Next: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/qwen38-flash-next.png)
+
+### Qwen3.8 27B
+
+![Qwen3.8 27B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/qwen38-27b.png)
+
+### Ornith 1.5 35B
+
+![Ornith 1.5 35B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/ornith-35b.png)
+
+### Muse Glimmer 1.5 30B
+
+![Muse Glimmer 1.5 30B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/muse-glimmer-30b.png)
+
+### GPT-OSS 20B
+
+![GPT-OSS 20B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/gpt-oss-20b.png)
+
+### Gemma 4 26B A4B
+
+![Gemma 4 26B A4B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/gemma4-26b.png)
+
+### Gemma 4 E4B
+
+![Gemma 4 E4B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/gemma4-e4b.png)
+
+### Inkling 2 Mini
+
+![Inkling 2 Mini: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/inkling2-mini.png)
+
+### Mistral 5 Nano 95B
+
+![Mistral 5 Nano 95B: reading, writing, first token, batched and mixed-load speeds on two P100s](docs/pascal/benchmarks/2026-12-30/mistral5-nano-95b.png)
+
+Launch settings are in [docs/pascal/README.md](docs/pascal/README.md). The graphics are drawn from [data.py](docs/pascal/benchmarks/2026-12-30/data.py) by [plot.py](docs/pascal/benchmarks/2026-12-30/plot.py).
 
 # SGLang: Fast inference for LLMs and multimodal models
 
