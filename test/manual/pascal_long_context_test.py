@@ -1,8 +1,10 @@
 """One chat that grows to a very long context: reading and writing speed, and codes hidden all through it.
 
   python test/manual/pascal_long_context_test.py --tokens 20000 200000 1000000
+  python test/manual/pascal_long_context_test.py --tokens 20000 200000 1000000 --read 19711 196840 990112 --probe
 Each stage sends the text of the one before plus more, so a server with a prefix cache only reads the new part.
-The text is this repository's docs and Python files. A code stands every tenth of a stage's new text.
+The text is this repository's docs and Python files. A code stands every tenth of a stage's new text. The second line asks more about the last text without sending the
+stages again; --read are the prompt tokens that the first line printed, from which the same text is made.
 """
 
 import argparse
@@ -74,6 +76,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://127.0.0.1:30000")
     parser.add_argument("--tokens", type=int, nargs="+", default=[20_000, 200_000])
+    parser.add_argument("--read", type=int, nargs="+", default=[])
+    parser.add_argument("--probe", action="store_true")
     parser.add_argument("--new-tokens", type=int, default=600)
     args = parser.parse_args()
     source, rng = source_text(), random.Random(1)
@@ -94,6 +98,9 @@ def main() -> None:
         question = "\n\nThe text above hides numbered secret codes. Reply with only codes number {}, {} and {}.".format(
             *chosen
         )
+        if len(args.read) >= args.tokens.index(tokens) + 1:
+            ratio = len(document) / args.read[args.tokens.index(tokens)]
+            continue
         r = ask(args.url, document + question, args.new_tokens)
         found = [codes[n - 1] in r["text"] for n in chosen]
         ratio = len(document) / r["prompt"]
@@ -103,6 +110,36 @@ def main() -> None:
             f"writes {r['write']:.1f} tok/s, codes (first, middle, last) {found}\n    {tail!r}",
             flush=True,
         )
+    if args.probe:
+        probe(args.url, document, codes, args.new_tokens)
+
+
+def probe(url: str, document: str, codes: list, new_tokens: int) -> None:
+    n = len(codes)
+    picks = sorted({1, 2, n // 4, n // 2, 3 * n // 4, n - 5, n - 1, n})
+    questions = [
+        (
+            f"What is secret code number {i}? It is written in the text above.",
+            codes[i - 1],
+        )
+        for i in reversed(picks)
+    ]
+    questions += [
+        ("How much is 17 x 23? Ignore the text above.", "391"),
+        ("In two sentences: what kind of files is the text above made of?", None),
+    ]
+    right = 0
+    for question, answer in questions:
+        r = ask(url, f"{document}\n\n{question}", new_tokens)
+        found = answer is None or answer in r["text"]
+        right += found
+        print(
+            f"{question}\n    expected {answer}, {'found' if found else 'NOT FOUND'}; {r['prompt']} tokens, "
+            f"{r['cached']} reused, first token {r['first_s']:.1f} s, writes {r['write']:.1f} tok/s\n"
+            f"    {re.sub(chr(10), ' ', r['text'])[-500:]!r}",
+            flush=True,
+        )
+    print(f"{right} of {len(questions)}")
 
 
 if __name__ == "__main__":
