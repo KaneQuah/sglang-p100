@@ -705,7 +705,8 @@ inline void sdsa_host_attend(
         static_cast<__half*>(out.data_ptr()),
         topk,
         1,
-        static_cast<float>(scale * 1.4426950408889634));  // log2(e): attend_kernel works in powers of 2
+        static_cast<float>(scale * 1.4426950408889634),  // log2(e): attend_kernel works in powers of 2
+        hot::H);
   };
   if (splits * R <= hot::kSlots)
     attend(std::integral_constant<int, hot::kFewKeys>{});

@@ -434,7 +434,10 @@ MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072 python -m sglang.laun
 - Which experts are popular depends on the text, so record texts like the ones you will use (`PROMPTS` in
   `srt/pascal/expert_plan.py`).
 - The hyper-connection weights (BF16 in the file) are kept as Q8_0, and the token table stays in RAM in the file's format.
-- KV in RAM (`SGLANG_PASCAL_KV_HOST`) has no VRAM cache for this model.
+- The chat's keys and values can go to system RAM behind the same VRAM cache as Qwen4 35B's (`SGLANG_PASCAL_KV_HOST`),
+  24 KiB a token over both cards. It turns on by itself when `--context-length` does not fit in VRAM. The 2.5 GB
+  of RAM that stay free limit it: 40,000 tokens take about 1 GB. This was checked in a simulator and by unit tests; the
+  model has not run that way on the cards yet.
 
 Run on 2x P100 16GB, one of them on PCIe 3.0 x4 (one chat, plan from 8 short texts):
 

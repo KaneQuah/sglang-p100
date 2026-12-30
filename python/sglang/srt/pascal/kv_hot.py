@@ -58,12 +58,23 @@ def enabled() -> bool:
     return kv_host.enabled() and os.environ.get("SGLANG_PASCAL_KV_HOT", "1") == "1"
 
 
+def query_heads(text_config) -> int:
+    """Query heads a KV head, or 0 if they do not divide."""
+    heads = getattr(text_config, "num_attention_heads", 0) or 0
+    kv_heads = getattr(text_config, "num_key_value_heads", 0) or 0
+    return heads // kv_heads if kv_heads and heads % kv_heads == 0 else 0
+
+
 def covers(text_config) -> bool:
-    """Whether the attention kernel reads this model's K / V: 8 query heads a KV head, 256 wide
-    (H and D of hot_attn_pascal.cuh). Qwen4 35B yes, Qwen3.8 Flash Next no."""
-    heads = getattr(text_config, "num_attention_heads", 0)
-    kv_heads = getattr(text_config, "num_key_value_heads", 0)
-    return 0 < heads == 8 * kv_heads and getattr(text_config, "head_dim", 0) == 256
+    """Whether the attention kernel reads this model's K / V: 8 to 16 query heads a KV head, 256 wide
+    (hot_attn_pascal.cuh). Qwen4 35B has 8, Qwen3.8 Flash Next 12."""
+    return 8 <= query_heads(text_config) <= 16 and getattr(text_config, "head_dim", 0) == 256
+
+
+def head_passes(heads: int) -> list[slice]:
+    """The query heads of one KV head in groups of the 8 a kernel takes. The last group may
+    overlap the first: a head both have gets the same values twice."""
+    return [slice(0, 8)] if heads == 8 else [slice(0, 8), slice(heads - 8, heads)]
 
 
 def tokens_per_request() -> int:
@@ -267,10 +278,10 @@ class HotKVCache:
         _module().pack(k, v, *c.rows, *c.state, req_to_token, req_indices.to(i32), cu_k.to(i32), out, total, g)
 
     def attend(self, layer_id, q, k, v, req_to_token, req_indices, indices, n_valid, scale):
-        """Attention of q [R, 8 G, 256] over the first n_valid[r] selected positions of each row."""
+        """Attention of q [R, 8 to 16 a KV head, 256] over the first n_valid[r] selected positions of each row."""
         c = self.layers[layer_id]
         (rows, topk), groups, i32 = indices.shape, k.shape[1], torch.int32
-        n = rows * groups * -(-topk // _FEW_KEYS)
+        n = rows * groups * len(head_passes(q.shape[1] // groups)) * -(-topk // _FEW_KEYS)
         scratch = torch.empty((n * 2064,), dtype=torch.float32, device=q.device)
         out = torch.empty_like(q)
         _module().run(

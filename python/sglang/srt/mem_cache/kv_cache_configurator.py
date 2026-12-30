@@ -3789,8 +3789,8 @@ class KVCacheConfigurator:
             need_gb = (kv_hot.GRAPHS_BYTES + max(chunk, 0) * kv_hot.activation_bytes_per_token()) / (1 << 30)
             short = need_gb + 0.4 - slack_gb  # 0.1 still OOMed at 128k
             hot = sparse and kv_hot.covers(self.model_config.hf_text_config)
-            if short > 0 and sparse and not hot:
-                # auto cannot move this model's KV to RAM: one context stays in VRAM first
+            if short > 0 and sparse and kv_hot.query_heads(self.model_config.hf_text_config) != 8:
+                # Flash Next leaves little RAM free: if one context fits in VRAM, it stays there
                 all_bytes = int(rest_memory * (1 << 30))
                 tokens = self.config_from_budget(all_bytes).max_total_num_tokens
                 spare = 1 - 1.05 * int(self.model_config.context_len or 0) / max(tokens, 1)
