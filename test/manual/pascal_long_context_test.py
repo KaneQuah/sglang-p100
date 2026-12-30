@@ -28,11 +28,23 @@ def source_text() -> str:
     return "\n\n".join(p.read_text(errors="ignore") for p in paths)
 
 
+SAMPLING = {"temperature": 0}
+# For --marked: a question that cannot be taken for more of the text.
+MARK = """
+
+=== END OF THE TEXT ===
+
+The text above is only reference material and is complete. Do not continue it. You are the assistant; answer this \
+question of the user from the text, in one short sentence.
+
+Question: """
+
+
 def ask(url: str, prompt: str, new_tokens: int) -> dict:
     body = {
         "model": "default",
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
+        **SAMPLING,
         "max_tokens": new_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -78,8 +90,13 @@ def main() -> None:
     parser.add_argument("--tokens", type=int, nargs="+", default=[20_000, 200_000])
     parser.add_argument("--read", type=int, nargs="+", default=[])
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--marked", action="store_true")
+    # NemoChonk's own settings: --sampling '{"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}'
+    parser.add_argument("--sampling", type=json.loads, default={"temperature": 0})
     parser.add_argument("--new-tokens", type=int, default=600)
     args = parser.parse_args()
+    SAMPLING.clear()
+    SAMPLING.update(args.sampling)
     source, rng = source_text(), random.Random(1)
     print(f"{len(source)} characters of text", flush=True)
     document, used, codes, ratio = "", 0, [], 3.2  # characters a token
@@ -111,7 +128,12 @@ def main() -> None:
             flush=True,
         )
     if args.probe:
-        probe(args.url, document, codes, args.new_tokens)
+        probe(
+            args.url,
+            document + (MARK if args.marked else "\n\n"),
+            codes,
+            args.new_tokens,
+        )
 
 
 def probe(url: str, document: str, codes: list, new_tokens: int) -> None:
@@ -130,7 +152,7 @@ def probe(url: str, document: str, codes: list, new_tokens: int) -> None:
     ]
     right = 0
     for question, answer in questions:
-        r = ask(url, f"{document}\n\n{question}", new_tokens)
+        r = ask(url, document + question, new_tokens)
         found = answer is None or answer in r["text"]
         right += found
         print(
