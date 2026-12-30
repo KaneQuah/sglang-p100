@@ -534,10 +534,11 @@ six-digit codes hidden in its text are asked for each time (`test/manual/pascal_
 **At 1 million tokens the model runs, but its answers are not reliable.** Of nine more questions about the same text (eight
 codes and one sum), it got 4 right with temperature 0. With the end of the text marked ("=== END OF THE TEXT ===", then "do
 not continue it") and the maker's sampling (temperature 1.0, top_p 1.0, min_p 0.005) it got 6 right, and 2 with that sampling
-alone. Many of the wrong replies carried on writing the text instead of answering. So mark where a long text ends. Whether
-the rest comes from the model, its 3-bit weights or this code is not known yet. Follow-up questions start after 4 to 6 s.
+alone. Many of the wrong replies carried on writing the text instead of answering. So mark where a long text ends. The same
+kind of questions about the 493,261-token text got 8 of 9 right, marked or not; nothing in between was tested. Whether the
+drop comes from the model, its 3-bit weights or this code is not known: both lengths use the same path through RAM. Follow-up questions start after 4 to 6 s.
 
-At least 944 MiB of VRAM a card and 6.1 GB of RAM stayed free. Only one chat at a time was tried.
+At least 942 MiB of VRAM a card and 6.1 GB of RAM stayed free. Only one chat at a time was tried.
 
 ### Models that read their whole history
 
