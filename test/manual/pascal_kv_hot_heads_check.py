@@ -1,5 +1,8 @@
 """Prompt attention with 12 query heads a KV head: same bits as separate 8-head calls, and the error of both over many seeds.
 
+_stored compares with the 8-bit rows the kernel reads, _script with rows this script rounds itself: those can differ by one
+step, which alone gives errors up to about 4e-3 with 8 heads as with 12.
+
 Run on a P100: python test/manual/pascal_kv_hot_heads_check.py"""
 import torch
 from sglang.srt.pascal import kv_hot
@@ -35,3 +38,5 @@ for lines in (8192,32768):
             w["12_script"]=max(w["12_script"],rel(x,a)); w["12_stored"]=max(w["12_stored"],rel(x,e)); w["8_script"]=max(w["8_script"],rel(x[:8],a[:8])); w["8_stored"]=max(w["8_stored"],rel(x[:8],e[:8]))
             w["head_stored"]=max(w["head_stored"],((x-e).norm(dim=-1)/e.norm(dim=-1)).max().item())
     print(lines,seed,"passes equal separate 8-head calls:",same,{k:f"{v:.1e}" for k,v in w.items()},flush=True)
+    assert same and max(w["12_stored"],w["8_stored"],w["head_stored"])<5e-4
+print("heads ok")

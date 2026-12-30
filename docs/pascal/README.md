@@ -504,7 +504,8 @@ parks the history of idle chats. The two do not work together.
 
 `SGLANG_PASCAL_KV_HOST=0` keeps everything in VRAM. `SGLANG_PASCAL_KV_HOST_RESERVE_GB` (1.5) is the RAM left free, except
 with the Qwen4 kind, which takes `SGLANG_PASCAL_KV_HOST_GB`.
-The rows marked "no" were checked with a CPU simulator of the kernels and unit tests only.
+The rows marked "no" were checked with a CPU simulator of the kernels and unit tests only, except that Flash Next's
+attention kernels also ran on both cards with random data (`pascal_kv_hot_test.py`); the model itself did not.
 
 ### Mistral 5 Nano with 1M tokens
 

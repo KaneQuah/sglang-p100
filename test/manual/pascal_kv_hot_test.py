@@ -49,7 +49,8 @@ for H, TK, lines, QG in ((2, 2051, 8, 8), (2, 2051, 2048, 8), (2, 2051, 4096, 8)
 # prompts: put a chunk, pack the whole request, attend; against fp32 over the same q8_0 values
 from sglang.srt.pascal.sparse_prefill import sparse_prefill_q8  # noqa: E402
 
-for lines, QG in ((64, 8), (8192, 8), (32768, 8), (8192, 12)):
+# (12 query heads a KV head, over many seeds and against the stored rows: pascal_kv_hot_heads_check.py)
+for lines, QG in ((64, 8), (8192, 8), (32768, 8)):
     H, TK, n = 2, 2051, [17000, 900]; T = [1024, 300]
     K, V = (torch.randn(N, H, D, device=dev).half() for _ in range(2))
     r2t = torch.stack([torch.randperm(N - 1, device=dev) + 1 for _ in range(2)]).int(); r2t[1] = r2t[0].flip(0)
