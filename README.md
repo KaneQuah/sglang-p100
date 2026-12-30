@@ -2,7 +2,7 @@
 
 > **This is a fork of [SGLang](https://github.com/sgl-project/sglang)** that runs on NVIDIA Pascal GPUs, which upstream does not support (it needs sm_75 or newer).
 > Qwen4-35B-A3B UD-Q4_K_XL GGUF on two Tesla P100 16 GB cards, one chat: **115 tok/s** writing (**189** with drafting) and **1,435 tok/s** reading a 4k prompt. Eight chats write **317 tok/s** in total. [Results for ten models](#benchmarks-on-two-p100s) are below.
-> Run recipe, measurements and the Pascal kernels are in **[docs/pascal/README.md](docs/pascal/README.md)**. Sources, components and inspiration (SGLang, llama.cpp/ggml, flash-linear-attention, Scream-P100, TK-P100) are in **[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)**.
+> Run recipe, measurements and the Pascal kernels are in **[docs/pascal/README.md](docs/pascal/README.md)**. Sources, components and inspiration (SGLang, llama.cpp/ggml, flash-linear-attention, Project Neo, 404 Engine, Scream-P100, TK-P100) are in **[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)**.
 > Everything below this box is upstream SGLang's README.
 
 ## Benchmarks on two P100s
