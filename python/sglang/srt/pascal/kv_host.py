@@ -34,6 +34,12 @@ def enabled() -> bool:
     return _ACTIVE if _ACTIVE is not None else mode() == "1"
 
 
+def leave_in_vram() -> None:
+    """Another way of keeping K/V in RAM is in use (kv_tiers.py): pools are allocated as usual."""
+    global _ACTIVE
+    _ACTIVE = False
+
+
 def budget_bytes() -> Optional[int]:
     gb = os.environ.get("SGLANG_PASCAL_KV_HOST_GB")
     return int(float(gb) * (1 << 30)) if (enabled() and gb) else None

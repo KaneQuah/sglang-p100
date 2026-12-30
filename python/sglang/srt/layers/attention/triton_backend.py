@@ -32,6 +32,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
+from sglang.srt.layers.attention.tiered_mha import TieredMHA
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.dcp import (
     cp_lse_ag_out_rs_mha,
@@ -137,6 +138,20 @@ def rel_bias_score_mod(rel_bias, score_mod, aux_tensors):
     from sglang.kernels.ops.attention.score_mod import relative_bias_score_mod
 
     return relative_bias_score_mod, [rel_bias]
+
+
+def _check_tiered(layer, *unsupported) -> None:
+    """The kernels over 8-bit rows do plain causal attention."""
+    if (
+        any(x is not None and x is not False for x in unsupported)
+        or layer.is_cross_attention
+        or layer.attn_type != AttentionType.DECODER
+        or logit_capping_mod(layer.logit_capping_method, layer.logit_cap)
+    ):
+        raise NotImplementedError(
+            "Keys and values in system RAM (SGLANG_PASCAL_KV_HOST=1) support plain "
+            "causal attention only."
+        )
 
 
 class WindowRail(msgspec.Struct, kw_only=True):
@@ -280,6 +295,12 @@ class TritonAttnBackend(AttentionBackend):
         self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
+        # 8-bit keys and values in VRAM and system RAM (srt/pascal/kv_tiers.py), else None
+        self.tiered = TieredMHA.for_pool(
+            self.token_to_kv_pool,
+            self.req_to_token,
+            model_runner.model_config.context_len,
+        )
         self.token_to_kv_pool_allocator = model_runner.token_to_kv_pool_allocator
         # Lets the Triton wrappers specialize on PAGE_SIZE; page_size=1 is
         # byte-identical to the slot-based envelope.
@@ -1958,6 +1979,9 @@ class TritonAttnBackend(AttentionBackend):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the relative-bias split-KV reduction; the output is then in q's
         dtype."""
+        if self.tiered is not None and self.tiered.covers(layer):
+            _check_tiered(layer, sinks, score_mod, rel_bias, return_lse, gate_sink)
+            return self.tiered.extend(q, k, v, layer, forward_batch, save_kv_cache)
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
         elif gate_sink is not None:
@@ -2745,6 +2769,9 @@ class TritonAttnBackend(AttentionBackend):
     ):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the split reduction; the output is then in q's dtype."""
+        if self.tiered is not None and self.tiered.covers(layer):
+            _check_tiered(layer, sinks, score_mod, rel_bias, return_lse, gate_sink)
+            return self.tiered.decode(q, k, v, layer, forward_batch, save_kv_cache)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
         # During torch.compile, there is a bug in rotary_emb that causes the
         # output value to have a 3D tensor shape. This reshapes the output correctly.

@@ -547,6 +547,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if kv_rows.active():
             # NemoChonk with its keys and values in system RAM
             return num_layers * kv_rows.INDEX_BYTES
+        from sglang.srt.pascal import kv_tiers
+
+        if kv_tiers.active():
+            # 8-bit rows, whether they are in VRAM or in system RAM
+            return num_layers * kv_tiers.layer_bytes(
+                kvc.model_config.get_num_kv_heads(get_parallel().attn_tp_size),
+                kvc.model_config.head_dim,
+            )
         # args to config cell size
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
@@ -956,6 +964,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             self._kvc.sparse_kv_budget_plan = budget
         return config
 
+    def bytes_for(self, tokens: int, page_size: int) -> int:
+        """A budget that ``calculate_pool_sizes`` turns into ``tokens``."""
+        return tokens * self._cell_size + self._fixed_overhead_bytes
+
     def _build_sparse_kv_budget(self, pool_bytes: int, page_size: int) -> BudgetPlan:
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             build_sparse_kv_budget_options,
@@ -1085,6 +1097,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
             self._full_per_token += _step5_index_key_bytes_per_token(model_config)
+            from sglang.srt.pascal import kv_tiers
+
+            if kv_tiers.active():
+                self._full_per_token = kv_tiers.layer_bytes(
+                    model_config.get_num_kv_heads(tp_size), model_config.head_dim
+                )
 
         if self.kv_cache_dtype_str == "mxfp8":
             scale_block_size = 32
@@ -1261,6 +1279,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         )
         return max(full_pages, 0) * page_size
 
+    def swa_pool_bytes(self, tokens: int, page_size: int) -> int:
+        """What the sliding-window layers take beside a full pool of ``tokens``."""
+        return int(tokens * self._swa_full_tokens_ratio * self._swa_cell_bytes()) + 1
+
+    def bytes_for(self, tokens: int, page_size: int) -> int:
+        """A budget that ``calculate_pool_sizes`` turns into ``tokens``."""
+        full = tokens * self._full_cell_bytes()
+        return full + self.swa_pool_bytes(tokens, page_size)
+
     def _solve_pool_sizes(
         self, max_total_num_tokens: int, page_size: int
     ) -> MemoryPoolConfig:
@@ -1424,6 +1451,9 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         if kvc.sliding_window_size is None:
             return False
         return len(kvc.layer_info.full_attention_layer_ids) > 0
+
+    def swa_pool_bytes(self, tokens: int, page_size: int) -> int:
+        return ceil_align(self._swa_cap, page_size) * self._swa_cell_bytes()
 
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
