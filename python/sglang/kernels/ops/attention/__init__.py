@@ -100,6 +100,16 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+for _fn in ("put", "select", "fetch", "union", "renumber", "attend"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.sdsa_host_{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.sdsa_host_pascal:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
 register_kernel(
     KernelSpec(
         op="attention.gdp_step",

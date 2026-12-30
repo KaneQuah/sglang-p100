@@ -25,9 +25,13 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
+from sglang.srt.layers.attention.sdsa_host_mqa import HostSparseMQA
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-from sglang.srt.mem_cache.sdsa_kv_pool import TokenSdsaTokenToKVPool
+from sglang.srt.mem_cache.sdsa_kv_pool import (
+    HostSdsaTokenToKVPool,
+    TokenSdsaTokenToKVPool,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.pascal import merged_steps
@@ -232,11 +236,13 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
                 f"SDSA needs a TokenSdsaTokenToKVPool, got {type(pool).__name__}"
             )
         self.index_pool = pool
-        self.sparse = TokenSparseMQA(
-            self.req_to_token,
-            index_topk=config.hf_text_config.index_topk,
-            max_context=min(self.req_to_token.shape[1], config.context_len),
-        )
+        index_topk = config.hf_text_config.index_topk
+        max_context = min(self.req_to_token.shape[1], config.context_len)
+        self.host: Optional[HostSparseMQA] = None
+        if isinstance(pool, HostSdsaTokenToKVPool):
+            self.host = HostSparseMQA(pool, self.req_to_token, index_topk, max_context)
+            return
+        self.sparse = TokenSparseMQA(self.req_to_token, index_topk, max_context)
 
     def forward_decode(
         self,
@@ -258,8 +264,20 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
         width = None
         if not get_is_capture_mode() and forward_batch.seq_lens_cpu is not None:
             width = int(forward_batch.seq_lens_cpu.max())
+        q = q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim)
+        if self.host is not None:
+            return self.host.decode(
+                layer.layer_id,
+                q,
+                layer.scaling,
+                sdsa_index_q,
+                sdsa_index_w,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                width,
+            ).flatten(1)
         out = self.sparse.decode(
-            q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim),
+            q,
             layer.scaling,
             sdsa_index_q,
             sdsa_index_w,
@@ -286,6 +304,19 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_target_verify():
             raise NotImplementedError("Triton SDSA does not support verify.")
+        if self.host is not None:
+            if save_kv_cache:
+                self._store(layer, forward_batch, k, v, sdsa_index_k)
+            return self.host.extend(
+                layer.layer_id,
+                q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim),
+                layer.scaling,
+                sdsa_index_q,
+                sdsa_index_w,
+                forward_batch.req_pool_indices.tolist(),
+                forward_batch.seq_lens_cpu.tolist(),
+                forward_batch.extend_seq_lens_cpu,
+            ).flatten(1)
         if int(forward_batch.seq_lens_cpu.max()) <= self.sparse.index_topk:
             if save_kv_cache:
                 self._store_index(layer, forward_batch, sdsa_index_k)
@@ -311,6 +342,10 @@ class TritonSdsaAttnBackend(TritonAttnBackend):
         return keys, values, self.index_pool.get_index_k_buffer(layer.layer_id)
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
+        if self.host is not None:
+            locs = forward_batch.out_cache_loc
+            self.host.put(layer.layer_id, locs, k, v, index_k)
+            return
         self._set_kv_buffer(
             forward_batch, layer, KVWriteLoc.for_batch(forward_batch), k, v
         )

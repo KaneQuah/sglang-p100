@@ -3804,6 +3804,10 @@ class KVCacheConfigurator:
                 rest_memory -= short
 
         vram_bytes = int(rest_memory * (1 << 30))
+        if pascal:
+            index_bytes = self._keys_and_values_in_ram(vram_bytes)
+            if index_bytes:
+                return index_bytes
         # auto only for sparse attention on Pascal: the hot cache covers QSA decode
         auto = kv_host.mode() == "auto" and hot
         vram_tokens = self.config_from_budget(vram_bytes).max_total_num_tokens if auto else 0
@@ -3824,6 +3828,34 @@ class KVCacheConfigurator:
             )
             return host
         return int(rest_memory * (1 << 30))  # return in bytes
+
+    def _keys_and_values_in_ram(self, vram_bytes: int) -> int:
+        """NemoChonk on Pascal: VRAM for the index keys alone if the keys and values
+        go to system RAM (pascal/kv_rows.py), else 0. Collective over the ranks."""
+        from sglang.srt.pascal import kv_rows
+
+        parallel = get_parallel()
+        if self.is_draft_worker or not kv_rows.covers(
+            self.model_config.hf_text_config, parallel.tp_size
+        ):
+            return 0
+        if get_memory().enable_hierarchical_cache:
+            logger.info("HiCache is on: NemoChonk's keys and values stay in VRAM.")
+            return 0
+        layers = [
+            i
+            for i in self.mambaish_config.full_attention_layer_ids
+            if self.layer_info.start_layer <= i < self.layer_info.end_layer
+        ]
+        tokens = kv_rows.decide(
+            vram_bytes=vram_bytes,
+            vram_tokens=self.config_from_budget(vram_bytes).max_total_num_tokens,
+            layers=len(layers),
+            context_len=self.model_config.context_len,
+            max_total_tokens=get_schedule().max_total_tokens,
+            group=parallel.tp_group.cpu_group if parallel.tp_size > 1 else None,
+        )
+        return tokens * len(layers) * kv_rows.INDEX_BYTES
 
     def _calculate_mamba_ratio(self) -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:

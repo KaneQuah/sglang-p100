@@ -542,6 +542,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         ``dcp_size`` is the DCP degree the KV heads replicate over, the runner's by
         default; an EAGLE draft does not replicate its heads and passes 1.
         """
+        from sglang.srt.pascal import kv_rows
+
+        if kv_rows.active():
+            # NemoChonk with its keys and values in system RAM
+            return num_layers * kv_rows.INDEX_BYTES
         # args to config cell size
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
